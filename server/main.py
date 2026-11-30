@@ -79,6 +79,7 @@ from .data_compatibility import DATA_COMPATIBILITY_VERSION
 from .financial_compatibility import project_financial_entity
 from .systems.ads_studio.ad_campaign_actions import (
     AD_CAMPAIGN_EDITABLE_STATUSES,
+    REVIEWER_VISIBLE_STATUSES,
     apply_boost_campaign_fields,
     create_ad_campaign_actions_router,
     enforce_boost_submission_rules,
@@ -5108,6 +5109,12 @@ def _soft_delete_ad_campaign_atomic(
                 raise HTTPException(status_code=404, detail="Campaign request not found")
             data = json_loads(row["data_json"]) or {}
             creator = str(row.get("created_by") or data.get("createdBy") or "")
+            private = str(data.get("status") or "Draft") not in REVIEWER_VISIBLE_STATUSES
+            if private and creator != str(user.get("id") or "") and str(user.get("role") or "").lower() != "admin":
+                # The same rule as the single GET, PATCH, review and stop: a customer's private draft (or its
+                # tombstone) does not exist for staff. A "delete" grant archived it for good, photos stripped,
+                # and without the grant a 403 told an existing draft from an unknown id (404).
+                raise HTTPException(status_code=404, detail="Campaign request not found")
             if not user_has_permission(
                 user,
                 AD_CAMPAIGN_COLLECTION,
