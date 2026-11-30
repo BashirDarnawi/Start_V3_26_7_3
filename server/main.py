@@ -174,10 +174,12 @@ from .financial_core import (
     _financial_destroyed_receipt_create_error,
     _financial_due_total,
     _financial_legacy_due_receipt_id,
+    _financial_legacy_lyd_due_minor,
     _financial_minor,
     _financial_outgoing,
     _financial_rate,
     _financial_receipt_transferable,
+    _financial_refund_lyd_fields,
     _financial_rowless_driver_gap,
     _financial_rows_from_allocation_map,
     _financial_usd,
@@ -6366,6 +6368,7 @@ AD_FUNDING_FIELDS = frozenset(
         "isPaid",
         "refundAllocationBaseline",
         "refundDueBaseline",
+        "refundDueLegacyLYD",
         "refundBaselinePaymentStatus",
         "preRefundStatus",
         "preRefundSpentUSD",
@@ -7418,6 +7421,7 @@ def _financial_derive_ad(
         "stopAllocationBaseline",
         "refundAllocationBaseline",
         "refundDueBaseline",
+        "refundDueLegacyLYD",
         "refundBaselinePaymentStatus",
         "preRefundStatus",
         "preRefundSpentUSD",
@@ -7878,13 +7882,9 @@ def _financial_apply_refund(
                 existing.get("dueAmountToUseUSD"), "stored due allocation"
             )
             if legacy_due_minor == 0 and existing.get("dueAmountToUseLYD"):
-                local_minor = _financial_minor(
-                    existing.get("dueAmountToUseLYD"), "stored due allocation"
-                )
-                rate = _financial_rate(existing.get("exchangeRate"))
-                legacy_due_minor = int(
-                    (Decimal(local_minor) / rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-                )
+                # The due reader's rule: only a trusted ad rate prices the LYD half. Dividing
+                # by the missing->1 / 0.001 fallbacks minted 50 LYD as a $50 due row.
+                legacy_due_minor = _financial_legacy_lyd_due_minor(existing)
         if legacy_due_minor > 0:
             due_baseline = _financial_allocations(
                 [{"receiptId": linked_due_id, "amountUSD": _financial_usd(legacy_due_minor)}],
@@ -7990,8 +7990,13 @@ def _financial_apply_refund(
     # value would re-lock the very credit this refund is returning. Clearing it is safe ONLY
     # because the baseline above already folded it into a real allocation row — never zero
     # this without folding first, or an ad's true due usage is erased and the receipt reads
-    # as free while the ad still holds it.
-    result["dueAmountToUseLYD"] = 0.0
+    # as free while the ad still holds it. A mirror no trusted rate can price was NOT folded:
+    # only a refund of everything clears it, stashing the figure so an undo puts it back.
+    result.pop("refundDueLegacyLYD", None)
+    result.update(_financial_refund_lyd_fields(
+        existing, folded=bool(due_baseline), refund_active=existing_refund_active,
+        releases_all=refund_type != "None" and refund_amount == effective_minor,
+    ))
     result["hasMergedPaidFunds"] = bool(paid) and payment_status == "not_paid"
     funded_minor = (
         sum(_financial_minor(row["amountUSD"], "allocation") for row in paid + due)
@@ -9097,19 +9102,16 @@ def _financial_reclassify_ad_for_paid_receipt(
         moved_minor = max(min(gap, implied_cap), 0)
     # The direct mirror fallback likewise only speaks for rowless ads: with
     # due rows surviving for other receipts, the scalar is their sum and
-    # converting it would mint the same money a second time.
+    # converting it would mint the same money a second time. Its LYD half
+    # converts only at a trusted ad rate, like the due reader: an unpriced
+    # mirror stays provenance (the readers count it as $0), never guessed dollars.
     if moved_minor == 0 and is_shop_link and not due_map:
         moved_minor = _financial_minor(
             ad.get("dueAmountToUseUSD"), "stored legacy shop due allocation"
         )
         if moved_minor == 0 and ad.get("dueAmountToUseLYD"):
-            local_minor = _financial_minor(
-                ad.get("dueAmountToUseLYD"), "stored legacy shop due allocation"
-            )
-            moved_minor = int(
-                (Decimal(local_minor) / _financial_rate(ad.get("exchangeRate"))).quantize(
-                    Decimal("1"), rounding=ROUND_HALF_UP
-                )
+            moved_minor = _financial_legacy_lyd_due_minor(
+                ad, "stored legacy shop due allocation"
             )
 
     stop_baseline = ad.get("stopAllocationBaseline")
@@ -9294,14 +9296,9 @@ def _financial_prepare_paid_receipt_ad_updates(
                 ad.get("dueAmountToUseUSD"), "stored legacy shop due allocation"
             )
             if legacy_shop_due == 0 and ad.get("dueAmountToUseLYD"):
-                local_minor = _financial_minor(
-                    ad.get("dueAmountToUseLYD"), "stored legacy shop due allocation"
-                )
-                legacy_shop_due = int(
-                    (
-                        Decimal(local_minor)
-                        / _financial_rate(ad.get("exchangeRate"))
-                    ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                # Same trusted-rate rule as the planner: never discover guessed dollars.
+                legacy_shop_due = _financial_legacy_lyd_due_minor(
+                    ad, "stored legacy shop due allocation"
                 )
         stop_baseline = ad.get("stopAllocationBaseline")
         stop_baseline_due = 0

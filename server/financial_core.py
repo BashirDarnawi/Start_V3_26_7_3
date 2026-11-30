@@ -4,8 +4,11 @@ Extracted from server/main.py (which sat at its architecture-guard size cap)
 so settlement logic has a focused home. Every function operates on plain
 dicts — no database, no request context — and mirrors the frontend's money
 readers. main.py imports these names back; the moved functions behave exactly
-as before. One function is NEW here rather than moved:
-_financial_rowless_driver_gap (see its docstring).
+as before. Some functions are NEW here rather than moved:
+_financial_rowless_driver_gap and the trusted-rate LYD mirror helpers
+(_financial_trusted_rate, _financial_legacy_lyd_due_minor,
+_financial_unpriced_lyd_due, _financial_refund_lyd_fields); see their
+docstrings.
 """
 
 import re
@@ -116,6 +119,27 @@ def _financial_rate(value: Any) -> Decimal:
     return rate
 
 
+def _financial_trusted_rate(raw_rate: Any) -> Decimal | None:
+    """A stored rate that really prices LYD, else None.
+
+    _financial_rate falls back to 1 for a missing or junk value (and the ad
+    writer stores that 1.0 for an unset rate), and validate_exchange_rate
+    clamps a blank or zero rate up to MIN_EXCHANGE_RATE (0.001) before storing
+    it. None of these says what the money was worth, so none may convert it.
+    _financial_due_total asks this for a receipt's LYD debt, and
+    _financial_legacy_lyd_due_minor for an ad's LYD due mirror.
+    """
+    rate = _financial_rate(raw_rate)
+    if (
+        raw_rate is None
+        or str(raw_rate) == ""
+        or rate <= Decimal(str(MIN_EXCHANGE_RATE))
+        or rate == Decimal(1)
+    ):
+        return None
+    return rate
+
+
 def _financial_due_total(data: dict[str, Any]) -> int:
     """The receipt's capacity — ONE number, whichever pool is asking.
 
@@ -165,15 +189,8 @@ def _financial_due_total(data: dict[str, Any]) -> int:
     # answer whenever it exists; only a rate we actually trust may convert.
     if usd_minor > 0:
         return usd_minor
-    raw_rate = data.get("exchangeRate")
-    rate = _financial_rate(raw_rate)
-    trusted_rate = (
-        raw_rate is not None
-        and str(raw_rate) != ""
-        and rate > Decimal(str(MIN_EXCHANGE_RATE))
-        and rate != Decimal(1)
-    )
-    if local > 0 and trusted_rate:
+    rate = _financial_trusted_rate(data.get("exchangeRate"))
+    if local > 0 and rate is not None:
         return int((Decimal(local) / rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     return usd_minor
 
@@ -270,6 +287,83 @@ def _financial_ad_general_usage(ad: dict[str, Any], receipt_id: str) -> int:
     return _financial_minor(fallback, "stored legacy ad amount")
 
 
+def _financial_legacy_lyd_due_minor(
+    ad: dict[str, Any], field: str = "stored due allocation"
+) -> int:
+    """The ad's dueAmountToUseLYD mirror in exact USD cents, at a TRUSTED ad rate.
+
+    A mirror no trusted rate can price is 0 here: provenance, not money (the
+    0.001 sentinel once advertised $500,000 of debt). The due reader, the
+    refund fold and both halves of the settle cascade convert through this one
+    function. They used to carry their own copies, and when round 12 fixed only
+    the reader, a refund or a settlement still booked 50 LYD as $50 whenever
+    the ad's rate was missing.
+    """
+    local = _financial_minor(ad.get("dueAmountToUseLYD"), field)
+    if not local:
+        return 0
+    rate = _financial_trusted_rate(ad.get("exchangeRate"))
+    if rate is None:
+        return 0
+    return int((Decimal(local) / rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _financial_unpriced_lyd_due(ad: dict[str, Any]) -> bool:
+    """True when the ad's legacy debt lives ONLY in an LYD mirror that no
+    trusted rate can price.
+
+    The server's readers count such a mirror as $0 and nothing may convert it
+    (docs/DATA_COMPATIBILITY.md: unknown historical rates need review), yet it
+    is still the debt's only record: _financial_refund_lyd_fields decides when
+    a refund may clear it.
+    """
+    if not ad.get("dueAmountToUseLYD") or _financial_trusted_rate(ad.get("exchangeRate")) is not None:
+        return False
+    return (
+        bool(_financial_legacy_due_receipt_id(ad))
+        and not _financial_allocation_map(ad.get("dueAllocations"))
+        and _financial_minor(ad.get("dueAmountToUseUSD"), "stored due allocation") == 0
+        and _financial_minor(ad.get("dueAmountToUseLYD"), "stored due allocation") > 0
+    )
+
+
+def _financial_refund_lyd_fields(
+    existing: dict[str, Any], *, folded: bool, refund_active: bool, releases_all: bool
+) -> dict[str, Any]:
+    """The LYD mirror fields a refund save stores (refundDueLegacyLYD only when set).
+
+    A refund with a due baseline (``folded``: the mirror was folded into it, or
+    sits beside the due rows the writers keep it equal to) clears the mirror as
+    always, because the baseline rows carry that money. A mirror no trusted rate
+    can price was NOT folded, and the readers count it as $0:
+    - a refund that releases the ad's whole spend (Full, or a Partial of all
+      of it) clears it. None of the debt is left whatever the rate was, so
+      clearing guesses nothing. Keeping it left a phantom debt on a Canceled
+      ad that the client's receipt readers (they fall back to the receipt's
+      rate) charged to the receipt forever. The exact stored figure goes into
+      refundDueLegacyLYD;
+    - a Partial refund keeps it as stored: what is still owed cannot be
+      priced, and clearing it would erase the debt's only record;
+    - an undo (refundType None) or a step back to Partial puts the stashed
+      figure back, so the round trip loses nothing.
+    Like the refund baselines, refundDueLegacyLYD counts only inside an active
+    refund (``refund_active``); a stale copy beside refundType None is ignored.
+    Only this refund path writes it: the ad writers strip it from requests.
+    """
+    if folded:
+        return {"dueAmountToUseLYD": 0.0}
+    stashed = existing.get("refundDueLegacyLYD") if refund_active else None
+    if stashed is not None and _financial_minor(stashed, "stored refund legacy due") > 0:
+        figure = stashed
+    elif _financial_unpriced_lyd_due(existing):
+        figure = existing.get("dueAmountToUseLYD")
+    else:
+        return {"dueAmountToUseLYD": 0.0}
+    if releases_all:
+        return {"dueAmountToUseLYD": 0.0, "refundDueLegacyLYD": figure}
+    return {"dueAmountToUseLYD": figure}
+
+
 def _financial_ad_due_usage(ad: dict[str, Any], receipt_id: str) -> int:
     due_map = _financial_allocation_map(ad.get("dueAllocations"))
     due = due_map.get(receipt_id, 0)
@@ -286,20 +380,7 @@ def _financial_ad_due_usage(ad: dict[str, Any], receipt_id: str) -> int:
     direct = _financial_minor(ad.get("dueAmountToUseUSD"), "stored due allocation")
     if direct:
         return direct
-    local = _financial_minor(ad.get("dueAmountToUseLYD"), "stored due allocation")
-    if not local:
-        return 0
-    raw_rate = ad.get("exchangeRate")
-    rate = _financial_rate(raw_rate)
-    trusted_rate = (
-        raw_rate is not None
-        and str(raw_rate) != ""
-        and rate > Decimal(str(MIN_EXCHANGE_RATE))
-        and rate != Decimal(1)
-    )
-    if not trusted_rate:
-        return 0  # same rule as _financial_due_total: the 0.001 sentinel advertised $500,000 of debt
-    return int((Decimal(local) / rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return _financial_legacy_lyd_due_minor(ad)  # trusted ad rate only (same rule as _financial_due_total)
 
 
 def _financial_ad_company_usage(ad: dict[str, Any], receipt_id: str) -> int:
