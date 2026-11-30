@@ -165,24 +165,28 @@ function clothesServerDetailText(detail) {
   return typeof _serverRefusalText === 'function' ? _serverRefusalText(text) : text;
 }
 
-function showClothesShipmentMutationError(error) {
+// action: 'delete' for the delete buttons. A lost answer on a delete was told "What you entered is
+// still in the form" (there is no form) and a refused delete was titled "Not Saved".
+function showClothesShipmentMutationError(error, action = 'save') {
+  const del = action === 'delete';
   // No answer: the change may have gone through, so say so instead of the engine's 'Load failed'.
-  if (_isConnectionFailure(error)) return showNotification(..._serverRefusalToast('save', 'clothesShipments', error), 'error');
+  if (_isConnectionFailure(error)) return showNotification(..._serverRefusalToast(del ? 'delete' : 'save', 'clothesShipments', error), 'error');
   const isAr = clothesIsAr();
   const detail = clothesServerDetailText(Security.sanitizeInput(String(error?.message || ''), { maxLength: 240 }));
   showNotification(
-    isAr ? 'تعذّر حفظ الشحنة' : 'Shipment Not Saved',
+    del ? (isAr ? 'تعذّر حذف الشحنة' : 'Shipment Not Deleted') : (isAr ? 'تعذّر حفظ الشحنة' : 'Shipment Not Saved'),
     detail || (isAr ? 'تحقق من الاتصال والمخزون ثم حاول مرة أخرى.' : 'Check your connection and stock, then try again.'),
     'error'
   );
 }
 
-function showClothesOrderMutationError(error) {
-  if (_isConnectionFailure(error)) return showNotification(..._serverRefusalToast('save', 'clothesOrders', error), 'error');
+function showClothesOrderMutationError(error, action = 'save') {
+  const del = action === 'delete';
+  if (_isConnectionFailure(error)) return showNotification(..._serverRefusalToast(del ? 'delete' : 'save', 'clothesOrders', error), 'error');
   const isAr = clothesIsAr();
   const detail = clothesServerDetailText(Security.sanitizeInput(String(error?.message || ''), { maxLength: 240 }));
   showNotification(
-    isAr ? 'تعذّر حفظ الطلب' : 'Order Not Saved',
+    del ? (isAr ? 'تعذّر حذف الطلب' : 'Order Not Deleted') : (isAr ? 'تعذّر حفظ الطلب' : 'Order Not Saved'),
     detail || (isAr ? 'تحقق من الاتصال والمخزون ثم حاول مرة أخرى.' : 'Check your connection and stock, then try again.'),
     'error'
   );
@@ -1008,7 +1012,12 @@ async function adjustClothesVariantQty(productId, color, size, delta) {
   const variants = (Array.isArray(product.variants) ? product.variants : []).map(v => ({ ...v }));
   const v = variants[findClothesVariantIndex(product, color, size)];
   if (!v) return;
-  v.qty = Math.max(0, Math.floor(Number(v.qty) || 0) + (Number(delta) || 0));
+  const next = Math.max(0, Math.floor(Number(v.qty) || 0) + (Number(delta) || 0));
+  // "−" on a sold-out chip changes nothing: no write. It used to PATCH the same count, which still
+  // gave the product a new version (and an audit entry) and bounced a colleague's open edit form.
+  // Compared with the stored value, so a malformed or negative count is still written back as 0.
+  if (Number(v.qty) === next) return;
+  v.qty = next;
   const saved = await updateRecord(state.clothesProducts, productId, { variants });
   if (!saved) return;
   updateClothesProductsFiltered();
@@ -1639,15 +1648,22 @@ async function setClothesShipmentStatus(shipmentId, newStatus, sure, back) {
     // the stock here first and then PATCHing the shipment was refused by the
     // server (405) after the stock had already changed — and a retry moved
     // it again.
+    // One key per identical attempt (as orders keep one): a re-press after a lost answer replays the
+    // committed change. A new key per press met the version it had itself moved and was refused as
+    // "changed on another device".
+    let attempt = null;
     try {
+      const expectedLastModified = Number(shipment._lastModified) || 0;
+      attempt = getClothesOrderMutationAttempt('shipment-status', shipmentId, expectedLastModified, { status: newStatus });
       const response = await apiMutateClothesShipment({
         action: 'status',
         shipmentId: String(shipmentId),
         status: newStatus,
-        expectedLastModified: Number(shipment._lastModified) || 0,
-        idempotencyKey: Security.generateSecureId('shipment')
+        expectedLastModified,
+        idempotencyKey: attempt.idempotencyKey
       });
       applyClothesShipmentMutationResponse(response);
+      completeClothesOrderMutationAttempt(attempt);
     } catch (e) {
       showClothesShipmentMutationError(e);
       updateClothesShipmentsFiltered();
@@ -1694,16 +1710,20 @@ async function deleteClothesShipment(id, sure) {
   }
   if (!sure) return await appConfirm(isAr ? 'هل تريد حذف هذه الشحنة؟' : 'Delete this shipment?', 'delete') && deleteClothesShipment(id, true);
   if (isServerModeEnabled()) {
+    let attempt = null;
     try {
+      const expectedLastModified = Number(shipment._lastModified) || 0;
+      attempt = getClothesOrderMutationAttempt('shipment-delete', id, expectedLastModified, { delete: true });  // a re-press replays (as the status change)
       const response = await apiMutateClothesShipment({
         action: 'delete',
         shipmentId: String(id),
-        expectedLastModified: Number(shipment._lastModified) || 0,
-        idempotencyKey: Security.generateSecureId('shipment')
+        expectedLastModified,
+        idempotencyKey: attempt.idempotencyKey
       });
       applyClothesShipmentMutationResponse(response);
+      completeClothesOrderMutationAttempt(attempt);
     } catch (e) {
-      showClothesShipmentMutationError(e);
+      showClothesShipmentMutationError(e, 'delete');
       return;
     }
   } else {
@@ -2671,13 +2691,25 @@ async function recordClothesOrderPayment(orderId) {
     : `Record payment${number}\nTotal ${fmtLyd(totals.totalLYD)} · Paid so far ${fmtLyd(totals.paidLYD)}\nType the amount paid so far. The whole total makes the order Paid, zero makes it Not Paid, anything between makes it Partially Paid.`,
   String((Number(order.amountPaidLYD) || 0).toFixed(2)), isAr ? 'حفظ الدفعة' : 'Save payment');
   if (answer === null || !String(answer).trim()) return;
+  // The answer is checked and routed against the order as it is NOW (setClothesOrderPayment's rule): live sync
+  // may have changed it while the box was open. With the totals read before the box, 150 typed against a
+  // total raised to 225 went out as a bare "Paid", which writes the new total: 75 still owed vanished.
+  const current = getVisibleClothesOrders().find(o => o.id === orderId);
+  if (!current) return;
+  const now = getClothesOrderTotals(current);
   const amount = clothesParsePromptMoney(answer);  // NaN (refused) for text that is not a plain amount
-  if (!(amount >= 0) || amount > totals.totalLYD + 0.005) {
+  if (!(amount >= 0) || amount > now.totalLYD + 0.005) {
     showNotification(isAr ? 'مبلغ غير صالح' : 'Invalid amount', isAr ? 'أدخل مبلغاً بين صفر والإجمالي.' : 'Enter an amount between zero and the total.', 'error');
     return;
   }
   if (amount < 0.005) return setClothesOrderPayment(orderId, 'Not Paid');
-  if (totals.totalLYD > 0 && amount >= totals.totalLYD - 0.005) return setClothesOrderPayment(orderId, 'Paid');
+  if (now.totalLYD > 0 && amount >= now.totalLYD - 0.005) {
+    // An order holding MORE than its total (a Paid order edited down: "Owed back") is set to exactly the total
+    // with the typed amount: the client and the server promote a partial that covers the total to Paid at that
+    // amount. A bare "Paid" did nothing (the order is Paid already), and the server's Paid keeps the higher sum.
+    if (now.refundDueLYD > 0.005) return setClothesOrderPayment(orderId, 'Partially Paid', String(answer));
+    return setClothesOrderPayment(orderId, 'Paid');
+  }
   return setClothesOrderPayment(orderId, 'Partially Paid', String(answer));
 }
 
@@ -2707,7 +2739,7 @@ async function deleteClothesOrder(id, seen) {
       showNotification(isAr ? 'تم الحذف' : 'Deleted', isAr ? 'تم حذف الطلب.' : 'Order deleted.', 'success');
       updateClothesOrdersFiltered();
     } catch (e) {
-      showClothesOrderMutationError(e);
+      showClothesOrderMutationError(e, 'delete');
       updateClothesOrdersFiltered();
     }
     return;
