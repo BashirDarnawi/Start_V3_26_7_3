@@ -290,6 +290,19 @@ function closeTopMobileSurface() {
     _closeCompanyCoverageReceiptPicker();
     return true;
   }
+  // The Control Center month dialog too: a busy close/unlock keeps it, so the refusal still shows in it.
+  if (topSurface.id === 'control-center-dialog' && typeof closeControlCenterDialog === 'function') {
+    closeControlCenterDialog();
+    return true;
+  }
+  // The question box answers "no" like Cancel and Escape (a remove() left its caller waiting
+  // forever, a form's Save locked, and its Tab/Ctrl+K handler running). Never the generic
+  // state clear below: the dialog it asked over keeps its ?modal= and modalData.
+  if (topSurface.id === 'app-ask') {
+    if (typeof closeAppAsk === 'function') closeAppAsk();
+    if (topSurface.isConnected !== false) topSurface.remove();
+    return true;
+  }
 
   // Back takes the alert's safe "choose another customer" path (a remove() kept the customer).
   if (topSurface.id === 'receipt-customer-risk-warning') {

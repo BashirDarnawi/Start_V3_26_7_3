@@ -4452,13 +4452,9 @@ function showWalletTopupModal(userId) {
   renderModal();
 }
 
-function closeModal() {
-  if (typeof resetReceiptCustomerRiskWarningState === 'function') {
-    resetReceiptCustomerRiskWarningState();
-  }
-  const wasCustomerMerge = state.activeModal === 'customer-merge';
-  const customerMergeReturnFocus = wasCustomerMerge ? _customerMergeReturnFocus : null;
-  if (wasCustomerMerge) _customerMergeReturnFocus = null;
+// The unsaved state a closed dialog leaves behind, cleared the same way by closeModal() and by the
+// desktop browser Back that closes a dialog without it (restoreModalFromUrl). No URL, history or DOM work.
+function resetClosedModalState(restoreViewerFocus = true) {
   // One-shot preset used by Ads Studio's "Customer login" shortcut. Never
   // let it silently affect a later user created from the normal Users screen.
   window._newUserAccessPreset = '';
@@ -4484,7 +4480,7 @@ function closeModal() {
   _receiptPhotoUploadGeneration++;
   _adPhotoUploadsInFlight = 0;
   _receiptPhotoUploadsInFlight = 0;
-  closeReceiptPhotoViewer();
+  closeReceiptPhotoViewer(restoreViewerFocus);
   // Discard any pending (unsaved) top-up edits so they cannot leak into the
   // next ad's top-up session.
   tempTopUps = [];
@@ -4497,6 +4493,16 @@ function closeModal() {
   if (typeof _clothesTempShipLines !== 'undefined') _clothesTempShipLines = [];
   if (typeof _clothesTempOrderLines !== 'undefined') _clothesTempOrderLines = [];
   if (typeof _clothesDraftId !== 'undefined') _clothesDraftId = '';  // the next new Clothes form gets a new id
+}
+
+function closeModal() {
+  if (typeof resetReceiptCustomerRiskWarningState === 'function') {
+    resetReceiptCustomerRiskWarningState();
+  }
+  const wasCustomerMerge = state.activeModal === 'customer-merge';
+  const customerMergeReturnFocus = wasCustomerMerge ? _customerMergeReturnFocus : null;
+  if (wasCustomerMerge) _customerMergeReturnFocus = null;
+  resetClosedModalState();
   
   // Clear URL params: history.back() consumes an opener's history entry (albayanModal stamp; replaceState left a
   // dead Back press), unless Back already popped it (_closingSurfaceFromPopstate) or an earlier pop is pending.

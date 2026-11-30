@@ -568,6 +568,19 @@ function closeTopMobileSurface() {
     _closeCompanyCoverageReceiptPicker();
     return true;
   }
+  // The Control Center month dialog too: a busy close/unlock keeps it, so the refusal still shows in it.
+  if (topSurface.id === 'control-center-dialog' && typeof closeControlCenterDialog === 'function') {
+    closeControlCenterDialog();
+    return true;
+  }
+  // The question box answers "no" like Cancel and Escape (a remove() left its caller waiting
+  // forever, a form's Save locked, and its Tab/Ctrl+K handler running). Never the generic
+  // state clear below: the dialog it asked over keeps its ?modal= and modalData.
+  if (topSurface.id === 'app-ask') {
+    if (typeof closeAppAsk === 'function') closeAppAsk();
+    if (topSurface.isConnected !== false) topSurface.remove();
+    return true;
+  }
 
   // Back takes the alert's safe "choose another customer" path (a remove() kept the customer).
   if (topSurface.id === 'receipt-customer-risk-warning') {
@@ -14922,11 +14935,21 @@ function restoreModalFromUrl() {
   // A crafted ?modal= link must not open manager dialogs inside the shell.
   if (IS_STUDIO_SHELL) { _bootModalParams = null; return; }
   let params = getUrlParams();
+  // Popstate clears the boot link before calling: still set means this is the startup (or
+  // post-sign-in) replay, which runs after a load the user could already work through.
+  const atBoot = !!_bootModalParams;
   // On first load the boot URL was already rewritten by updateUrlForView, so
   // fall back to the captured boot params (one-shot).
   const fromBoot = (!params || !params.modal) && !!_bootModalParams;
   if (fromBoot) params = _bootModalParams;
   _bootModalParams = null;
+
+  // A dialog opened while the load ran (change password, a receipt form, Record Collection…) is
+  // what the user chose after the link: the link never replaces it and never wipes its fields.
+  if (atBoot && (state.activeModal || document.getElementById('app-modal')
+      || (typeof getTopMobileSurface === 'function' && getTopMobileSurface()))) {
+    return;
+  }
 
   if (params.modal) {
     const handler = MODAL_URL_HANDLERS[params.modal];
@@ -14937,12 +14960,23 @@ function restoreModalFromUrl() {
     // phone). Re-running the opener for the same active modal recreates its
     // DOM and silently erases every unsaved field. If the URL already
     // describes the modal that is visibly open, restoration is complete.
+    // The wallet top-up keys its dialog by userId; Record Collection is its own
+    // overlay (no activeModal) and the Permissions Manager marks its #app-modal.
     const activeModalElement = document.getElementById('app-modal');
-    const activeModalId = state.modalData?.id == null ? 'new' : String(state.modalData.id);
+    const activeRecordId = state.activeModal === 'wallet-topup' ? state.modalData?.userId : state.modalData?.id;
+    const activeModalId = activeRecordId == null ? 'new' : String(activeRecordId);
+    const collectOverlayOpen = params.modal === 'collect-receipt'
+      && !!document.getElementById('collect-receipt-modal')
+      && typeof _collectReceiptId !== 'undefined' && String(_collectReceiptId) === String(params.id);
+    const permissionsOpen = params.modal === 'permissions'
+      && activeModalElement?.dataset?.modalType === 'permissions'
+      && activeModalElement.dataset.userId === String(params.id);
     if (
-      activeModalElement
+      (activeModalElement
       && state.activeModal === params.modal
-      && activeModalId === String(params.id)
+      && activeModalId === String(params.id))
+      || collectOverlayOpen
+      || permissionsOpen
     ) {
       return;
     }
@@ -14982,24 +15016,11 @@ function restoreModalFromUrl() {
       resetReceiptCustomerRiskWarningState();
     }
     if (state.activeModal) {
-      state.activeModal = null;
-      state.modalData = null;
       // Discard pending unsaved modal state so it cannot leak into the next
-      // record (same cleanup closeModal does — the browser-back path bypasses
-      // closeModal and previously left these dangling).
-      state.tempAdFunding = null;
-      state.tempMergeFunding = null;
-      state.tempAdPhotos = [];
-      state.tempAdPrimaryPhotoIndex = 0;
-      state.tempAdPrimaryPhotoDirty = false;
-      state.tempReceiptPhotos = [];
-      state.tempAdPhotosDirty = false;
-      state.tempReceiptPhotosDirty = false;
-      _adPhotoUploadGeneration++;
-      _receiptPhotoUploadGeneration++;
-      _adPhotoUploadsInFlight = 0;
-      _receiptPhotoUploadsInFlight = 0;
-      tempTopUps = [];
+      // record: the browser-back path bypasses closeModal, so it runs closeModal's
+      // own reset (a hand-kept copy here missed the Ads Studio customer preset,
+      // the mixed-receipt target, the carried-receipt mode and the Clothes drafts).
+      resetClosedModalState(false);
       document.querySelectorAll('#app-modal').forEach(el => el.remove());
     }
   }
@@ -42461,13 +42482,9 @@ function showWalletTopupModal(userId) {
   renderModal();
 }
 
-function closeModal() {
-  if (typeof resetReceiptCustomerRiskWarningState === 'function') {
-    resetReceiptCustomerRiskWarningState();
-  }
-  const wasCustomerMerge = state.activeModal === 'customer-merge';
-  const customerMergeReturnFocus = wasCustomerMerge ? _customerMergeReturnFocus : null;
-  if (wasCustomerMerge) _customerMergeReturnFocus = null;
+// The unsaved state a closed dialog leaves behind, cleared the same way by closeModal() and by the
+// desktop browser Back that closes a dialog without it (restoreModalFromUrl). No URL, history or DOM work.
+function resetClosedModalState(restoreViewerFocus = true) {
   // One-shot preset used by Ads Studio's "Customer login" shortcut. Never
   // let it silently affect a later user created from the normal Users screen.
   window._newUserAccessPreset = '';
@@ -42493,7 +42510,7 @@ function closeModal() {
   _receiptPhotoUploadGeneration++;
   _adPhotoUploadsInFlight = 0;
   _receiptPhotoUploadsInFlight = 0;
-  closeReceiptPhotoViewer();
+  closeReceiptPhotoViewer(restoreViewerFocus);
   // Discard any pending (unsaved) top-up edits so they cannot leak into the
   // next ad's top-up session.
   tempTopUps = [];
@@ -42506,6 +42523,16 @@ function closeModal() {
   if (typeof _clothesTempShipLines !== 'undefined') _clothesTempShipLines = [];
   if (typeof _clothesTempOrderLines !== 'undefined') _clothesTempOrderLines = [];
   if (typeof _clothesDraftId !== 'undefined') _clothesDraftId = '';  // the next new Clothes form gets a new id
+}
+
+function closeModal() {
+  if (typeof resetReceiptCustomerRiskWarningState === 'function') {
+    resetReceiptCustomerRiskWarningState();
+  }
+  const wasCustomerMerge = state.activeModal === 'customer-merge';
+  const customerMergeReturnFocus = wasCustomerMerge ? _customerMergeReturnFocus : null;
+  if (wasCustomerMerge) _customerMergeReturnFocus = null;
+  resetClosedModalState();
   
   // Clear URL params: history.back() consumes an opener's history entry (albayanModal stamp; replaceState left a
   // dead Back press), unless Back already popped it (_closingSurfaceFromPopstate) or an earlier pop is pending.
@@ -45717,8 +45744,9 @@ async function init() {
           _serverLiveSync.startupLoadPending = false;
           // Re-render with fresh data
           render();
-          // Restore modal from URL if needed (e.g., user refreshed with modal open)
-          restoreModalFromUrl();
+          // A refreshed or shared ?modal=&id= link opens now. Without one there is nothing to restore,
+          // and the UI was live during the load: never close or rebuild a dialog opened meanwhile.
+          if (_bootModalParams) restoreModalFromUrl();
         }).catch((e) => {
         console.warn('Server data load failed:', e);
           // Only show warning if we have no cached data
@@ -45847,7 +45875,7 @@ async function init() {
     
     // Restore modal from URL (if not in server mode - server mode restores after data loads)
     if (!isServerModeEnabled()) {
-      setTimeout(() => restoreModalFromUrl(), 200);
+      setTimeout(() => { if (_bootModalParams) restoreModalFromUrl(); }, 200);  // same one-shot rule
     }
   }
   

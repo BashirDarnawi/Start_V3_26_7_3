@@ -286,8 +286,9 @@ async function init() {
           _serverLiveSync.startupLoadPending = false;
           // Re-render with fresh data
           render();
-          // Restore modal from URL if needed (e.g., user refreshed with modal open)
-          restoreModalFromUrl();
+          // A refreshed or shared ?modal=&id= link opens now. Without one there is nothing to restore,
+          // and the UI was live during the load: never close or rebuild a dialog opened meanwhile.
+          if (_bootModalParams) restoreModalFromUrl();
         }).catch((e) => {
         console.warn('Server data load failed:', e);
           // Only show warning if we have no cached data
@@ -416,7 +417,7 @@ async function init() {
     
     // Restore modal from URL (if not in server mode - server mode restores after data loads)
     if (!isServerModeEnabled()) {
-      setTimeout(() => restoreModalFromUrl(), 200);
+      setTimeout(() => { if (_bootModalParams) restoreModalFromUrl(); }, 200);  // same one-shot rule
     }
   }
   

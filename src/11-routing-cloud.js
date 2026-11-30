@@ -326,11 +326,21 @@ function restoreModalFromUrl() {
   // A crafted ?modal= link must not open manager dialogs inside the shell.
   if (IS_STUDIO_SHELL) { _bootModalParams = null; return; }
   let params = getUrlParams();
+  // Popstate clears the boot link before calling: still set means this is the startup (or
+  // post-sign-in) replay, which runs after a load the user could already work through.
+  const atBoot = !!_bootModalParams;
   // On first load the boot URL was already rewritten by updateUrlForView, so
   // fall back to the captured boot params (one-shot).
   const fromBoot = (!params || !params.modal) && !!_bootModalParams;
   if (fromBoot) params = _bootModalParams;
   _bootModalParams = null;
+
+  // A dialog opened while the load ran (change password, a receipt form, Record Collection…) is
+  // what the user chose after the link: the link never replaces it and never wipes its fields.
+  if (atBoot && (state.activeModal || document.getElementById('app-modal')
+      || (typeof getTopMobileSurface === 'function' && getTopMobileSurface()))) {
+    return;
+  }
 
   if (params.modal) {
     const handler = MODAL_URL_HANDLERS[params.modal];
@@ -341,12 +351,23 @@ function restoreModalFromUrl() {
     // phone). Re-running the opener for the same active modal recreates its
     // DOM and silently erases every unsaved field. If the URL already
     // describes the modal that is visibly open, restoration is complete.
+    // The wallet top-up keys its dialog by userId; Record Collection is its own
+    // overlay (no activeModal) and the Permissions Manager marks its #app-modal.
     const activeModalElement = document.getElementById('app-modal');
-    const activeModalId = state.modalData?.id == null ? 'new' : String(state.modalData.id);
+    const activeRecordId = state.activeModal === 'wallet-topup' ? state.modalData?.userId : state.modalData?.id;
+    const activeModalId = activeRecordId == null ? 'new' : String(activeRecordId);
+    const collectOverlayOpen = params.modal === 'collect-receipt'
+      && !!document.getElementById('collect-receipt-modal')
+      && typeof _collectReceiptId !== 'undefined' && String(_collectReceiptId) === String(params.id);
+    const permissionsOpen = params.modal === 'permissions'
+      && activeModalElement?.dataset?.modalType === 'permissions'
+      && activeModalElement.dataset.userId === String(params.id);
     if (
-      activeModalElement
+      (activeModalElement
       && state.activeModal === params.modal
-      && activeModalId === String(params.id)
+      && activeModalId === String(params.id))
+      || collectOverlayOpen
+      || permissionsOpen
     ) {
       return;
     }
@@ -386,24 +407,11 @@ function restoreModalFromUrl() {
       resetReceiptCustomerRiskWarningState();
     }
     if (state.activeModal) {
-      state.activeModal = null;
-      state.modalData = null;
       // Discard pending unsaved modal state so it cannot leak into the next
-      // record (same cleanup closeModal does — the browser-back path bypasses
-      // closeModal and previously left these dangling).
-      state.tempAdFunding = null;
-      state.tempMergeFunding = null;
-      state.tempAdPhotos = [];
-      state.tempAdPrimaryPhotoIndex = 0;
-      state.tempAdPrimaryPhotoDirty = false;
-      state.tempReceiptPhotos = [];
-      state.tempAdPhotosDirty = false;
-      state.tempReceiptPhotosDirty = false;
-      _adPhotoUploadGeneration++;
-      _receiptPhotoUploadGeneration++;
-      _adPhotoUploadsInFlight = 0;
-      _receiptPhotoUploadsInFlight = 0;
-      tempTopUps = [];
+      // record: the browser-back path bypasses closeModal, so it runs closeModal's
+      // own reset (a hand-kept copy here missed the Ads Studio customer preset,
+      // the mixed-receipt target, the carried-receipt mode and the Clothes drafts).
+      resetClosedModalState(false);
       document.querySelectorAll('#app-modal').forEach(el => el.remove());
     }
   }
