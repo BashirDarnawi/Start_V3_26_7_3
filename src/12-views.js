@@ -195,6 +195,9 @@ function render() {
             // default, so a render that emits a new value/checked wins.
             const _dirtyFields = [];
             viewContainer.querySelectorAll('input[id], textarea[id], select[id]').forEach(el => {
+              // A picked file reads "C:\fakepath\…" and setting it back throws (aborting the render);
+              // its handler already read input.files.
+              if (el.type === 'file') return;
               if (el.type === 'checkbox' || el.type === 'radio') {
                 if (el.checked !== el.defaultChecked) _dirtyFields.push({ id: el.id, checked: el.checked, defChecked: el.defaultChecked, kind: 'check' });
               } else if (el.tagName === 'SELECT') {
@@ -1841,12 +1844,14 @@ function renderAnalyticsView() {
     ...receipts.map(r => ({ type: isAr ? 'وصل' : 'Receipt', name: customerName(r.customerId), value: r.amountUSD || 0, status: r.status || 'Paid', at: r.createdAt }))
   ].map(item => ({ item, t: new Date(item.at || 0).getTime() })).sort((a, b) => b.t - a.t).slice(0, 6).map(entry => entry.item);
 
-  const renderProgress = (label, value, target, color) => {
+  // money: a $ row, written like every amount (fmtUsd, DESIGN.md 5.4); otherwise a plain count.
+  const renderProgress = (label, value, target, color, money) => {
     const pct = target > 0 ? Math.min(100, (value / target) * 100) : 0;
+    const show = money ? fmtUsd : n => n.toLocaleString('en-US');
     return `
       <div class="flex items-center justify-between text-xs font-medium mb-1">
         <span class="text-slate-500">${label}</span>
-        <span class="text-slate-700 dark:text-slate-200">${value.toLocaleString('en-US')} / ${target.toLocaleString('en-US')}</span>
+        <span class="text-slate-700 dark:text-slate-200">${show(value)} / ${show(target)}</span>
       </div>
       <div class="w-full h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
         <div class="h-2 ${color} rounded-full" style="width:${pct}%"></div>
@@ -2028,9 +2033,9 @@ function renderAnalyticsView() {
             <h2 class="text-lg font-bold text-slate-800 dark:text-slate-100">${isAr ? 'الإيرادات والتحصيلات' : 'Revenue & Collections'}</h2>
             <span class="text-xs px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 dark:bg-emerald-900/40">${isAr ? 'التدفّق النقدي' : 'Cashflow'}</span>
           </div>
-          ${renderProgress(isAr ? 'المُحصَّل (وصولات)' : 'Collected (Receipts)', paidUSD, Math.max(paidUSD + pendingUSD, 1), 'bg-emerald-500')}
-          ${renderProgress(isAr ? 'المعلّق (وصولات)' : 'Pending (Receipts)', pendingUSD, Math.max(paidUSD + pendingUSD, 1), 'bg-amber-500')}
-          ${renderProgress(isAr ? 'إيراد الإعلانات (الكل)' : 'Ad Revenue (all time)', totalAdRevenue, Math.max(totalAdRevenue, 1), 'bg-indigo-500')}
+          ${renderProgress(isAr ? 'المُحصَّل (وصولات)' : 'Collected (Receipts)', paidUSD, paidUSD + pendingUSD, 'bg-emerald-500', true)}
+          ${renderProgress(isAr ? 'المعلّق (وصولات)' : 'Pending (Receipts)', pendingUSD, paidUSD + pendingUSD, 'bg-amber-500', true)}
+          ${renderProgress(isAr ? 'إيراد الإعلانات (الكل)' : 'Ad Revenue (all time)', totalAdRevenue, totalAdRevenue, 'bg-indigo-500', true)}
         </div>
         ` : ''}
 
@@ -2051,7 +2056,7 @@ function renderAnalyticsView() {
               <p class="text-[11px] text-slate-500">${isAr ? 'بحركات رصيد' : 'With balance moves'}</p>
             </div>
           </div>
-          ${renderProgress(isAr ? 'المتبقّي (مقابل الوصولات)' : 'Remaining (vs receipts)', Math.max(totalReceiptsUSD - paidUSD, 0), Math.max(totalReceiptsUSD, 1), 'bg-sky-500')}
+          ${canViewFinancials ? renderProgress(isAr ? 'المتبقّي (مقابل الوصولات)' : 'Remaining (vs receipts)', Math.max(totalReceiptsUSD - paidUSD, 0), totalReceiptsUSD, 'bg-sky-500', true) : ''}
         </div>
 
         <div class="glass-panel rounded-2xl p-5 space-y-4">
@@ -2079,7 +2084,7 @@ function renderAnalyticsView() {
 
       <!-- Lists -->
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        ${canViewSensitive ? `
+        ${canViewFinancials && canViewSensitive ? `
         <div class="glass-panel rounded-2xl p-5">
           <div class="flex items-center justify-between mb-3">
             <h3 class="font-bold text-slate-800 dark:text-white">${isAr ? 'أفضل العملاء (إنفاق)' : 'Top Customers (Spend)'}</h3>
@@ -2167,22 +2172,6 @@ function renderStatCard(title, value, icon, gradient, onClick = '', isActive = f
   `;
 }
 
-function renderProgress(label, value, max, colorClass) {
-  const percentage = max > 0 ? Math.min((value / max) * 100, 100) : 0;
-  const displayValue = typeof value === 'number' ? fmtUsd(value) : value;  // two decimals always (before: "$2375" beside "$937.50")
-  return `
-    <div class="mt-3">
-      <div class="flex justify-between text-xs mb-1">
-        <span class="text-slate-600 dark:text-slate-400">${label}</span>
-        <span class="font-medium text-slate-800 dark:text-white">${displayValue}</span>
-      </div>
-      <div class="h-2 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
-        <div class="${colorClass} h-full rounded-full transition-all duration-500" style="width: ${percentage}%"></div>
-      </div>
-    </div>
-  `;
-}
-
 let _customerSearchTimer = null;
 function onCustomerSearchInput(value) {
   const v = String(value || '');
@@ -2234,13 +2223,14 @@ function updateCustomersViewFiltered() {
   swapViewParts('customers', renderCustomersView, ['customers-grid', 'customers-count', 'customer-quick-filters']);
 }
 
-function renderCustomersGrid(customers, statsIndex, duplicateCustomerIds) {
+function renderCustomersGrid(customers, statsIndex, duplicateCustomerIds, totalCount) {
   const isAr = state.language === 'ar';
   if (!Array.isArray(customers) || customers.length === 0) {
     return `<div class="col-span-full glass-panel rounded-2xl p-12 text-center"><i data-lucide="users" class="w-16 h-16 mx-auto text-slate-300 mb-4"></i><p class="text-slate-500">${isAr ? 'لا يوجد عملاء' : 'No customers found'}</p></div>`;
   }
 
-  const totalCustomers = customers.length;
+  // Count the whole filtered list, not the loaded page, so Load more never renumbers a card (as receipts do).
+  const totalCustomers = Number.isFinite(totalCount) ? totalCount : customers.length;
   // renderCustomersView already builds these O(all records) indexes for its
   // header stats; accept them as params so each search keystroke computes
   // them once instead of twice (noticeably slow on phones).
@@ -2601,7 +2591,7 @@ function renderCustomersView() {
       </div>
 
       <div id="customers-grid" class="workspace-directory-grid">
-        ${renderCustomersGrid(visibleCustomers, statsIndex, isCurrentUserAdmin() ? new Set(duplicateCustomerGroups.flatMap(group => group.customers.map(customer => String(customer.id)))) : new Set())}
+        ${renderCustomersGrid(visibleCustomers, statsIndex, isCurrentUserAdmin() ? new Set(duplicateCustomerGroups.flatMap(group => group.customers.map(customer => String(customer.id)))) : new Set(), allFilteredCustomers.length)}
         ${remainingCustomers > 0 ? `
           <div class="col-span-full flex justify-center py-2">
             <button onclick="loadMoreCustomers()" class="px-6 py-3 glass-panel rounded-xl text-sm font-bold text-indigo-600 dark:text-indigo-400 hover:scale-105 transition-transform flex items-center gap-2">
@@ -2651,6 +2641,10 @@ function renderReceiptsView() {
   // must never be swapped for each other.
   const receiptUsageAdIndex = buildReceiptUsageAdIndex(state.ads);
   const canSeeReceiptAds = canOpenWorkspaceView('ads');
+  // Card buttons follow their handlers' checks, so view-only roles get no dead "Access Denied" buttons.
+  const canMarkReceiptsCollected = currentUserHasPermission('receipts', 'markCollected');
+  const canTransferReceipts = currentUserHasPermission('receipts', 'transfer');
+  const canSeeReceiptHistory = can('receipts', 'viewHistory');
   const linkedAdCountByReceipt = new Map();
   if (canSeeReceiptAds) {
     getAdsVisibleToCurrentUser().forEach(ad => {
@@ -3061,7 +3055,10 @@ function renderReceiptsView() {
                       <p class="text-[10px] text-amber-500 flex items-center"><i data-lucide="edit-3" class="w-2.5 h-2.5 mr-1"></i>${isArV ? 'عُدِّل' : 'Edited'}: ${fmtDay(receipt.updatedAt, true)}</p>
                       ${(() => {
                         const n = (Array.isArray(receipt.editHistory) ? receipt.editHistory.length : 0) || Number(receipt.editCount || 0);
-                        return n ? `<button onclick="showReceiptEditHistory('${receipt.id}')" class="text-[10px] px-1.5 py-0.5 bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 rounded-full hover:bg-amber-200 dark:hover:bg-amber-900/50 transition-colors font-medium">${isArV ? `${n} تعديل` : `${n} edit${n > 1 ? 's' : ''}`}</button>` : '';
+                        if (!n) return '';
+                        const label = isArV ? `${n} تعديل` : `${n} edit${n > 1 ? 's' : ''}`;
+                        return canSeeReceiptHistory ? `<button onclick="showReceiptEditHistory('${receipt.id}')" class="text-[10px] px-1.5 py-0.5 bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 rounded-full hover:bg-amber-200 dark:hover:bg-amber-900/50 transition-colors font-medium">${label}</button>`
+                          : `<span class="text-[10px] px-1.5 py-0.5 bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 rounded-full font-medium">${label}</span>`;
                       })()}
                     </div>
                   ` : ''}
@@ -3164,8 +3161,8 @@ function renderReceiptsView() {
                         ${hasTransfers && lastTransferName ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-100">${isArV ? 'الأخير' : 'Last'}: ${lastTransferName}</span>` : ''}
                       </div>
                       <div class="flex items-center space-x-3">
-                        ${hasTransfers ? `<button class="text-xs text-blue-600 hover:text-blue-700" title="${isArV ? 'عرض سجل التحويلات' : 'View transfer history'}" onclick="showReceiptTransferHistory('${receipt.id}')">${isArV ? 'السجل' : 'History'}</button>` : ''}
-                        ${_isTransferableReceipt(receipt) ? `<button class="text-xs text-blue-600 hover:text-blue-700" title="${isArV ? 'تحويل الرصيد' : 'Transfer balance'}" onclick="showReceiptTransferModal('${receipt.id}')">${isArV ? 'تحويل' : 'Transfer'}</button>` : ''}
+                        ${hasTransfers && canSeeReceiptHistory ? `<button class="text-xs text-blue-600 hover:text-blue-700" title="${isArV ? 'عرض سجل التحويلات' : 'View transfer history'}" onclick="showReceiptTransferHistory('${receipt.id}')">${isArV ? 'السجل' : 'History'}</button>` : ''}
+                        ${canTransferReceipts && _isTransferableReceipt(receipt) ? `<button class="text-xs text-blue-600 hover:text-blue-700" title="${isArV ? 'تحويل الرصيد' : 'Transfer balance'}" onclick="showReceiptTransferModal('${receipt.id}')">${isArV ? 'تحويل' : 'Transfer'}</button>` : ''}
                       </div>
                     </div>
                   </div>
@@ -3199,10 +3196,10 @@ function renderReceiptsView() {
                   </div>
                   <div class="flex items-center gap-2 flex-shrink-0">
                     ${(isCurrentUserAdmin() && isTempDeliveryReceiptNo(receipt.tempReceiptNo) && receipt.deliveryStatus !== 'Delivered' && receipt.deliveryStatus !== 'Canceled') ? `<button onclick="openReceiptDeliveryCompletionModal('${receipt.id}')" class="px-3 py-1.5 rounded-lg text-xs font-bold transition-all bg-cyan-100 hover:bg-cyan-200 text-cyan-700 dark:bg-cyan-900/40 dark:hover:bg-cyan-900/60 dark:text-cyan-300">${isAr ? 'تم التوصيل' : 'Mark Delivered'}</button>` : ''}
-                    ${receipt.collected ? `<button onclick="uncollectReceipt('${receipt.id}')" class="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-600 dark:bg-slate-700 dark:hover:bg-slate-600 dark:text-slate-300 transition-all" title="${isAr ? 'إلغاء التحصيل' : 'Undo collection'}">${isAr ? 'إلغاء' : 'Undo'}</button>` : ''}
-                    <button onclick="openCollectReceiptModal('${receipt.id}')" class="px-3 py-1.5 rounded-lg text-xs font-bold transition-all bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-900/40 dark:hover:bg-emerald-900/60 dark:text-emerald-300">
+                    ${receipt.collected && canMarkReceiptsCollected ? `<button onclick="uncollectReceipt('${receipt.id}')" class="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-600 dark:bg-slate-700 dark:hover:bg-slate-600 dark:text-slate-300 transition-all" title="${isAr ? 'إلغاء التحصيل' : 'Undo collection'}">${isAr ? 'إلغاء' : 'Undo'}</button>` : ''}
+                    ${canMarkReceiptsCollected ? `<button onclick="openCollectReceiptModal('${receipt.id}')" class="px-3 py-1.5 rounded-lg text-xs font-bold transition-all bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-900/40 dark:hover:bg-emerald-900/60 dark:text-emerald-300">
                       ${!receipt.collected ? (isAr ? 'تسجيل التحصيل' : 'Mark Collected') : (isAr ? 'تعديل المبلغ' : 'Edit Amount')}
-                    </button>
+                    </button>` : ''}
                   </div>
                 </div>
                 ${receipt.collected ? `
@@ -3267,10 +3264,10 @@ function renderReceiptsView() {
                     ${canShareDeliveryReceiptToWhatsApp(receipt) ? `<button type="button" data-receipt-id="${Security.escapeHtml(String(receipt.id || ''))}" onclick="showDeliveryWhatsAppPrompt(this.dataset.receiptId, this)" class="inline-flex min-h-11 items-center gap-1 text-emerald-600 hover:text-emerald-700 font-bold" title="${isArV ? 'مشاركة معلومات التوصيل على واتساب' : 'Share delivery information to WhatsApp'}" aria-label="${isArV ? 'مشاركة معلومات التوصيل على واتساب' : 'Share delivery information to WhatsApp'}">
                       <i data-lucide="message-circle" class="w-4 h-4"></i><span class="text-xs">WhatsApp</span>
                     </button>` : ''}
-                    ${_isTransferableReceipt(receipt) ? `<button onclick="showReceiptTransferModal('${receipt.id}')" class="text-blue-600 hover:text-blue-700" title="${isArV ? 'تحويل الرصيد' : 'Transfer balance'}">
+                    ${canTransferReceipts && _isTransferableReceipt(receipt) ? `<button onclick="showReceiptTransferModal('${receipt.id}')" class="text-blue-600 hover:text-blue-700" title="${isArV ? 'تحويل الرصيد' : 'Transfer balance'}">
                       <i data-lucide="swap" class="w-4 h-4"></i>
                     </button>` : ''}
-                    <button onclick="manageSplitPayments('${receipt.id}')" class="text-purple-600 hover:text-purple-700" title="${state.language === 'ar' ? 'تعديل الدفعات المقسّمة' : 'Manage split payments'}"><i data-lucide="credit-card" class="w-4 h-4"></i></button>
+                    ${canEditThisReceipt ? `<button onclick="manageSplitPayments('${receipt.id}')" class="text-purple-600 hover:text-purple-700" title="${state.language === 'ar' ? 'تعديل الدفعات المقسّمة' : 'Manage split payments'}"><i data-lucide="credit-card" class="w-4 h-4"></i></button>` : ''}
                     ${canEditThisReceipt ? `<button onclick="editReceipt('${receipt.id}')" class="text-blue-600 hover:text-blue-700" title="${t('edit')}"><i data-lucide="edit" class="w-4 h-4"></i></button>` : ''}
                     ${isPackagedMobileApp() ? '' : `<button onclick="printReceiptCard(this)" class="text-slate-600 hover:text-slate-700" title="${t('print')}"><i data-lucide="printer" class="w-4 h-4"></i></button>`}
                     ${canDeleteThisReceipt ? `<button onclick="deleteReceipt('${receipt.id}')" class="text-rose-600 hover:text-rose-700" title="${t('delete')}"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
