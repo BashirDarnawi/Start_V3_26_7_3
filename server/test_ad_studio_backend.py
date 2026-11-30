@@ -409,6 +409,16 @@ class TestAdsStudioDraftSecurity:
         assert hydrated.status_code == 200
         assert hydrated.json()["data"]["creativeImages"] == [VALID_PNG_DATA_URL]
 
+        # The builder's lean read: GET by id honours include_media=false like the list route.
+        lean = client.get(
+            f"/api/collections/adCampaignRequests/{payload['id']}?include_media=false",
+            cookies=actors["owner"],
+        )
+        assert lean.status_code == 200, lean.text
+        assert "creativeImages" not in lean.json()["data"]
+        assert lean.json()["data"]["_mediaOmitted"] is True
+        assert lean.json()["data"]["_photoCount"] == 1
+
     def test_owner_isolation_and_privilege_escalation_attempts(self, actors):
         created = _create_campaign(
             actors["owner"], _complete_campaign("Owner only"), "ad_studio_owner_only"

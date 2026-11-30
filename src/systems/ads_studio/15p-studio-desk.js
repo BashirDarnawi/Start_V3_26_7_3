@@ -550,7 +550,8 @@ function renderStudioDeskOutcome(request, requestId = '') {
   const draft = _studioDesk.decisions.get(String((request && request.id) || requestId));
   const status = request ? String(request.status || '') : '';
   if (status === 'Submitted' || (!request && !(draft && draft.outcome))) return '';
-  const decided = draft && draft.outcome ? draft.outcome.decision : status;
+  // The remembered decision only while it still describes the row (an Approved row settled since is Stopped).
+  const decided = draft && draft.outcome && (!request || status === draft.outcome.decision) ? draft.outcome.decision : status;
   const meta = adsStudioStatusMeta(decided);
   const words = decided === 'Approved'
     ? adsStudioText('Approved. The budget is charged; set the ad up in Meta from the Launch section.', 'تمت الموافقة. خُصمت الميزانية؛ جهّز الإعلان في ميتا من قسم الإطلاق.')
@@ -674,6 +675,13 @@ async function studioDeskDecideOnce(requestId, decision, note, reasonCode, pinne
   } catch (error) {
     const fresh = error && error.status === 409 ? await adsStudioReloadCampaign(request.id) : null;
     if (!fresh || String((fresh.data && fresh.data.status) || '') !== decision) throw error;
+    if (!adsStudioLandedOwn(fresh, decision, 'lastReviewOperationId', attempt.operationId, 'reviewedBy')) {
+      // A colleague decided it first: this reason and note were never sent (the draft keeps them). The
+      // decision box is gone for a decided row, so the refusal is a toast (the approve sheet shows its own).
+      const text = adsStudioText('This request changed meanwhile. Check its new state.', 'تغيّر هذا الطلب في الأثناء. راجع حالته الجديدة.');
+      if (decision !== 'Approved') studioDeskNotify(false, adsStudioText('Not done', 'لم يتم'), text);
+      return { ok: false, text };
+    }
     entity = fresh;  // the first tap already recorded this decision
   }
   _adsStudioActionAttempts.delete(attempt.key);
@@ -922,6 +930,9 @@ async function studioDeskSettleOnce(requestId, kind, refundMinor, reason) {
   } catch (error) {
     const fresh = error && error.status === 409 && !(error.payload && error.payload.detail && error.payload.detail.code) ? await adsStudioReloadCampaign(request.id) : null;
     if (!fresh || String((fresh.data && fresh.data.status) || '') !== 'Stopped') throw error;
+    if (!adsStudioLandedOwn(fresh, 'Stopped', 'lastStopOperationId', attempt.operationId, 'stoppedBy')) {
+      return { ok: false, text: adsStudioText('This request changed meanwhile. Check its new state.', 'تغيّر هذا الطلب في الأثناء. راجع حالته الجديدة.') };  // a colleague settled it
+    }
     entity = fresh;  // the first tap already settled it
   }
   _adsStudioActionAttempts.delete(attempt.key);

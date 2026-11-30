@@ -1400,8 +1400,10 @@ async function stopAdsStudioCampaignOnce(id) {
         campaign.id, attempt.expectedLastModified, attempt.operationId, null, refundMinor, closeReason
       ), 2, 500);
     } catch (e) {
-      const fresh = e?.status === 409 ? await adsStudioReloadCampaign(campaign.id) : null;
+      const fresh = e?.status === 409 && !e.payload?.detail?.code ? await adsStudioReloadCampaign(campaign.id) : null;
       if (!fresh || String(fresh.data?.status || '') !== 'Stopped') throw e;
+      // Staff: a colleague's stop or settle-override is not this refund (a customer's shown refund is real either way).
+      if (staff && !adsStudioLandedOwn(fresh, 'Stopped', 'lastStopOperationId', attempt.operationId, 'stoppedBy')) throw e;
       entity = fresh;
     }
     _adsStudioActionAttempts.delete(attempt.key);
@@ -1436,6 +1438,15 @@ function adsStudioActionAttempt(kind, id, expectedLastModified) {
   const attempt = { key, expectedLastModified, operationId: Security.generateSecureId(`campaign-${kind}`) };
   _adsStudioActionAttempts.set(key, attempt);
   return attempt;
+}
+
+// After a 409, the reloaded row is this user's earlier tap (its reply was lost) only when it carries
+// this attempt's operationId or this user's stamp: a colleague's decision is never adopted as ours.
+function adsStudioLandedOwn(fresh, status, operationField, operationId, byField) {
+  const data = (fresh && fresh.data) || {};
+  const me = String((state.currentUser && state.currentUser.id) || '');
+  return String(data.status || '') === status
+    && ((!!operationId && String(data[operationField] || '') === String(operationId)) || (!!me && String(data[byField] || '') === me));
 }
 
 async function adsStudioReloadCampaign(id) {
@@ -3909,7 +3920,7 @@ async function reviewAdsStudioCampaignOnce(id, decision, confirmed = false) {
         entity = await adsStudioApiReview(campaign.id, attempt.expectedLastModified, decision, note, attempt.operationId, reasonCode);
       } catch (e) {
         const fresh = e?.status === 409 ? await adsStudioReloadCampaign(campaign.id) : null;
-        if (!fresh || String(fresh.data?.status || '') !== decision) throw e;
+        if (!fresh || !adsStudioLandedOwn(fresh, decision, 'lastReviewOperationId', attempt.operationId, 'reviewedBy')) throw e;
         entity = fresh;  // the first tap already recorded this decision
       }
       upsertAdsStudioEntity(entity);

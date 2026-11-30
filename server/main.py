@@ -11293,6 +11293,7 @@ def _delivery_customer_is_referenced(customer_id: str, delivery_user_id: str) ->
 def get_collection_item(
     collection: str,
     entity_id: str,
+    include_media: bool = True,  # false: the lean copy (_mediaOmitted), as the list route gives
     user: dict[str, Any] = Depends(current_user),
 ):
     _reject_non_store_collection(collection)
@@ -11310,7 +11311,7 @@ def get_collection_item(
             raise HTTPException(status_code=404, detail="Not found")
         if not _owns_personal_record(collection, item.get("data"), str(user.get("id") or "")):
             raise HTTPException(status_code=403, detail="Forbidden")
-        return EntityResponse(**_project_entity_media_for_user(item, user))
+        return EntityResponse(**_project_entity_media_for_user(item, user, include_media))
 
     if role_lower == "delivery":
         if collection in {"ads", "receipts"}:
@@ -11320,14 +11321,14 @@ def get_collection_item(
             data = item.get("data") or {}
             if str(data.get("deliveryPersonId") or "") != str(user.get("id") or ""):
                 raise HTTPException(status_code=403, detail="Forbidden")
-            return EntityResponse(**_project_entity_media_for_user(item, user))
+            return EntityResponse(**_project_entity_media_for_user(item, user, include_media))
         if collection == "customers":
             item = get_entity(collection, entity_id)
             if not item or item.get("deleted"):
                 raise HTTPException(status_code=404, detail="Not found")
             if not _delivery_customer_is_referenced(entity_id, str(user.get("id") or "")):
                 raise HTTPException(status_code=403, detail="Forbidden")
-            return EntityResponse(**_project_entity_media_for_user(item, user))
+            return EntityResponse(**_project_entity_media_for_user(item, user, include_media))
         # Any other collection takes the view / viewOwn checks below, as in the list route: a driver
         # granted pages.view hydrates a page; one who runs a shop or Studio drafts reads only its own.
 
@@ -11361,11 +11362,11 @@ def get_collection_item(
     # If user only has viewOwn, enforce creator ownership
     creator = item.get("createdBy") or (item.get("data") or {}).get("createdBy") or (item.get("data") or {}).get("creatorId")
     if collection == "exchangeRateHistory":
-        return EntityResponse(**_project_entity_media_for_user(item, user))
+        return EntityResponse(**_project_entity_media_for_user(item, user, include_media))
     if user_has_permission(user, module, action):
-        return EntityResponse(**_project_entity_media_for_user(item, user))
+        return EntityResponse(**_project_entity_media_for_user(item, user, include_media))
     if user_has_permission(user, module, action, record_creator_id=str(creator or "")):
-        return EntityResponse(**_project_entity_media_for_user(item, user))
+        return EntityResponse(**_project_entity_media_for_user(item, user, include_media))
 
     raise HTTPException(status_code=403, detail="Forbidden")
 

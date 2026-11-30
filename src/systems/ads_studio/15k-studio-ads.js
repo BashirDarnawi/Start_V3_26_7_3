@@ -555,18 +555,24 @@ function studioAdsConfirmSheet() {
   const kind = _studioAdsSheet.kind;
   const id = _studioAdsSheet.id;
   if (!el || !el.isConnected || !['withdraw', 'stop', 'archive'].includes(kind)) return null;
+  // A sheet closed and opened again during a run joins it: only the first confirm navigates or
+  // toasts (two went Back twice); a joined one just waits with its own sheet.
+  const joined = _studioAdsRuns.has(`${kind}:${String(id || '')}`);
   studioAdsSheetBusy(el, true);
   const operation = studioAdsRun(kind, id);
+  el._studioAdsRun = operation;
   operation.then(outcome => {
     const open = _studioAdsSheet.el === el && el.isConnected;
+    const other = _studioAdsSheet.el;
+    const waiting = !!other && other !== el && other.isConnected && other._studioAdsRun === operation;
     if (!outcome || !outcome.ok) {
       const text = (outcome && outcome.text) || adsStudioText('The action could not be completed. Nothing changed in your balance.', 'تعذّر إتمام العملية. لم يتغير شيء في رصيدك.');
       if (open) studioAdsSheetBusy(el, false, text);
-      else showNotification(adsStudioText('Not done', 'لم يتم'), text, 'error');  // the sheet was closed meanwhile
+      else if (!joined && !waiting) showNotification(adsStudioText('Not done', 'لم يتم'), text, 'error');  // the sheet was closed meanwhile
       return;
     }
-    if (_studioAdsSheet.el === el) studioAdsCloseSheet();
-    if (outcome.leave) {
+    if (open || (!joined && waiting)) studioAdsCloseSheet();
+    if (outcome.leave && !joined) {
       studioAdsAfterSheet(() => {
         const route = studioV2Route(studioV2ReadAddress(), 'customer');
         if (route.tab === 'campaigns' && route.id === id) studioAdsBackToList();
