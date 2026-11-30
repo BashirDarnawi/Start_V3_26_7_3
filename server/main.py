@@ -100,6 +100,7 @@ from .unpaid_receipt_growth import (
     parse_unpaid_receipt_debt_increase as _parse_unpaid_receipt_debt_increase,
     reconcile_unpaid_receipt_debt as _reconcile_unpaid_receipt_debt,
     reconcile_stopped_unpaid_receipt_debt as _reconcile_stopped_unpaid_receipt_debt,
+    reconcile_relinked_unpaid_receipt_debt as _reconcile_relinked_unpaid_receipt_debt,
     run_legacy_unpaid_receipt_overgrowth_backfill as _run_unpaid_receipt_backfill,
 )
 from .startup_financial_scan import (
@@ -8130,9 +8131,9 @@ def _financial_apply_relink(
     # receipt could never be deleted ("linked to ad funding") even though its
     # allocations were fully released. Amounts are left untouched; only the
     # receiptId strings move, and only when the mapping is unambiguous
-    # (exactly one newly-introduced receipt). Consumers stay consistent:
-    # refunds snapshot CURRENT allocations, and a terminal ad can never be
-    # re-stopped, so no path can resurrect usage against the old receipt.
+    # (exactly one newly-introduced receipt, or one receipt left when the
+    # relink consolidates onto an existing funder). A Stopped ad can be
+    # re-stopped from this baseline, so it must never name the old receipt.
     old_ids = {
         str(row.get("receiptId") or "")
         for field in ("receiptAllocations", "dueAllocations", "mergedPaidAllocations")
@@ -8171,8 +8172,9 @@ def _financial_apply_relink(
         result["editHistory"] = _history
         result["editCount"] = len(_history)
 
-    if vacated and len(introduced) == 1:
-        replacement = introduced[0]
+    targets = introduced or sorted(new_ids)
+    if vacated and len(targets) == 1:
+        replacement = targets[0]
 
         def _retarget_rows(rows: Any) -> Any:
             if not isinstance(rows, list):
@@ -8494,6 +8496,8 @@ def _ad_mutation_atomic(
                     actor_name=sanitize_str(str(actor.get("name") or ""), 120),
                     receipt_labels=_relink_labels,
                 )
+                receipt_reconciliations = _reconcile_relinked_unpaid_receipt_debt(conn, actor, saved_data, existing, locked_receipts=locked_receipts, ad_rows=ad_rows, ad_id=ad_id, ctx=_unpaid_receipt_growth_ctx())
+                locked_receipts = {**locked_receipts, **{rid: row for rid, _r, _d, row in receipt_reconciliations}}
                 _financial_validate_ad_plan(
                     saved_data,
                     locked_receipts=locked_receipts,

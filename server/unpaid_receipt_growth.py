@@ -821,3 +821,39 @@ def reconcile_stopped_unpaid_receipt_debt(
         locked_receipts[receipt_id] = validation_row
         updated_ids.append(receipt_id)
     return updated_ids
+
+
+def reconcile_relinked_unpaid_receipt_debt(
+    conn: Any,
+    actor: dict[str, Any],
+    relinked_ad: dict[str, Any],
+    existing_ad: dict[str, Any],
+    *,
+    locked_receipts: dict[str, Any],
+    ad_rows: list[Any],
+    ad_id: str,
+    ctx: dict[str, Any],
+) -> list[tuple[str, Any, dict[str, Any], Any]]:
+    """Shrink the server-grown In-Shop receipt a relink or settle moved the debt off.
+
+    Skipping this left the moved debt on the old receipt until the next
+    restart repair (a settle billed the customer twice). Shrink-only, like a
+    refund: a hand-written receipt keeps its amount, none drops below what
+    the company still covers, and a receipt the reconcile refuses keeps the
+    relink as before. A closed month refuses the whole relink (423).
+    """
+    try:
+        prepared = reconcile_unpaid_receipt_debt(
+            conn, actor, None, relinked_ad, existing_ad,
+            locked_receipts=locked_receipts, ad_rows=ad_rows, ad_id=ad_id, ctx=ctx,
+            require_receipt_permission=False,
+        )
+    except HTTPException as error:
+        if error.status_code == 423:
+            raise
+        return []
+    return [
+        entry for entry in prepared
+        if _financial_minor(entry[2].get("amountUSD"), "receipt amount")
+        >= _financial_minor(entry[2].get("companyCoveredUSD") or 0, "stored companyCoveredUSD")
+    ]
