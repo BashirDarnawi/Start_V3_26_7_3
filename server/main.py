@@ -13484,9 +13484,16 @@ def _privacy_anonymize_deleted_user_atomic(user_id: str) -> dict[str, Any]:
         # goes. last_modified is bumped so synced clients replace their cached
         # copies with the scrubbed version. The LIKE branch catches imported
         # legacy rows whose creator lives only inside data_json.
+        # Each row is stamped as it is written, with the row locked, above its
+        # own stamp (like the batch delete). `now` was read before this
+        # transaction waited for its locks and ran the scans above: an edit that
+        # committed in between is newer than `now`, and devices only take a newer
+        # copy, so a row stamped `now` kept the erased name on every device that
+        # had synced the edit (their next save got a 409), and a stamp from
+        # before a long wait fell behind the 15 s a delta poll re-scans.
         stamped_rows = conn.execute(
             text(
-                "SELECT type, id, data_json, created_by FROM entities "
+                "SELECT type, id, data_json, created_by, last_modified FROM entities "
                 "WHERE created_by = :id "
                 "   OR (created_by IS NULL AND data_json LIKE :pat) ORDER BY type, id" + suffix
             ),
@@ -13503,19 +13510,22 @@ def _privacy_anonymize_deleted_user_atomic(user_id: str) -> dict[str, Any]:
                 continue
             lock_financial_period_for_redaction(str(row["type"]), data, conn=conn)
             data.pop("createdByName", None)
+            stamp = max(now_ms(), int(row.get("last_modified") or 0) + 1)
+            if "_lastModified" in data:  # the stored copy keeps saying the row's version (as the studio scrub does)
+                data["_lastModified"] = stamp
             conn.execute(
                 text(
-                    "UPDATE entities SET data_json = :data_json, last_modified = :now "
+                    "UPDATE entities SET data_json = :data_json, last_modified = :stamp "
                     "WHERE type = :type AND id = :id"
                 ),
                 {
                     "data_json": json_dumps(data),
-                    "now": now,
+                    "stamp": stamp,
                     "type": row["type"],
                     "id": row["id"],
                 },
             )
-        scrub_actor_name_stamps_conn(conn, user_id, old_name, now, lock_suffix=suffix)  # editedBy / metaImportCompletedByName
+        scrub_actor_name_stamps_conn(conn, user_id, old_name, now, lock_suffix=suffix)  # editedBy / metaImportCompletedByName; stamps each row as it writes it
         scrub_studio_personal_data_conn(conn, user_id)  # P1-16: studio WhatsApp number, reply-log commenter data; never the ledger
         for resource_type, resource_id in studio_audit_resources_conn(conn, user_id):  # R2: an admin's message once quoted a rule name
             conn.execute(text("UPDATE audit_logs SET message=:message WHERE resource_type=:type AND resource_id=:id"),

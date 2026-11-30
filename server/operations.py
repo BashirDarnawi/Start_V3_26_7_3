@@ -406,7 +406,8 @@ def scrub_actor_name_stamps_conn(conn: Any, user_id: str, old_name: str, now: in
     createdByName scrub (rows the person created) never sees them. Entries are matched by the exact
     former name (the only key they carry; a same-named colleague's entries cannot be told apart),
     the completion stamp by the id. Both become "Deleted user", and last_modified moves on so synced
-    clients take the scrubbed copy. Runs in main.py's anonymisation transaction; idempotent.
+    clients take the scrubbed copy: each row is stamped as it is written, with the clock at that moment,
+    never below ``now`` or the row's own stamp + 1. Runs in main.py's anonymisation transaction; idempotent.
     Returns the number of rows rewritten.
 
     Only rows that really change are locked (``lock_suffix``). The search matches the key forms
@@ -444,11 +445,17 @@ def scrub_actor_name_stamps_conn(conn: Any, user_id: str, old_name: str, now: in
         if data is None or not _rewrite_actor_stamps(data, user_id, name):
             continue  # changed since the unlocked search
         lock_financial_period_for_redaction(str(row["type"]), data, conn=conn)
+        # The clock is read here, with the row locked, after the search above: the caller's `now` was
+        # read before its transaction waited for locks and ran its scans, and a row stamped with it
+        # could fall behind the 15 s a delta poll re-scans, so open devices never got the scrub.
+        stamp = max(int(now), now_ms(), int(row.get("last_modified") or 0) + 1)
+        if "_lastModified" in data:  # the stored copy keeps saying the row's version
+            data["_lastModified"] = stamp
         conn.execute(
             text("UPDATE entities SET data_json = :data_json, last_modified = :stamp WHERE type = :type AND id = :id"),
             {
                 "data_json": json_dumps(data),
-                "stamp": max(int(now), int(row.get("last_modified") or 0) + 1),
+                "stamp": stamp,
                 "type": row["type"],
                 "id": row["id"],
             },
