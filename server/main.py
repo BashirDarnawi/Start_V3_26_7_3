@@ -6722,7 +6722,8 @@ def _financial_delivery_collection_target(
     """
 
     def _complete_pair(usd_minor: int, local_minor: int) -> tuple[int, int]:
-        rate = _financial_valid_rate(receipt.get("exchangeRate"))
+        # Never at the 1 validate_exchange_rate stores for junk: a $50 debt "was" 50 LYD, so 485 LYD paid $485.
+        rate = rate if (rate := _financial_valid_rate(receipt.get("exchangeRate"))) != 1 else None
         if usd_minor <= 0 and local_minor > 0 and rate:
             usd_minor = int(
                 (Decimal(local_minor) / rate).quantize(

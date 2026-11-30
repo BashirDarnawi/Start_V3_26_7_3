@@ -1634,6 +1634,7 @@
 "Delivery data updated","تم تحديث بيانات التوصيل",1,"12-views.js"
 "Delivery Debt","دين توصيل",2,"12-views.js"
 "Delivery debt","دين توصيل",1,"14-forms.js"
+"Delivery debt has no usable exchange rate","دين هذا الوصل مسجّل بالدولار بلا سعر صرف صالح، فلا يمكن احتساب المبلغ المحصّل. اطلب من المكتب تحديد سعر صرف الوصل ثم أعد المحاولة.",1,"08-data-audit.js"
 "Delivery Details","تفاصيل التوصيل",1,"12-views.js"
 "Delivery Driver","سائق توصيل",3,"12b1-permission-text-ar.js 14-forms.js 15-modals.js"
 "Delivery fee","قيمة التوصيل",1,"12-views.js"

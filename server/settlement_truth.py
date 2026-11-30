@@ -172,7 +172,8 @@ def apply_delivery_completion_truth(
     ratio_rate = valid_rate(Decimal(debt_local) / Decimal(debt_usd)) if debt_usd > 0 and debt_local > 0 else None
     stored_is_lyd = stored_rate is not None and stored_rate != 1 and not _stored_rate_counts_method_units(old)
     by_ratio = ratio_rate is not None and (target["source"] == "linked_ads" or not stored_is_lyd)
-    trusted_rate: Decimal | None = ratio_rate if by_ratio else (stored_rate or ratio_rate)
+    # Never the junk 1 alone: with no debt ratio it says nothing about the LYD.
+    trusted_rate: Decimal | None = ratio_rate if by_ratio else (stored_rate if stored_rate != 1 else None)
     # But the completion form prices a DOLLAR row's LYD at the stored rate,
     # whatever that rate means (Rate 1 = the receipt's exchangeRate), and every
     # installed phone bundle keeps that seed: $72.18 of USD cash on that Libyana
@@ -182,6 +183,14 @@ def apply_delivery_completion_truth(
     # real stored rate already has that rate as its ratio.
     priced_rate = stored_rate if by_ratio and not (target["source"] == "linked_ads" and stored_is_lyd) else None
     priced_local = _local_priced_at(merged.get("payments"), priced_rate, collected_local) if priced_rate else 0
+
+    if not trusted_rate and debt_usd > 0 and debt_local <= 0:
+        # A USD-only debt with no rate has no LYD to collect against: crediting the whole debt
+        # paid $50 for nothing collected. The office records the rate, nobody guesses it.
+        raise HTTPException(
+            status_code=409,
+            detail="Delivery debt has no usable exchange rate; the office must set the receipt's exchange rate first",
+        )
 
     # Company coverage is stored in USD; the driver's cash math is LYD. The
     # debt's own USD/LYD ratio is the exact converter (covered money is a
@@ -418,6 +427,10 @@ def apply_coverage_settlement_truth(
                     status_code=409,
                     detail=f"The company already covered ${_financial_usd(covered_minor):.2f} of this receipt; its amount cannot go below that",
                 )
+            if str(merged.get("deliveryStatus") or "") == "Delivered" and merged.get("debtAmountUSD") is None:
+                # An old delivery without its debt: amountUSD is the cash, so the stored summary is
+                # the only record of what is owed (receipt_customer_outstanding_minor's rule).
+                return
             merged["customerOutstandingUSD"] = _financial_usd(
                 max(due_total(merged) - covered_minor - collected_minor, 0)
             )
