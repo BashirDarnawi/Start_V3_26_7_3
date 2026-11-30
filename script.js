@@ -38755,6 +38755,11 @@ function renderModal() {
       const canOpenPerms = canManageUsersAction('managePermissions');
       const userPermSummary = isEdit && !isAdminRole(userData.role) ? getPermissionSummary(userData.permissions || {}) : null;
       const isArU = state.language === 'ar';
+      // The one role the select marks and the card shows. With none marked a browser takes the first
+      // enabled option, 'Admin' for an Admin editor: Add User and Ads Studio's "Customer login" made
+      // Admins while the card read Employee. New users start as Employee (what any users.add holder may
+      // create); an edit keeps the stored role, whatever its letter case ('delivery' stays Delivery).
+      const formRole = (isEdit && USER_ROLES.find(r => r.toLowerCase() === String(userData.role || '').trim().toLowerCase())) || 'Employee';
       modalContent = `
         <div class="flex items-center justify-between mb-6">
           <div class="flex items-center space-x-3">
@@ -38791,7 +38796,7 @@ function renderModal() {
             <div>
               <label class="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-2">${isArU ? 'الدور *' : 'Role *'}</label>
               <select id="user-role" onchange="updateUserRoleInfo(this.value)" class="w-full glass-input px-4 py-2.5 rounded-xl" ${canPickRole ? '' : 'disabled'}>
-                ${USER_ROLES.map(r => `<option value="${r}" ${userData.role === r ? 'selected' : ''}${r === 'Admin' && !isAdminEditor ? ' disabled' : ''}>${isArU ? ({ 'Admin': 'أدمن', 'Employee': 'موظف', 'Delivery': 'توصيل' }[r] || r) : r}</option>`).join('')}
+                ${USER_ROLES.map(r => `<option value="${r}" ${formRole === r ? 'selected' : ''}${r === 'Admin' && !isAdminEditor ? ' disabled' : ''}>${isArU ? ({ 'Admin': 'أدمن', 'Employee': 'موظف', 'Delivery': 'توصيل' }[r] || r) : r}</option>`).join('')}
               </select>
               ${!canPickRole ? `
                 <div class="mt-1 text-[11px] text-slate-400">
@@ -38817,18 +38822,18 @@ function renderModal() {
 
           <div id="role-info" class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
             <div class="flex items-center space-x-3">
-              <div id="role-icon" class="w-10 h-10 rounded-xl flex items-center justify-center ${isAdminRole(userData.role) ? 'bg-amber-100 dark:bg-amber-900/30' : isDeliveryRole(userData.role) ? 'bg-cyan-100 dark:bg-cyan-900/30' : 'bg-emerald-100 dark:bg-emerald-900/30'}">
-                <i data-lucide="${isAdminRole(userData.role) ? 'crown' : isDeliveryRole(userData.role) ? 'truck' : 'user-check'}" class="w-5 h-5 ${isAdminRole(userData.role) ? 'text-amber-600' : isDeliveryRole(userData.role) ? 'text-cyan-600' : 'text-emerald-600'}"></i>
+              <div id="role-icon" class="w-10 h-10 rounded-xl flex items-center justify-center ${isAdminRole(formRole) ? 'bg-amber-100 dark:bg-amber-900/30' : isDeliveryRole(formRole) ? 'bg-cyan-100 dark:bg-cyan-900/30' : 'bg-emerald-100 dark:bg-emerald-900/30'}">
+                <i data-lucide="${isAdminRole(formRole) ? 'crown' : isDeliveryRole(formRole) ? 'truck' : 'user-check'}" class="w-5 h-5 ${isAdminRole(formRole) ? 'text-amber-600' : isDeliveryRole(formRole) ? 'text-cyan-600' : 'text-emerald-600'}"></i>
               </div>
               <div class="flex-1">
                 <div id="role-title" class="font-bold text-sm text-slate-700 dark:text-slate-300">
-                  ${isAdminRole(userData.role) ? (isArU ? 'أدمن كامل الصلاحيات' : 'Full Administrator') : isDeliveryRole(userData.role) ? (isArU ? 'سائق توصيل' : 'Delivery Driver') : (isArU ? 'موظف' : 'Employee')}
+                  ${isAdminRole(formRole) ? (isArU ? 'أدمن كامل الصلاحيات' : 'Full Administrator') : isDeliveryRole(formRole) ? (isArU ? 'سائق توصيل' : 'Delivery Driver') : (isArU ? 'موظف' : 'Employee')}
                 </div>
                 <div id="role-desc" class="text-xs text-slate-500">
-                  ${isAdminRole(userData.role) ? (isArU ? 'وصول كامل لجميع الميزات. بلا قيود.' : 'Complete access to all features. No restrictions.') : isDeliveryRole(userData.role) ? (isArU ? 'وصول لعمليات التوصيل فقط.' : 'Access to delivery operations only.') : (isArU ? 'وصول موظف قياسي. يمكن تخصيص الصلاحيات بعد الإنشاء.' : 'Standard employee access. Customize permissions after creation.')}
+                  ${isAdminRole(formRole) ? (isArU ? 'وصول كامل لجميع الميزات. بلا قيود.' : 'Complete access to all features. No restrictions.') : isDeliveryRole(formRole) ? (isArU ? 'وصول لعمليات التوصيل فقط.' : 'Access to delivery operations only.') : (isArU ? 'وصول موظف قياسي. يمكن تخصيص الصلاحيات بعد الإنشاء.' : 'Standard employee access. Customize permissions after creation.')}
                 </div>
               </div>
-              ${isAdminRole(userData.role) ? `
+              ${isAdminRole(formRole) ? `
                 <span class="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-xs font-bold">${isArU ? 'وصول كامل' : 'ALL ACCESS'}</span>
               ` : ''}
             </div>
