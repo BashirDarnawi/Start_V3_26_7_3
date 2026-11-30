@@ -31570,6 +31570,19 @@ function getAdTopUpBaselineUpdates(ad, amountUSD, endDate) {
   return out;
 }
 
+// The ad's amount BEFORE any top-up (saveTopUps sets amount = base + every top-up), by the server's
+// rule in _ad_mutation_atomic. A stored initialAmountUSD is the base even at $0: an edit down to the
+// top-up total or below stores 0, and `initialAmountUSD || amountUSD` read it as missing and added
+// every top-up onto an amount that already held them (the server refused the save as not matching
+// its total; local mode charged the receipt again). An ad with no stored base is its amount minus its
+// saved top-ups, never the amount itself.
+function getAdTopUpBaseUSD(ad) {
+  const stored = ad?.initialAmountUSD;
+  if (stored !== undefined && stored !== null && stored !== '') return parseFloat(stored) || 0;
+  const savedTopUpsUSD = (Array.isArray(ad?.topUps) ? ad.topUps : []).reduce((s, t) => s + (parseFloat(t?.amount) || 0), 0);
+  return Math.max(0, Math.round(((parseFloat(ad?.amountUSD) || 0) - savedTopUpsUSD) * 100) / 100);
+}
+
 // Live preview (user request): while typing in the Add New Top-up form the
 // Ad Details numbers update immediately — new total, new END DATE and how
 // much receipt money stays available — so nothing is a surprise after saving.
@@ -31580,7 +31593,7 @@ function _refreshTopUpPreview() {
   const typedAmount = Math.max(parseFloat(document.getElementById('topup-amount')?.value) || 0, 0);
   const typedDays = Math.max(parseInt(document.getElementById('topup-extend-days')?.value, 10) || 0, 0);
 
-  const base = parseFloat(ad.initialAmountUSD || ad.amountUSD) || 0;
+  const base = getAdTopUpBaseUSD(ad);
   const workingTotal = tempTopUps.reduce((s, t) => s + (parseFloat(t.amount) || 0), 0) + typedAmount;
   const newEl = document.getElementById('topup-preview-new');
   if (newEl) newEl.textContent = `${fmtUsd((base + workingTotal))}`;
@@ -31751,7 +31764,7 @@ async function saveTopUps() {
 
   // tempTopUps is the COMPLETE working list; initialAmountUSD / initialEndDate are the values BEFORE any
   // top-up, so the totals are base + EVERY top-up (removing one shrinks the amount and end date again).
-  const baseAmountUSD = ad.initialAmountUSD || ad.amountUSD;
+  const baseAmountUSD = getAdTopUpBaseUSD(ad);
   const totalTopUps = allTopUps.reduce((sum, t) => sum + (parseFloat(t.amount) || 0), 0);
   const newAmountUSD = Math.round((baseAmountUSD + totalTopUps) * 100) / 100;
 
@@ -39705,7 +39718,7 @@ function renderModal() {
       // Render the working copy (tempTopUps): existing and just-added top-ups show and can be removed;
       // "New total" is the base amount + the working list.
       const existingTopUps = tempTopUps;
-      const topUpBase = topUpAd.initialAmountUSD || topUpAd.amountUSD;
+      const topUpBase = getAdTopUpBaseUSD(topUpAd);  // a stored $0 base is a base (as saveTopUps)
       const topUpWorkingTotal = existingTopUps.reduce((sum, t) => sum + (t.amount || 0), 0);
       // End-date preview: base end (before any top-up) + every extension day
       // in the working list — live, so the user sees the new end before saving.

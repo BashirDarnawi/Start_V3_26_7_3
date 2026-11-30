@@ -1816,7 +1816,7 @@ function renderModal() {
       // Render the working copy (tempTopUps): existing and just-added top-ups show and can be removed;
       // "New total" is the base amount + the working list.
       const existingTopUps = tempTopUps;
-      const topUpBase = topUpAd.initialAmountUSD || topUpAd.amountUSD;
+      const topUpBase = getAdTopUpBaseUSD(topUpAd);  // a stored $0 base is a base (as saveTopUps)
       const topUpWorkingTotal = existingTopUps.reduce((sum, t) => sum + (t.amount || 0), 0);
       // End-date preview: base end (before any top-up) + every extension day
       // in the working list — live, so the user sees the new end before saving.
