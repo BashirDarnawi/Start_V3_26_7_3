@@ -3104,8 +3104,9 @@ function renderReceiptsView() {
                   </h4>
                   <div class="space-y-2">
                     ${payments.map((payment, idx) => {
-                      // R1 = amount × Rate 1 (0 is a real rate)
-                      const r1 = (payment.amount || 0) * (Number(paymentRate1Value(payment)) || 0);
+                      // R1 = amount × Rate 1 (0 is a real rate, also as the server's stored 0.001)
+                      const rate1 = Number(paymentRate1Value(payment)) || 0;
+                      const r1 = (payment.amount || 0) * rate1;
                       return `
                       <div class="split-payment-item flex justify-between items-center">
                         <div>
@@ -3115,7 +3116,7 @@ function renderReceiptsView() {
                         </div>
                         <div class="text-right">
                           <div class="font-bold text-indigo-600">${fmtLyd(r1)}</div>
-                          ${payment.rate ? `<div class="text-xs text-slate-500">@ ${payment.rate}</div>` : ''}
+                          ${payment.rate && rate1 ? `<div class="text-xs text-slate-500">@ ${payment.rate}</div>` : ''}
                         </div>
                       </div>
                     `}).join('')}

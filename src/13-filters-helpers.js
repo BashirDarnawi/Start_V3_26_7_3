@@ -3735,8 +3735,9 @@ function onDeliveryPaymentMethodChange(sel) {
   const method = sel.value;
   const r1 = item.querySelector('.payment-rate1');
   const r2 = item.querySelector('.payment-rate2');
-  // Never leave a rate at 0 — that would record 0 LYD / 0 USD for the collection.
-  if (r1) r1.value = _deliveryDefaultRate1(method).toFixed(2);
+  // Never leave a rate at 0 — that would record 0 LYD / 0 USD for the collection. The receipt's own
+  // rate goes in whole: 7.1234 cut to 7.12 read an exact $100 as UNDERPAID (0.34 LYD remaining).
+  if (r1) r1.value = rateInputValue(_deliveryDefaultRate1(method));
   if (r2 && (parseFloat(r2.value) === 0 || !r2.value)) r2.value = String(_deliveryReceiptRate());
   updateReceiptDeliveryCompletionComputed();
 }
@@ -6872,9 +6873,9 @@ function addSplitPayment() {
 // A split row's rates follow its method as in the receipt form (Cash (LYD) Rate 1 = 1).
 function onSplitMethodChange(sel) {
   const row = sel.closest('.split-payment-item'), r2 = row.querySelector('.split-rate2');
-  row.querySelector('.split-rate').value = getDefaultRate1(sel.value).toFixed(2);
+  row.querySelector('.split-rate').value = rateInputValue(getDefaultRate1(sel.value));
   if (['USDT', 'Bank Transfer (USD)', 'Cash (USD)'].includes(sel.value)) r2.value = '0';
-  else if (!(parseFloat(r2.value) > 0)) r2.value = (Number(state.defaultExchangeRate) || 0).toFixed(2);
+  else if (!(parseFloat(r2.value) > 0)) r2.value = rateInputValue(state.defaultExchangeRate);
 }
 
 async function saveSplitPayments() {

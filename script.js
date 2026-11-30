@@ -18709,8 +18709,9 @@ function renderReceiptsView() {
                   </h4>
                   <div class="space-y-2">
                     ${payments.map((payment, idx) => {
-                      // R1 = amount × Rate 1 (0 is a real rate)
-                      const r1 = (payment.amount || 0) * (Number(paymentRate1Value(payment)) || 0);
+                      // R1 = amount × Rate 1 (0 is a real rate, also as the server's stored 0.001)
+                      const rate1 = Number(paymentRate1Value(payment)) || 0;
+                      const r1 = (payment.amount || 0) * rate1;
                       return `
                       <div class="split-payment-item flex justify-between items-center">
                         <div>
@@ -18720,7 +18721,7 @@ function renderReceiptsView() {
                         </div>
                         <div class="text-right">
                           <div class="font-bold text-indigo-600">${fmtLyd(r1)}</div>
-                          ${payment.rate ? `<div class="text-xs text-slate-500">@ ${payment.rate}</div>` : ''}
+                          ${payment.rate && rate1 ? `<div class="text-xs text-slate-500">@ ${payment.rate}</div>` : ''}
                         </div>
                       </div>
                     `}).join('')}
@@ -28103,8 +28104,9 @@ function onDeliveryPaymentMethodChange(sel) {
   const method = sel.value;
   const r1 = item.querySelector('.payment-rate1');
   const r2 = item.querySelector('.payment-rate2');
-  // Never leave a rate at 0 — that would record 0 LYD / 0 USD for the collection.
-  if (r1) r1.value = _deliveryDefaultRate1(method).toFixed(2);
+  // Never leave a rate at 0 — that would record 0 LYD / 0 USD for the collection. The receipt's own
+  // rate goes in whole: 7.1234 cut to 7.12 read an exact $100 as UNDERPAID (0.34 LYD remaining).
+  if (r1) r1.value = rateInputValue(_deliveryDefaultRate1(method));
   if (r2 && (parseFloat(r2.value) === 0 || !r2.value)) r2.value = String(_deliveryReceiptRate());
   updateReceiptDeliveryCompletionComputed();
 }
@@ -31240,9 +31242,9 @@ function addSplitPayment() {
 // A split row's rates follow its method as in the receipt form (Cash (LYD) Rate 1 = 1).
 function onSplitMethodChange(sel) {
   const row = sel.closest('.split-payment-item'), r2 = row.querySelector('.split-rate2');
-  row.querySelector('.split-rate').value = getDefaultRate1(sel.value).toFixed(2);
+  row.querySelector('.split-rate').value = rateInputValue(getDefaultRate1(sel.value));
   if (['USDT', 'Bank Transfer (USD)', 'Cash (USD)'].includes(sel.value)) r2.value = '0';
-  else if (!(parseFloat(r2.value) > 0)) r2.value = (Number(state.defaultExchangeRate) || 0).toFixed(2);
+  else if (!(parseFloat(r2.value) > 0)) r2.value = rateInputValue(state.defaultExchangeRate);
 }
 
 async function saveSplitPayments() {
@@ -32403,8 +32405,8 @@ function _receiptCustomerRiskMoneyCents(value) {
 }
 
 function _receiptCustomerRiskDebtUSD(receipt) {
-  // Mirror the server's single-source debt rule. Historical records can retain
-  // several debt fields that disagree, so taking the largest value would
+  // Mirror the server's single-source debt rule (financial_core._financial_due_total). Historical
+  // records can retain several debt fields that disagree, so taking the largest value would
   // invent money and overstate the warning.
   if (getReceiptPaymentState(receipt) === 'paid') {
     return Math.max(Number(receipt?.amountUSD) || 0, 0);
@@ -32412,18 +32414,19 @@ function _receiptCustomerRiskDebtUSD(receipt) {
 
   let own = 0;
   const collection = String(receipt?.statusDetail?.notPaidCollection || '').trim().toLowerCase();
-  if (['office', 'in_shop', 'shop'].includes(collection)) {
+  // A legacy Delivered receipt can still carry an office marker: its amountUSD is collected cash.
+  const delivered = String(receipt?.deliveryStatus || '').trim().toLowerCase() === 'delivered';
+  if (['office', 'in_shop', 'shop'].includes(collection) && !delivered) {
     own = Math.max(Number(receipt?.amountUSD) || 0, 0);
   } else {
-    const localValue = receipt?.debtAmountLocal ?? receipt?.amountLocal;
-    const local = Number(localValue) || 0;
-    const rate = Number(receipt?.exchangeRate) || 0;
-    if (local > 0 && rate > 0) {
-      own = Math.max(local / rate, 0);
-    } else {
-      const usdValue = receipt?.debtAmountUSD ?? receipt?.amountUSD;
-      own = Math.max(Number(usdValue) || 0, 0);
-    }
+    // USD first, as the server since 2026-08: LYD / rate first warned $10 for a $14.30 Libyana debt
+    // (its LYD is amount x Rate 1) and $500,000 for 500 LYD on the 0.001 sentinel. LYD converts only
+    // when no USD figure exists, and only at a trusted rate (not that sentinel, not an unset 1).
+    const usd = Math.max(Number(receipt?.debtAmountUSD ?? receipt?.amountUSD) || 0, 0);
+    const local = Number(receipt?.debtAmountLocal ?? receipt?.amountLocal) || 0;
+    const rate = Number(receipt?.exchangeRate);
+    if (usd > 0) own = usd;
+    else if (local > 0 && rate > 0.001 && rate !== 1) own = local / rate;
   }
   if (own > 0) return own;
 
@@ -33046,6 +33049,8 @@ document.addEventListener('click', (e) => {
 // (Bank Transfer LYD/USD, Sadad, USDT, LTT, Cash (USD)). Reading that 0 as "missing" re-rendered
 // the market rate, so reopening such a receipt showed an inflated LYD total and saving it REWROTE
 // amountLocal/exchangeRate with money never paid. Only a genuinely absent rate uses the default.
+// The server stores that 0 as 0.001 (see _isServerZeroRate1): shown as 0.001, a re-save turned
+// 7000 at Rate 1 0 into amountLocal 7.
 function paymentRate1Value(payment) {
   const r = payment ? payment.rate : undefined;
   if (r === undefined || r === null || r === '') {
@@ -33053,7 +33058,24 @@ function paymentRate1Value(payment) {
       ? getDefaultRate1(payment.method)
       : state.defaultExchangeRate;
   }
-  return r;
+  return _isServerZeroRate1(r) ? 0 : r;
+}
+
+// A Rate 1 of 0 as the server stores it: sanitize_json raises every "rate" to MIN_EXCHANGE_RATE
+// (0.001), and its readers count a Rate 1 at or below that as no LYD (settlement_truth._row_rate2_at).
+// No real Rate 1 is that small (0.70, 0.75, 1, a dollar rate).
+function _isServerZeroRate1(rate) {
+  const value = Number(rate);
+  return value > 0 && value <= 0.001;
+}
+
+// A rate written into a Rate input: two decimals only when they lose nothing (0.00, 1.00, 0.70,
+// 9.70), else the rate itself, as the form's first render writes it. toFixed(2) cut a 4-decimal
+// rate (market 6.875 -> 6.88, a receipt's own 7.1234 -> 7.12) and moved the credit with it.
+function rateInputValue(rate) {
+  const value = Number(rate) || 0;
+  const fixed = value.toFixed(2);
+  return Number(fixed) === value ? fixed : String(value);
 }
 
 function getDefaultRate1(paymentMethod) {
@@ -33175,7 +33197,7 @@ function onPaymentMethodChange(selectElement) {
   // Auto-set Rate 1 based on payment method
   const rate1Input = paymentItem.querySelector('.payment-rate1');
   const defaultRate1 = getDefaultRate1(paymentMethod);
-  rate1Input.value = defaultRate1.toFixed(2);
+  rate1Input.value = rateInputValue(defaultRate1);
   
   // Handle Rate 2
   const rate2Input = paymentItem.querySelector('.payment-rate2');
@@ -33187,8 +33209,8 @@ function onPaymentMethodChange(selectElement) {
     // Set to 0 to indicate no R2 will be calculated
     rate2Input.value = '0';
   } else if (parseFloat(rate2Input.value) === 0 || !rate2Input.value) {
-    // If it was zero and now it's a normal method, set to default exchange rate
-    rate2Input.value = state.defaultExchangeRate.toFixed(2);
+    // If it was zero and now it's a normal method, set to default exchange rate (unrounded)
+    rate2Input.value = rateInputValue(state.defaultExchangeRate);
   }
   
   // The payment method drives the receipt number — re-sync it.
@@ -33239,7 +33261,12 @@ function syncReceiptSerialWithPaymentMethods({ reissue = false } = {}) {
     const legacySInGroup = prefix === 'S' && isEditingSaved && /^\d+$/.test(current) && _storedWasPureSGroup;
 
     if (!current || (reissue && !inThisGroup && !legacySInGroup)) {
-      const nextSerial = getNextAutoSerialNumber(autoMethod);
+      // A saved receipt back in its own group takes its own number back: max+1 (B5 -> Sadad E1 ->
+      // Bank Transfer B6) left B5 held by no receipt while the customer's copy still says B5.
+      const own = isEditingSaved ? String(_stored.serialNumber || _stored.finalReceiptNo || '').trim() : '';
+      const ownInThisGroup = (isAutoSerialNumber(own) && own.toUpperCase().startsWith(prefix))
+        || (prefix === 'S' && /^\d+$/.test(own) && _storedWasPureSGroup);
+      const nextSerial = ownInThisGroup ? own : getNextAutoSerialNumber(autoMethod);
       if (nextSerial && nextSerial !== current) {
         serialInput.value = nextSerial;
         showNotification(
@@ -34235,7 +34262,9 @@ async function _saveReceiptFromModalInner(sure) {
     const newPayments = _keptStoredDebt ? oldPayments : status === 'Not Paid'
       ? (receipt.plannedPayments || [])
       : (receipt.payments || []);
-    if (Security.stableJson(oldPayments) !== Security.stableJson(newPayments)) {  // key order is not a change
+    // A Rate 1 stored as the server's 0.001 is the 0 the form sends back: not a change.
+    const asSent = rows => (Array.isArray(rows) ? rows.map(p => (p && _isServerZeroRate1(p.rate) ? { ...p, rate: 0 } : p)) : rows);
+    if (Security.stableJson(asSent(oldPayments)) !== Security.stableJson(asSent(newPayments))) {  // key order is not a change
       changes.push({
         field: 'Payments',
         from: `${oldPayments.length} payment(s)`,

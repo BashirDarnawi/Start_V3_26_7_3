@@ -6233,7 +6233,8 @@ check('warning classifier finds real debt and cent-positive paid balance without
     const ids = notices.map(notice => notice.receipt.id).sort();
     assert(ids.join(',') === ['risk-debt-conflict', 'risk-debt-current', 'risk-debt-legacy', 'risk-debt-operational-collected', 'risk-debt-operational-partial', 'risk-hidden-owner', 'risk-paid-partial', 'risk-paid-unused'].sort().join(','), `wrong warning receipts: ${ids.join(',')}`);
     assert(notices.filter(notice => notice.kind === 'debt').length === 5, 'debt section count is wrong');
-    assert(notices.find(notice => notice.receipt.id === 'risk-debt-conflict')?.cents === 5000, 'conflicting legacy debt fields did not follow the authoritative local/rate value');
+    // The server's debt rule reads the USD debt first (_financial_due_total since 2026-08), as the receipt card does: $100, not 500 / 10.
+    assert(notices.find(notice => notice.receipt.id === 'risk-debt-conflict')?.cents === 10000, 'conflicting legacy debt fields did not follow the authoritative USD debt');
     assert(notices.find(notice => notice.receipt.id === 'risk-debt-operational-partial')?.cents === 3000 && notices.find(notice => notice.receipt.id === 'risk-debt-operational-collected')?.cents === 3000, 'operational collection incorrectly hid or reduced a still-Not-Paid customer debt');
     assert(notices.find(notice => notice.receipt.id === 'risk-paid-partial')?.cents === 600, 'partial paid balance did not subtract ad usage');
     assert(!ids.includes('risk-paid-full') && !ids.includes('risk-paid-dust'), 'fully used or sub-cent paid balance triggered a warning');
