@@ -2699,12 +2699,12 @@ function buildServerAdMutationData(adUpdates, { create = false } = {}) {
   } else {
     delete data.driverBudgetUSD;
   }
-  // The server derives these from the funding rows (a sent total could be forged) and stamps
-  // customerName from customerId; only the allocation requests stay inputs.
+  // The server derives these from the funding rows (a sent total could be forged), keeps its own
+  // pre-refund stamps and stamps customerName from customerId; only the allocation requests stay inputs.
   for (const field of [
     'amountUSD', 'amountLocal', 'receiptIds', 'fundingReceiptId',
     'dueAmountToUseUSD', 'hasMergedPaidFunds', 'isPaid', 'initialAmountUSD',
-    'spentUSD', 'canceledBy', 'customerName'
+    'spentUSD', 'canceledBy', 'customerName', 'preRefundStatus', 'preRefundSpentUSD'
   ]) delete data[field];
   if (create) {
     data.recordType = 'ad';
@@ -2803,7 +2803,12 @@ function getAdCommittedFundingTotalUSD(ad) {
 
 // SETTLE (terminal ads): the debt flips not_paid -> paid and the committed total (paid + due) moves
 // onto PAID receipt rows to the cent, freeing the unpaid receipt. New pools or null; the server re-checks.
+// Its gate too: a terminal STATUS and no active refund. A refund's frozen baselines never sit beside a
+// flipped payment status: local mode settled a refunded debt, and undoing the refund then put the old due
+// rows back on the paid receipt beside its new paid row ($70 drawn for a $50 ad).
 function computeTerminalSettlePools(liveAd, adUpdates) {
+  if (['Stopped', 'Canceled', 'Completed', 'Lost'].indexOf(String((liveAd && liveAd.status) || '')) === -1) return null;
+  if (['', 'None'].indexOf(String((liveAd && liveAd.refundType) || '')) === -1) return null;
   if (getAdPaymentState(liveAd) !== 'not_paid') return null;
   if (getAdPaymentState(adUpdates) !== 'paid') return null;
   const newPaid = _relinkNormalizePool(adUpdates && adUpdates.receiptAllocations);
@@ -2959,6 +2964,42 @@ async function applyLocalReceiptRelink(liveAd, pools) {
   return await updateRecord(state.ads, liveAd.id, updates);
 }
 
+// The server's settled_relink_stop_baseline (strict=False) for a local settle: the stop baseline moves from the
+// unpaid pool to the paid one only when that mapping is certain: no due money left, paid + company money equal
+// to the spend, and one paid receipt (it takes the whole original budget) or the same total. Several receipts
+// behind a partly spent ad: the original split is unknown, so the baseline stays as it is (never invented from
+// today's shares). Local first stops save no paymentStatus; theirs is this settled debt, so only a baseline
+// that names another state (Paid, Won't Pay) is left alone. An unreadable stored amount converts nothing.
+function _settledStopBaseline(settledAd, baseline) {
+  const savedStatus = String(baseline.paymentStatus ?? '').trim();
+  if (savedStatus && getAdPaymentState({ paymentStatus: savedStatus }) !== 'not_paid') return baseline;
+  try {
+    const sum = map => [...map.values()].reduce((total, amount) => total + amount, 0);
+    const paid = _localFundingMap(settledAd.receiptAllocations);
+    const paidMinor = sum(paid);
+    const companyMinor = sum(_localFundingMap(settledAd.companyFundingAllocations))
+      + _localFundingMinor(settledAd.companyDirectCoverageUSD);
+    const spentMinor = _localFundingMinor(settledAd.spentUSD !== undefined && settledAd.spentUSD !== null
+      ? settledAd.spentUSD : settledAd.amountUSD);
+    const baselineMinor = sum(_localFundingMap(baseline.receipt)) + sum(_localFundingMap(baseline.due))
+      + _localFundingMinor(baseline.dueLegacy);
+    const certain = _localFundingMap(settledAd.dueAllocations).size === 0
+      && _localFundingMinor(settledAd.dueAmountToUseUSD) === 0
+      && _localFundingMinor(settledAd.dueAmountToUseLYD) === 0
+      && paidMinor + companyMinor === spentMinor
+      && baselineMinor >= paidMinor
+      && (paid.size === 1 || baselineMinor === paidMinor);
+    if (!certain) return baseline;
+    const receipt = paid.size === 1 ? new Map([[[...paid.keys()][0], baselineMinor]]) : paid;
+    return {
+      ...baseline, receipt: _localFundingRows(receipt), due: [], merged: [],
+      dueLegacy: 0, dueLegacyReceiptId: '', paymentStatus: 'paid'
+    };
+  } catch (_) {
+    return baseline;
+  }
+}
+
 // Local mode's SETTLE (mirrors _financial_apply_relink): flip the terminal debt to Paid and move the
 // committed pools; amountUSD/spentUSD/status are omitted, so updateRecord keeps them.
 async function applyLocalReceiptSettle(liveAd, pools) {
@@ -2983,6 +3024,13 @@ async function applyLocalReceiptSettle(liveAd, pools) {
   // The ordinary Not Paid -> Paid save stamps the collection date too.
   if (!liveAd.collectionDate) updates.collectionDate = new Date().toISOString();
   Object.assign(updates, _relinkBaselineUpdates(liveAd, { paid: pools.paid, due: [] }));
+  // A settled ad is an ordinary paid ad, so its stop baseline moves to the paid pool as well: left in the due
+  // pool, a later spend correction re-planned the paid receipt from an empty paid baseline and zeroed it.
+  const stopBaseline = updates.stopAllocationBaseline || liveAd.stopAllocationBaseline;
+  if (stopBaseline && typeof stopBaseline === 'object' && !Array.isArray(stopBaseline)) {
+    const settledBaseline = _settledStopBaseline({ ...liveAd, ...updates }, stopBaseline);
+    if (settledBaseline !== stopBaseline) updates.stopAllocationBaseline = settledBaseline;
+  }
   Object.assign(updates, _relinkHistoryUpdates(liveAd, { paid: pools.paid, due: [] }, true));
   return await updateRecord(state.ads, liveAd.id, updates);
 }

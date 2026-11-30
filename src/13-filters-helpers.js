@@ -7473,6 +7473,27 @@ function toggleRefundAmount(refundType) {
   }
 }
 
+// What a refund works from, as the server's _financial_apply_refund: what the ad held BEFORE the refund, never
+// above its budget. A stopped or finished ad holds its final spend (the stop returned the rest: $30 of a stopped
+// $100 ad), a live ad its whole amount. During a refund that is the spend it replaced (preRefundStatus /
+// preRefundSpentUSD); a refund saved before those stamps existed rebuilds it as remaining spend + its refund.
+function getAdRefundEffectiveUSD(ad) {
+  const amountUSD = Math.max(parseFloat(ad?.amountUSD) || 0, 0);
+  const hasValue = value => value !== undefined && value !== null && value !== '';
+  let effectiveUSD;
+  if (!['Full', 'Partial'].includes(String(ad?.refundType || ''))) {
+    effectiveUSD = getFrozenFinalAdSpendUSD(ad) ?? amountUSD;
+  } else if (ad.preRefundStatus) {
+    effectiveUSD = getFrozenFinalAdSpendUSD({ ...ad, status: ad.preRefundStatus, spentUSD: ad.preRefundSpentUSD }) ?? amountUSD;
+  } else if (hasValue(ad.preRefundSpentUSD)) {
+    effectiveUSD = Math.max(Number(ad.preRefundSpentUSD) || 0, 0);
+  } else {
+    const spentUSD = hasValue(ad.spentUSD) ? Math.max(parseFloat(ad.spentUSD) || 0, 0) : amountUSD;
+    effectiveUSD = spentUSD + Math.max(parseFloat(ad.refundAmount) || 0, 0);
+  }
+  return Math.round(Math.min(effectiveUSD, amountUSD) * 100) / 100;
+}
+
 async function saveRefund() {
   const adId = state.modalData.id;
   const ad = state.ads.find(a => a.id === adId) || state.modalData;
@@ -7486,15 +7507,23 @@ async function saveRefund() {
   let refundAmount = parseFloat(document.getElementById('refund-amount').value) || 0;
   const refundStatus = document.getElementById('refund-status').value;
   const amountUSD = parseFloat(ad.amountUSD) || 0;
-  // A refund is between 0 and the ad's amount.
-  refundAmount = Math.min(Math.max(refundAmount, 0), amountUSD);
+  const refundActive = ['Full', 'Partial'].includes(String(ad.refundType || ''));
+  // Local mode refunds from what the ad still holds (a stopped ad's spend, not its budget). A server save sends
+  // the typed amount capped at the budget as before: the server applies that rule itself.
+  const effectiveUSD = getAdRefundEffectiveUSD(ad);
+  // A refund is between 0 and that amount.
+  refundAmount = Math.min(Math.max(refundAmount, 0), isServerModeEnabled() ? amountUSD : effectiveUSD);
   if (refundType === 'None') refundAmount = 0;
 
   const updates = {
     refundType,
     refundAmount: refundType !== 'None' ? refundAmount : 0,
     refundStatus: refundType !== 'None' ? refundStatus : undefined,
-    status: refundType !== 'None' ? 'Canceled' : state.modalData.status,
+    // Undo returns to the status from before the refund (an old refund without the stamp keeps its own, as on
+    // the server): reusing the refunded ad's own "Canceled" left an undone live ad finished, never toppable.
+    status: refundType !== 'None'
+      ? 'Canceled'
+      : (refundActive ? String(ad.preRefundStatus || ad.status || 'Active') : state.modalData.status),
     canceledBy: refundType !== 'None' ? state.currentUser?.id : state.modalData.canceledBy
   };
 
@@ -7526,7 +7555,24 @@ async function saveRefund() {
   } else {
     // A refund frees the ad's WHOLE funding: paid-receipt allocations first, then delivery-DUE ones
     // (reducing only the paid ones kept due credit locked forever), both from frozen baselines (idempotent).
+    // A Not Paid In Shop ad mixing paid credit with an unpaid receipt's promise returns the PROMISE first, like
+    // the server's is_mixed_shop_debt: of $4.63 paid + $0.37 due, a $0.50 refund releases all $0.37 of debt and
+    // only $0.13 of paid credit (paid-first kept the customer owing $0.37 and freed paid money instead).
+    const _hasFunding = rows => Array.isArray(rows) && rows.some(a => a && a.receiptId && (parseFloat(a.amountUSD) || 0) > 0);
+    const mixedShopDebt = getAdPaymentState(ad) === 'not_paid' && String(ad.collectionMethod || '') === 'in_shop'
+      && _hasFunding(Array.isArray(ad.refundAllocationBaseline) ? ad.refundAllocationBaseline : ad.receiptAllocations)
+      && _hasFunding(Array.isArray(ad.refundDueBaseline) ? ad.refundDueBaseline : ad.dueAllocations);
     let remaining = refundAmount;
+    if (mixedShopDebt) {
+      let dueBaseline = Array.isArray(ad.refundDueBaseline) ? ad.refundDueBaseline : null;
+      if (!dueBaseline) {
+        dueBaseline = ad.dueAllocations.map(a => ({ receiptId: a.receiptId, amountUSD: parseFloat(a.amountUSD) || 0 }));
+        updates.refundDueBaseline = dueBaseline;
+      }
+      const { arr, remaining: left } = _reduceFromBaseline(dueBaseline, remaining);
+      updates.dueAllocations = arr;
+      remaining = left;
+    }
     if ((Array.isArray(ad.receiptAllocations) && ad.receiptAllocations.length) || Array.isArray(ad.refundAllocationBaseline)) {
       let baseline = Array.isArray(ad.refundAllocationBaseline) ? ad.refundAllocationBaseline : null;
       if (!baseline) {
@@ -7539,7 +7585,7 @@ async function saveRefund() {
     }
     // Rebuild due from baseline whenever a due baseline already exists (so a
     // smaller re-save correctly restores due) OR the refund reaches into due.
-    if (Array.isArray(ad.refundDueBaseline) || (remaining > 0.001 && Array.isArray(ad.dueAllocations) && ad.dueAllocations.length)) {
+    if (!mixedShopDebt && (Array.isArray(ad.refundDueBaseline) || (remaining > 0.001 && Array.isArray(ad.dueAllocations) && ad.dueAllocations.length))) {
       let dueBaseline = Array.isArray(ad.refundDueBaseline) ? ad.refundDueBaseline : null;
       if (!dueBaseline) {
         dueBaseline = ad.dueAllocations.map(a => ({ receiptId: a.receiptId, amountUSD: parseFloat(a.amountUSD) || 0 }));
@@ -7573,11 +7619,21 @@ async function saveRefund() {
     // already folded legacy LYD into a row, so clearing it loses nothing (a stale value re-locks the credit).
     updates.dueAmountToUseLYD = 0;
   }
-  // Derived from the ad amount (not compounding). Undoing (None) restores the
-  // full spend by clearing spentUSD.
-  updates.spentUSD = refundType !== 'None'
-    ? Math.max(Math.round((amountUSD - refundAmount) * 100) / 100, 0)
-    : undefined;
+  // Spend is derived from the pre-refund amount (never compounding), and the refund that starts the lifecycle
+  // remembers the status and spend it replaced, as the server's preRefundStatus / preRefundSpentUSD. Undo puts
+  // the spend back (clearing it made a stopped ad's spend read as its whole budget); "None" on an ad with no
+  // active refund leaves its spend alone.
+  if (refundType !== 'None') {
+    updates.spentUSD = Math.max(Math.round((effectiveUSD - refundAmount) * 100) / 100, 0);
+    updates.preRefundStatus = refundActive && ad.preRefundStatus ? ad.preRefundStatus : String(ad.status || 'Active');
+    if (!refundActive) updates.preRefundSpentUSD = ad.spentUSD !== undefined && ad.spentUSD !== null ? ad.spentUSD : undefined;
+  } else {
+    if (refundActive) {
+      updates.spentUSD = ad.preRefundSpentUSD !== undefined && ad.preRefundSpentUSD !== null ? ad.preRefundSpentUSD : undefined;
+    }
+    updates.preRefundStatus = undefined;
+    updates.preRefundSpentUSD = undefined;
+  }
 
   const saveBtn = document.querySelector('button[onclick="saveRefund()"]');
   _refundSavingId = adId;
