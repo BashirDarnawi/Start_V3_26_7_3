@@ -6,13 +6,15 @@ dicts — no database, no request context — and mirrors the frontend's money
 readers. main.py imports these names back; the moved functions behave exactly
 as before. Some functions are NEW here rather than moved:
 _financial_rowless_driver_gap, _financial_unfunded_spend_is_debt,
-_financial_shop_debt_link, _financial_ad_holds_due_promise and the
-trusted-rate LYD mirror helpers (_financial_trusted_rate,
-_financial_legacy_lyd_due_minor, _financial_unpriced_lyd_due,
-_financial_refund_lyd_fields); see their docstrings.
+_financial_shop_debt_link, _financial_ad_holds_due_promise,
+_financial_topup_base_end and the trusted-rate LYD mirror helpers
+(_financial_trusted_rate, _financial_legacy_lyd_due_minor,
+_financial_unpriced_lyd_due, _financial_refund_lyd_fields); see their
+docstrings.
 """
 
 import re
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
@@ -577,3 +579,33 @@ def _financial_shop_debt_link(ad: dict[str, Any]) -> str:
     ):
         return ""
     return receipt_id
+
+
+def _financial_topup_base_end(ad: dict[str, Any]) -> str | None:
+    """Return the ad's end date before any top-up (endDate minus every extension day), or None.
+
+    A top-up save rebuilds endDate as initialEndDate + the extension days of
+    the whole list, so initialEndDate must follow an end date moved in an
+    ordinary edit, the way _financial_derive_ad re-derives initialAmountUSD.
+    It did not: Edit Ad re-based it only while the list was non-empty, and the
+    next money-only top-up silently put the old end date back. Only an ad that
+    has top-ups or already carries initialEndDate gets one (a plain ad gains
+    no field). None, so the stored value stays, when it cannot be worked out
+    exactly: no or unreadable end date, or a stored extension that is not a
+    whole number of days within what _financial_topups accepts. Same UTC "Z"
+    form as main._iso_utc.
+    """
+    raw = ad.get("topUps")
+    topups = [row for row in raw if isinstance(row, dict)] if isinstance(raw, list) else []
+    if not topups and "initialEndDate" not in ad:
+        return None
+    try:
+        end = datetime.fromisoformat(str(ad.get("endDate") or "").strip().replace("Z", "+00:00"))
+        days = [int(row.get("extendDays", 0) or 0) for row in topups]
+        if any(day < 0 or day > 36500 for day in days) or sum(days) > 36500:
+            return None
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        return (end - timedelta(days=sum(days))).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError):
+        return None

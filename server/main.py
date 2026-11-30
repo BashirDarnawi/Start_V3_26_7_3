@@ -184,6 +184,7 @@ from .financial_core import (
     _financial_rowless_driver_gap,
     _financial_rows_from_allocation_map,
     _financial_shop_debt_link,
+    _financial_topup_base_end,
     _financial_unfunded_spend_is_debt,
     _financial_usd,
 )
@@ -7797,6 +7798,9 @@ def _financial_derive_ad(
     topups = base.get("topUps") if isinstance(base.get("topUps"), list) else []
     topup_minor = sum(_financial_minor(row.get("amount"), "top-up") for row in topups if isinstance(row, dict))
     base["initialAmountUSD"] = _financial_usd(max(amount_minor - topup_minor, 0))
+    base_end = _financial_topup_base_end(base)  # initialEndDate follows an edited end date the same way
+    if base_end:
+        base["initialEndDate"] = base_end
     return base
 
 
@@ -8601,7 +8605,9 @@ def _ad_mutation_atomic(
                         "topUps": topups,
                         "receiptAllocations": supplied_allocations,
                     }
-                    base_end_raw = str(existing.get("initialEndDate") or existing.get("endDate") or "")
+                    # initialEndDate is the base only while saved top-ups exist: an empty or emptied list
+                    # left it behind an end date moved in Edit Ad, and the old end silently came back.
+                    base_end_raw = str((existing.get("initialEndDate") if old_topups else None) or existing.get("endDate") or "")
                     if base_end_raw:
                         try:
                             base_end = datetime.fromisoformat(base_end_raw.replace("Z", "+00:00"))

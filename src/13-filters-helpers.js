@@ -7112,6 +7112,31 @@ function _topUpAvailableNow(workingList) {
   return Math.round((funding.totalRemaining - (workingTotal - savedTotal)) * 100) / 100;
 }
 
+// End date before any top-up (what top-ups extend). initialEndDate is that base only while the ad has
+// saved top-ups: an empty or emptied list left it behind an end date moved in Edit Ad, and the next
+// top-up put the old end back. Same rule as the server's top-up save.
+function getAdTopUpBaseEnd(ad) {
+  return (Array.isArray(ad?.topUps) && ad.topUps.length > 0 && ad.initialEndDate) || ad?.endDate || '';
+}
+
+// Baselines an Edit Ad save stores so the next top-up builds on it: the saved amount / end date minus
+// every saved top-up. Also with an empty list once the ad carries a baseline (an emptied list left both
+// behind); an ad that never had a top-up gains none. The server re-derives both the same way.
+function getAdTopUpBaselineUpdates(ad, amountUSD, endDate) {
+  const topUps = Array.isArray(ad?.topUps) ? ad.topUps : [];
+  const out = {};
+  if (topUps.length || (ad?.initialAmountUSD != null && ad.initialAmountUSD !== '')) {
+    const topUpUSD = topUps.reduce((s, t) => s + (parseFloat(t?.amount) || 0), 0);
+    out.initialAmountUSD = Math.max(0, Math.round((amountUSD - topUpUSD) * 100) / 100);
+  }
+  const endMs = new Date(endDate).getTime();
+  if ((topUps.length || ad?.initialEndDate) && endDate && !Number.isNaN(endMs)) {
+    const topUpDays = topUps.reduce((s, t) => s + (parseInt(t?.extendDays, 10) || 0), 0);
+    out.initialEndDate = new Date(endMs - topUpDays * 86400000).toISOString();
+  }
+  return out;
+}
+
 // Live preview (user request): while typing in the Add New Top-up form the
 // Ad Details numbers update immediately — new total, new END DATE and how
 // much receipt money stays available — so nothing is a surprise after saving.
@@ -7127,7 +7152,7 @@ function _refreshTopUpPreview() {
   const newEl = document.getElementById('topup-preview-new');
   if (newEl) newEl.textContent = `${fmtUsd((base + workingTotal))}`;
 
-  const baseEnd = ad.initialEndDate || ad.endDate || '';
+  const baseEnd = getAdTopUpBaseEnd(ad);
   const endEl = document.getElementById('topup-preview-end');
   const endExtraEl = document.getElementById('topup-preview-end-extra');
   if (endEl && baseEnd && !isNaN(new Date(baseEnd).getTime())) {
@@ -7320,7 +7345,7 @@ async function saveTopUps() {
   };
 
   // End-date extension (user request): top-ups can extend the ad's run.
-  const baseEnd = ad.initialEndDate || ad.endDate || '';
+  const baseEnd = getAdTopUpBaseEnd(ad);
   const totalExtendDays = allTopUps.reduce((sum, t) => sum + (parseInt(t.extendDays, 10) || 0), 0);
   let newEndDisplay = '';
   if (baseEnd && !isNaN(new Date(baseEnd).getTime())) {

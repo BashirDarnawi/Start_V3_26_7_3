@@ -1820,7 +1820,7 @@ function renderModal() {
       const topUpWorkingTotal = existingTopUps.reduce((sum, t) => sum + (t.amount || 0), 0);
       // End-date preview: base end (before any top-up) + every extension day
       // in the working list — live, so the user sees the new end before saving.
-      const topUpBaseEnd = topUpAd.initialEndDate || topUpAd.endDate || '';
+      const topUpBaseEnd = getAdTopUpBaseEnd(topUpAd);
       const topUpWorkingDays = existingTopUps.reduce((sum, t) => sum + (parseInt(t.extendDays, 10) || 0), 0);
       const topUpBaseEndOk = topUpBaseEnd && !isNaN(new Date(topUpBaseEnd).getTime());
       const topUpNewEnd = topUpBaseEndOk ? new Date(new Date(topUpBaseEnd).getTime() + topUpWorkingDays * 86400000) : null;
@@ -3833,16 +3833,9 @@ async function handleModalSubmit() {
       }
 
       // saveTopUps derives amount and end date from initialAmountUSD/initialEndDate + the top-ups: rebase
-      // them on this save, or the next top-up save reverted this edit (and re-charged the receipt).
-      if (isEdit && Array.isArray(state.modalData?.topUps) && state.modalData.topUps.length > 0) {
-        const topUpUSD = state.modalData.topUps.reduce((s, t) => s + (parseFloat(t.amount) || 0), 0);
-        const topUpDays = state.modalData.topUps.reduce((s, t) => s + (parseInt(t.extendDays, 10) || 0), 0);
-        adUpdates.initialAmountUSD = Math.max(0, Math.round((amountUSD - topUpUSD) * 100) / 100);
-        const endMs = new Date(adUpdates.endDate).getTime();
-        if (!Number.isNaN(endMs)) {
-          adUpdates.initialEndDate = new Date(endMs - topUpDays * 86400000).toISOString();
-        }
-      }
+      // them on this save, or the next top-up save reverted this edit (and re-charged the receipt). Also
+      // with an emptied list: its baselines stayed behind and the next top-up undid the edit.
+      if (isEdit) Object.assign(adUpdates, getAdTopUpBaselineUpdates(state.modalData, amountUSD, adUpdates.endDate));
 
       // Liquidity window integrity: budget growth in an ordinary edit spends money like a top-up, so log it
       // (append-only, dated) for the window. Shrinking is never logged; returned money goes through refunds.
