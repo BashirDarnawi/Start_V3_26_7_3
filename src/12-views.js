@@ -1055,7 +1055,7 @@ function getAllowedPostLoginView(user, requestedView) {
   if (!user || !Object.prototype.hasOwnProperty.call(VIEW_TO_PATH, view)) return null;
   if (isAdminRole(user.role)) return view;
   if (PLATFORM_ADMIN_ONLY_VIEWS.has(view)) return null;
-  if (view === 'delivery-dashboard' && isDeliveryRole(user.role)) return view;
+  if ((view === 'delivery-dashboard' || view === 'deliveries') && isDeliveryRole(user.role)) return view;  // as the router
   return userCanAccessView(user, view) ? view : null;
 }
 

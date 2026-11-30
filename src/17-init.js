@@ -397,6 +397,9 @@ async function init() {
   // Theme and direction already applied at start
   setupUrlRouting();
   
+  // Read before the address rewrite below: updateUrlForView() drops it for a signed-in user.
+  const connectString = new URLSearchParams(window.location.search).get('sys_connect');
+
   // URL Routing: If user is logged in, check URL for initial view
   if (state.currentUser) {
     const urlView = getViewFromUrl();
@@ -408,7 +411,7 @@ async function init() {
       const canAccess = isPlatformView
         ? isCurrentUserAdmin()
         : (isCurrentUserAdmin() || userCanAccessView(state.currentUser, urlView) ||
-           (urlView === 'delivery-dashboard' && isDeliveryRole(state.currentUser?.role)));
+           ((urlView === 'delivery-dashboard' || urlView === 'deliveries') && isDeliveryRole(state.currentUser?.role)));
       if (canAccess) {
         state.currentView = urlView;
         // Re-apply what the link carries (Clothes tab, service id)
@@ -427,8 +430,6 @@ async function init() {
   setLoadingStatus(state.language === 'ar' ? 'جاهز!' : 'Ready!');
   
   // Check for cloud sync URL parameter (with security validation)
-  const params = new URLSearchParams(window.location.search);
-  const connectString = params.get('sys_connect');
   if (connectString && state.serverMode) {
     // Server mode: a link never points this device's data elsewhere.
     addSecurityLog('cloud_connect_rejected', 'sys_connect ignored in server mode');
@@ -468,9 +469,11 @@ async function init() {
         };
         showNotification(state.language === 'ar' ? 'تم توصيل النظام' : 'System Connected', state.language === 'ar' ? 'جارٍ مزامنة البيانات...' : 'Synchronizing data...', 'success');
 
-        // Remove param from URL
-        const newUrl = window.location.protocol + "//" + window.location.host + window.location.pathname;
-        window.history.pushState({path:newUrl},'',newUrl);
+        // Remove the param from the URL in place (a push left a duplicate entry for Back).
+        const rest = new URLSearchParams(window.location.search);
+        rest.delete('sys_connect');
+        const restQs = rest.toString();
+        window.history.replaceState(window.history.state, '', window.location.pathname + (restQs ? `?${restQs}` : ''));
       }
     } catch (e) {
       addSecurityLog('cloud_connect_error', e.message);

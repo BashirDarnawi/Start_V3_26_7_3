@@ -111,7 +111,10 @@ function adsStudioUrlParams() {
 function openAddress(view, query) {
   const path = VIEW_TO_PATH[view];
   if (!path) return navigateTo(view);
-  try { window.history.pushState({ view }, '', `${path}${query ? `?${query}` : ''}`); } catch (_) {}
+  const search = query ? `?${query}` : '';
+  // The section already on screen (a repeat sidebar press) replaces its entry: a duplicate made Back a dead press.
+  const samePlace = window.location.pathname === path && (window.location.search || '') === search;
+  try { window.history[samePlace ? 'replaceState' : 'pushState']({ view }, '', `${path}${search}`); } catch (_) {}
   restoreViewStateFromUrl(view);
   navigateToInternal(view, false);
 }
@@ -686,6 +689,9 @@ function getCommandPaletteEntityCommands(searchTerm) {
         section: isAr ? 'نتائج الوصولات' : 'Receipt results',
         action: () => commandPaletteNavigate('receipts', () => {
           state.receiptSearch = serial || String(customer?.name || '');
+          // An earlier customer/receipt link would hide the found receipt.
+          state.receiptCustomerFilter = '';
+          state.receiptRecordFilter = '';
           state.receiptStatusFilter = 'all';
           state.receiptPaymentFilter = 'all';
           state.receiptDateFilter = 'all';
@@ -705,7 +711,7 @@ function getCommandPaletteEntityCommands(searchTerm) {
         description: [isAr ? 'صفحة' : 'Page', page.category].filter(Boolean).join(' • '),
         icon: 'file-text',
         section: isAr ? 'نتائج الصفحات' : 'Page results',
-        action: () => commandPaletteNavigate('pages', () => { state.pageSearch = label; })
+        action: () => commandPaletteNavigate('pages', () => { state.pageSearch = label; state.pageOwnerFilter = 'all'; })
       });
     });
   }
@@ -730,6 +736,7 @@ function getCommandPaletteEntityCommands(searchTerm) {
         action: () => commandPaletteNavigate('ads', () => {
           state.adSearch = searchValue;
           state.adFilters = { status: 'all', payment: 'all', page: 'all' };
+          state.adReceiptFilter = '';
         })
       });
     });

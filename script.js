@@ -14765,7 +14765,10 @@ function adsStudioUrlParams() {
 function openAddress(view, query) {
   const path = VIEW_TO_PATH[view];
   if (!path) return navigateTo(view);
-  try { window.history.pushState({ view }, '', `${path}${query ? `?${query}` : ''}`); } catch (_) {}
+  const search = query ? `?${query}` : '';
+  // The section already on screen (a repeat sidebar press) replaces its entry: a duplicate made Back a dead press.
+  const samePlace = window.location.pathname === path && (window.location.search || '') === search;
+  try { window.history[samePlace ? 'replaceState' : 'pushState']({ view }, '', `${path}${search}`); } catch (_) {}
   restoreViewStateFromUrl(view);
   navigateToInternal(view, false);
 }
@@ -15340,6 +15343,9 @@ function getCommandPaletteEntityCommands(searchTerm) {
         section: isAr ? 'نتائج الوصولات' : 'Receipt results',
         action: () => commandPaletteNavigate('receipts', () => {
           state.receiptSearch = serial || String(customer?.name || '');
+          // An earlier customer/receipt link would hide the found receipt.
+          state.receiptCustomerFilter = '';
+          state.receiptRecordFilter = '';
           state.receiptStatusFilter = 'all';
           state.receiptPaymentFilter = 'all';
           state.receiptDateFilter = 'all';
@@ -15359,7 +15365,7 @@ function getCommandPaletteEntityCommands(searchTerm) {
         description: [isAr ? 'صفحة' : 'Page', page.category].filter(Boolean).join(' • '),
         icon: 'file-text',
         section: isAr ? 'نتائج الصفحات' : 'Page results',
-        action: () => commandPaletteNavigate('pages', () => { state.pageSearch = label; })
+        action: () => commandPaletteNavigate('pages', () => { state.pageSearch = label; state.pageOwnerFilter = 'all'; })
       });
     });
   }
@@ -15384,6 +15390,7 @@ function getCommandPaletteEntityCommands(searchTerm) {
         action: () => commandPaletteNavigate('ads', () => {
           state.adSearch = searchValue;
           state.adFilters = { status: 'all', payment: 'all', page: 'all' };
+          state.adReceiptFilter = '';
         })
       });
     });
@@ -16817,7 +16824,7 @@ function getAllowedPostLoginView(user, requestedView) {
   if (!user || !Object.prototype.hasOwnProperty.call(VIEW_TO_PATH, view)) return null;
   if (isAdminRole(user.role)) return view;
   if (PLATFORM_ADMIN_ONLY_VIEWS.has(view)) return null;
-  if (view === 'delivery-dashboard' && isDeliveryRole(user.role)) return view;
+  if ((view === 'delivery-dashboard' || view === 'deliveries') && isDeliveryRole(user.role)) return view;  // as the router
   return userCanAccessView(user, view) ? view : null;
 }
 
@@ -46092,6 +46099,9 @@ async function init() {
   // Theme and direction already applied at start
   setupUrlRouting();
   
+  // Read before the address rewrite below: updateUrlForView() drops it for a signed-in user.
+  const connectString = new URLSearchParams(window.location.search).get('sys_connect');
+
   // URL Routing: If user is logged in, check URL for initial view
   if (state.currentUser) {
     const urlView = getViewFromUrl();
@@ -46103,7 +46113,7 @@ async function init() {
       const canAccess = isPlatformView
         ? isCurrentUserAdmin()
         : (isCurrentUserAdmin() || userCanAccessView(state.currentUser, urlView) ||
-           (urlView === 'delivery-dashboard' && isDeliveryRole(state.currentUser?.role)));
+           ((urlView === 'delivery-dashboard' || urlView === 'deliveries') && isDeliveryRole(state.currentUser?.role)));
       if (canAccess) {
         state.currentView = urlView;
         // Re-apply what the link carries (Clothes tab, service id)
@@ -46122,8 +46132,6 @@ async function init() {
   setLoadingStatus(state.language === 'ar' ? 'جاهز!' : 'Ready!');
   
   // Check for cloud sync URL parameter (with security validation)
-  const params = new URLSearchParams(window.location.search);
-  const connectString = params.get('sys_connect');
   if (connectString && state.serverMode) {
     // Server mode: a link never points this device's data elsewhere.
     addSecurityLog('cloud_connect_rejected', 'sys_connect ignored in server mode');
@@ -46163,9 +46171,11 @@ async function init() {
         };
         showNotification(state.language === 'ar' ? 'تم توصيل النظام' : 'System Connected', state.language === 'ar' ? 'جارٍ مزامنة البيانات...' : 'Synchronizing data...', 'success');
 
-        // Remove param from URL
-        const newUrl = window.location.protocol + "//" + window.location.host + window.location.pathname;
-        window.history.pushState({path:newUrl},'',newUrl);
+        // Remove the param from the URL in place (a push left a duplicate entry for Back).
+        const rest = new URLSearchParams(window.location.search);
+        rest.delete('sys_connect');
+        const restQs = rest.toString();
+        window.history.replaceState(window.history.state, '', window.location.pathname + (restQs ? `?${restQs}` : ''));
       }
     } catch (e) {
       addSecurityLog('cloud_connect_error', e.message);
