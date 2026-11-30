@@ -15614,12 +15614,21 @@ function mergeCloudData(remoteData) {
   // Accounts are never taken from the remote side.
   mergeArray(state.logs, remoteData.logs);
   
-  if (remoteData.defaultExchangeRate !== undefined) {
-    state.defaultExchangeRate = remoteData.defaultExchangeRate;
-  }
-  
   if (Array.isArray(remoteData.exchangeRateHistory)) {
     mergeArray(state.exchangeRateHistory, remoteData.exchangeRateHistory);
+  }
+  // The rate in use follows the merged history: its newest live row wins, as on a server load and a
+  // live-sync rate delta. The remote's bare defaultExchangeRate has no time, and the remote copy moves
+  // only on Push Now: copied as it came, it put a rate just set on this device back to the remote's
+  // older one on the next 5-second pull (the new row stayed the newest in the history), and took 0, a
+  // negative number or text as the rate. It counts only when neither side has a live rate row (a store
+  // pushed before any rate was set), and only as a number above zero.
+  const rateRows = Array.isArray(state.exchangeRateHistory) ? state.exchangeRateHistory : [];
+  if (rateRows.some(row => row && !row._deleted)) {
+    deriveDefaultExchangeRateFromHistory();
+  } else {
+    const remoteRate = parseFloat(remoteData.defaultExchangeRate);
+    if (Number.isFinite(remoteRate) && remoteRate > 0) state.defaultExchangeRate = remoteRate;
   }
   
   // Backwards compatibility: if receipts came in via ads[] (older cloud payloads)
