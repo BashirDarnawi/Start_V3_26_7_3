@@ -38,7 +38,8 @@ the doors below, in the link's own transaction:
 * ``claimed_campaign_ids(conn)``: every claimed Meta campaign id (discovery reads it once a pass).
   The claim lookups filter in SQL through the index idx_ad_campaign_requests_meta_campaign.
 * ``reverse_link_removal(conn, repair_id)``: the studio UNLINK restores the copies its link removed
-  (reverse_repair of the link's reversal record; a closed month refuses with the usual 423).
+  (reverse_repair of the link's reversal record; a closed month refuses with the usual 423), for every
+  removal ``link_removal_ids`` finds for that request and campaign (a marker's claim stores no id).
 
 Platform code (D36): it may read Manager's ``ads`` and money rows and Ads Studio's
 ``adCampaignRequests``; systems reach them only through platform doors. The SQL runs on PostgreSQL
@@ -297,13 +298,13 @@ def _lock_page_rows(conn: Any, page_ids: Iterable[str]) -> dict[str, dict[str, A
     return _load_ads(conn, ids, lock=True, entity_type=PAGES_TYPE)
 
 
-def _untouched_import_page(conn: Any, row: Mapping[str, Any] | None) -> bool:
-    """True for a live Manager page that is still only what Meta's automatic import made of a
-    Facebook page: imported by it (an audit ``meta_import`` row), never touched by a person (no
-    audit row but the import's and this module's), no owner, and no other live Manager ad on it."""
-    if not row or bool(row["deleted"]):
+def _import_made_page(conn: Any, row: Mapping[str, Any] | None, *, deleted: bool) -> bool:
+    """True for a Manager page (live, or deleted by a link's removal) that is still only what Meta's
+    automatic import made of a Facebook page: imported by it (an audit ``meta_import`` row), never
+    touched by a person (no audit row but the import's and this module's) and no owner."""
+    if not row or bool(row["deleted"]) != deleted:
         return False
-    data, page_id = _data(row), str(row["id"])
+    data = _data(row)
     owners = data.get("customerIds")
     if (
         data.get("metaImportSource") != "meta_ads" or data.get("metaImportState") != "needs_owner"
@@ -312,10 +313,17 @@ def _untouched_import_page(conn: Any, row: Mapping[str, Any] | None) -> bool:
         return False
     actions = set(conn.execute(
         text("SELECT DISTINCT action FROM audit_logs WHERE resource_type = :type AND resource_id = :id"),
-        {"type": PAGES_TYPE, "id": page_id},
+        {"type": PAGES_TYPE, "id": str(row["id"])},
     ).scalars().all())
-    if "meta_import" not in actions or not actions <= {"meta_import", AUDIT_ACTION}:
+    # A deleted one must have been removed here (a person's delete or merge writes its own audit row).
+    return "meta_import" in actions and actions <= {"meta_import", AUDIT_ACTION} and (not deleted or AUDIT_ACTION in actions)
+
+
+def _untouched_import_page(conn: Any, row: Mapping[str, Any] | None) -> bool:
+    """True for a live import-made page (_import_made_page) no other live Manager ad uses."""
+    if not _import_made_page(conn, row, deleted=False):
         return False
+    page_id = str(row["id"])
     sql = json_fields_select_sql(("pageId",), ("id",), "type = :type AND deleted = false AND data_json LIKE :pattern ESCAPE '!'")
     others = conn.execute(text(sql), {"type": ADS_TYPE, "pattern": f"%{_like_literal(json_dumps(page_id))}%"}).mappings()
     return not any(str(other.get("f_pageid") or "").strip() == page_id for other in others)
@@ -634,7 +642,9 @@ def reverse_repair(conn: Any, reversal: Any, *, actor_id: str | None = None) -> 
     All or nothing: if any row or decision changed after the repair, or a removed row's financial month
     was closed since, nothing is changed. A month being closed or unlocked right now raises 409.
     A page a studio link removed with its copy (``removedPages``) comes back too, unless it is already
-    back, gone, or a newer page now holds its Facebook page id (restoring it would duplicate that page).
+    back, gone, or a newer page now holds its Facebook page id (restoring it would duplicate that page);
+    so does a restored copy's page another link's removal took, on the same terms. A listed page whose
+    stamp alone moved comes back while it is still only import-made (_import_made_page).
     """
     if not isinstance(reversal, dict) or reversal.get("kind") != REVERSAL_KIND or reversal.get("version") != 1:
         raise CollisionRepairError("This is not a collision repair reversal file.")
@@ -678,16 +688,28 @@ def reverse_repair(conn: Any, reversal: Any, *, actor_id: str | None = None) -> 
         current = state["kept"].get(str(item["adId"]))
         if not isinstance(current, dict) or current.get("repairId") != repair_id:
             problems.append(f"the keep decision for {item['adId']} changed after the repair")
-    page_rows = _lock_page_rows(conn, (str(item["pageId"]) for item in removed_pages)) if removed_pages else {}
+    listed_pages = {str(item["pageId"]) for item in removed_pages}
+    # A restored copy's page another link's removal took (with its last live copy) comes back too, so
+    # the copy never points at a deleted page; never one a person touched (_import_made_page).
+    other_pages = {str(_data(row).get("pageId") or "").strip() for row in rows.values()} - listed_pages - {""}
+    page_rows = _lock_page_rows(conn, listed_pages | other_pages) if listed_pages or other_pages else {}
     pages_back: list[dict[str, Any]] = []
     for item in removed_pages:
         row = page_rows.get(str(item["pageId"]))
         if row is None or not bool(row["deleted"]):
             continue  # gone, or already back: nothing to restore
-        if int(row["last_modified"] or 0) != item["lastModifiedAfter"] or _sha256(row["data_json"]) != item["dataSha256"]:
+        stamp = int(row["last_modified"] or 0)
+        # Only the stamp moved: another link's reversal restored it and a later removal took it again.
+        relisted = stamp != item["lastModifiedAfter"] and _import_made_page(conn, row, deleted=True)
+        if (stamp != item["lastModifiedAfter"] and not relisted) or _sha256(row["data_json"]) != item["dataSha256"]:
             problems.append(f"page {item['pageId']} changed after the repair")
         elif not _live_page_holds(conn, str(_data(row).get("metaPageId") or "").strip()):
-            pages_back.append(item)
+            pages_back.append({**item, "lastModifiedAfter": stamp})
+    for page_id in sorted(other_pages):
+        row = page_rows.get(page_id)
+        meta_page = str(_data(row).get("metaPageId") or "").strip() if row else ""
+        if meta_page and _import_made_page(conn, row, deleted=True) and not _live_page_holds(conn, meta_page):
+            pages_back.append({"pageId": page_id, "lastModifiedAfter": int(row["last_modified"] or 0)})
     if problems:
         raise CollisionRepairError("The reversal was refused: " + "; ".join(problems) + ".")
     for entity_type, key, items in ((ADS_TYPE, "adId", removed), (PAGES_TYPE, "pageId", pages_back)):
@@ -714,7 +736,7 @@ def reverse_repair(conn: Any, reversal: Any, *, actor_id: str | None = None) -> 
         "restored": [str(item["adId"]) for item in removed],
         "keepDecisionsUndone": [str(item["adId"]) for item in kept],
     }
-    if removed_pages:
+    if removed_pages or pages_back:
         summary["restoredPages"] = [str(item["pageId"]) for item in pages_back]
     _audit(conn, actor_id, ADS_TYPE, repair_id,
            f"Studio collision repair reversed: restored {len(removed)} core ads, undid {len(kept)} keep decisions",
@@ -893,6 +915,35 @@ def remove_untouched_copies(
                {"repairId": repair_id, "lastModifiedBefore": item["lastModifiedBefore"], "trigger": "studio_link"})
     return {"repairId": repair_id, "removed": [item["adId"] for item in removed], "kept": kept,
             "removedPages": [item["pageId"] for item in removed_pages]}
+
+
+def link_removal_ids(conn: Any, campaign_id: Any, request_id: Any) -> list[str]:
+    """The repair ids of every removal this studio request's claims of this Meta campaign made (the
+    ``studio_link`` summary rows of remove_untouched_copies), oldest first. The unlink reverses each one
+    not reversed yet: a live/paused marker's claim stored no id (nor did a desk link after it)."""
+    campaign, request = str(campaign_id or "").strip(), str(request_id or "")[:80]
+    if not _META_CAMPAIGN_ID_RE.fullmatch(campaign) or not request:
+        return []
+    rows = conn.execute(
+        text(
+            "SELECT resource_id, metadata_json FROM audit_logs WHERE action = :action AND resource_type = :type "
+            "AND metadata_json LIKE :pattern ESCAPE '!' ORDER BY ts, id"
+        ),
+        {"action": AUDIT_ACTION, "type": ADS_TYPE, "pattern": f"%{_like_literal(json_dumps(request))}%"},
+    ).all()
+    found: list[str] = []
+    for resource_id, raw in rows:
+        try:
+            record = json_loads(raw or "{}")
+        except ValueError:
+            continue
+        if (
+            isinstance(record, dict) and record.get("kind") == REVERSAL_KIND and record.get("trigger") == "studio_link"
+            and record.get("studioRequestId") == request and str(record.get("metaCampaignId") or "") == campaign
+            and _REPAIR_ID_RE.fullmatch(str(resource_id)) and str(resource_id) not in found
+        ):
+            found.append(str(resource_id))
+    return found
 
 
 def reverse_link_removal(conn: Any, repair_id: Any, actor_id: str | None = None) -> list[str]:

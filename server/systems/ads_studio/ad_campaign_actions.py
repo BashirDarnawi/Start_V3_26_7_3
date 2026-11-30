@@ -1441,7 +1441,8 @@ def _unlink_meta_campaign(
     request row, the campaign's claim): publishStatus '', metaCampaignId, metaAdAccountId,
     metaCampaignName, linkedAt/linkedBy and publishedAt/publishedBy cleared (the claim is released),
     and the Manager copies that link removed restored (meta_collisions.reverse_link_removal with the
-    stored collisionRepairId; a closed month refuses the whole unlink with the closed-month 423). A
+    stored collisionRepairId and every other removal link_removal_ids finds, e.g. a marker's claim;
+    a closed month refuses the whole unlink with the closed-month 423). A
     restore the reversal refuses otherwise (a copy changed or is gone) is flagged in
     ``restoreProblem``, never a refusal. The result is kept in ``metaUnlinkResult``.
 
@@ -1485,13 +1486,20 @@ def _unlink_meta_campaign(
                 pass  # another request's claim is not this unlink's to release
             stored = data.get("metaLinkResult") if isinstance(data.get("metaLinkResult"), dict) else {}
             link = stored if str(stored.get("metaCampaignId") or "") == meta_id else {}  # this campaign's link only
-            repair_id = str(link.get("collisionRepairId") or "")
+            # The stored id, then every other removal this request's claims of the campaign made (a
+            # live/paused marker stored none); one already reversed restores nothing.
+            repair_ids = list(dict.fromkeys(filter(None, [
+                str(link.get("collisionRepairId") or ""), *_collisions.link_removal_ids(conn, meta_id, campaign_id),
+            ])))
+            repair_id = ",".join(repair_ids)
             restored: list[str] = []
-            problem = ""
-            try:
-                restored = _collisions.reverse_link_removal(conn, repair_id, actor_id or None)
-            except _collisions.CollisionRepairError as error:
-                problem = str(error)[:500]  # flagged, not refused: the claim is still released
+            problems: list[str] = []
+            for one in repair_ids:
+                try:
+                    restored += _collisions.reverse_link_removal(conn, one, actor_id or None)
+                except _collisions.CollisionRepairError as error:
+                    problems.append(str(error))  # flagged, not refused: the claim is still released
+            problem = "; ".join(problems)[:500]
             previous = str(link.get("previousMetaName") or "")
             rename_back = link.get("renamed") is True and bool(previous) and not _meta.is_studio_campaign_name(previous)
             account = _account_digits(data.get("metaAdAccountId"))
