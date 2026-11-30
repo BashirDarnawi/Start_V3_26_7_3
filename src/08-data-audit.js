@@ -13,6 +13,8 @@ function getMonotonicTime() {
 // Per-record PATCH chains (server mode), keyed `${collection}:${id}`: a rapid second edit waits for the
 // first PATCH's echo and uses its server _lastModified as the baseline (the client stamp was a false 409).
 const _patchChains = new Map();
+// Chain key -> the server _lastModified of its last successful PATCH/settle reply.
+const _patchChainStamps = new Map();
 // Optimistic copy -> the last server-confirmed copy behind it (see updateRecord).
 const _patchConfirmedBase = new WeakMap();
 
@@ -170,9 +172,11 @@ function addRecord(array, record) {
             }
           } catch (_) {}
         }
-        // Rollback on failure
+        // Rollback on failure, only while the slot still holds our optimistic row: live sync may have
+        // installed the committed server copy mid-flight (a lost answer), and that copy stays.
         const idx = array.findIndex(x => x && x.id === id);
-        if (idx !== -1) array.splice(idx, 1);
+        if (idx !== -1 && array[idx] === localRecord) array.splice(idx, 1);
+        else if (idx !== -1 && serverRecordMatchesCreateRetry(array[idx], cleanRecord)) return true;
         if (collectionName) markCollectionDirty(collectionName);
         saveState();
         // Handle 401 - session expired, prompt re-login
@@ -768,9 +772,14 @@ function updateRecord(array, id, updates, expectedLastModified) {
         let expected;
         if (_queuedBehind) {
           const cur = array.find(x => x && x.id === id);
-          expected = (cur && Number.isFinite(Number(cur._lastModified)))
-            ? Number(cur._lastModified)
-            : (_providedExpected != null ? _providedExpected : (old._lastModified || 0));
+          // A refused settle/convert echo leaves a queued edit's optimistic copy (client stamp) in the
+          // slot: send the predecessor's server stamp instead (the client stamp is a false 409).
+          const echoed = _patchChainStamps.get(_patchChainKey);
+          expected = (cur && _patchConfirmedBase.has(cur) && Number.isFinite(echoed))
+            ? echoed
+            : (cur && Number.isFinite(Number(cur._lastModified)))
+              ? Number(cur._lastModified)
+              : (_providedExpected != null ? _providedExpected : (old._lastModified || 0));
         } else {
           expected = _providedExpected != null ? _providedExpected : (old._lastModified || 0);
         }
@@ -792,6 +801,9 @@ function updateRecord(array, id, updates, expectedLastModified) {
         return mutation
         .then((entityOrSettlement) => {
           _patchConfirmedBase.delete(_optimisticRecord);
+          const _echo = (_settlesReceipt || _convertsReceipt) ? entityOrSettlement?.receipt : entityOrSettlement;
+          const _echoStamp = Number(_echo?.lastModified ?? _echo?.data?._lastModified);
+          if (Number.isFinite(_echoStamp)) _patchChainStamps.set(_patchChainKey, _echoStamp);
           if (_settlesReceipt || _convertsReceipt) {
             const settlement = entityOrSettlement;
             const [savedReceipt] = applyValidatedServerEntityBatch([
@@ -860,7 +872,8 @@ function updateRecord(array, id, updates, expectedLastModified) {
                     if (_volatileMatchKeys.includes(key)) return true;
                     const sent = sanitizedUpdates[key] === undefined ? null : sanitizedUpdates[key];
                     const stored = _latestData[key] === undefined ? null : _latestData[key];
-                    return JSON.stringify(sent) === JSON.stringify(stored);
+                    // As the server stores it (rounded), key order ignored (see serverRecordMatchesCreateRetry).
+                    return Security.stableJson(_serverStoredNumbers(sent, key)) === Security.stableJson(stored);
                   });
                 } catch (_) { return false; }
               };
@@ -957,7 +970,7 @@ function updateRecord(array, id, updates, expectedLastModified) {
       const _thisPatch = _prevPatch.then(ok => (ok === false ? abandonQueued() : sendPatch()), abandonQueued);
       _patchChains.set(_patchChainKey, _thisPatch);
       const cleanupPatchChain = () => {
-        if (_patchChains.get(_patchChainKey) === _thisPatch) _patchChains.delete(_patchChainKey);
+        if (_patchChains.get(_patchChainKey) === _thisPatch) { _patchChains.delete(_patchChainKey); _patchChainStamps.delete(_patchChainKey); }
       };
       // Not finally(): its derived Promise rejected unhandled even when the caller caught
       // _thisPatch. Both branches here resolve after cleanup.
@@ -1218,8 +1231,9 @@ function addAuditLog(action, resourceId, description, metadata = {}) {
     action,
     resourceId,
     resourceType: metadata.resourceType || 'Mixed',
-    category: categoryMap[action] || 'general',
-    severity: severityMap[action] || 'info',
+    // Record CRUD logs 'Create'/'Update'/'Delete': fall back to the lowercase key.
+    category: categoryMap[action] || categoryMap[String(action || '').toLowerCase()] || 'general',
+    severity: severityMap[action] || severityMap[String(action || '').toLowerCase()] || 'info',
     description,
     metadata: {
       browser: navigator.userAgent,
