@@ -257,6 +257,8 @@ def _read_company_coverage_state(
     ``collected_minor`` is customer cash already collected against this debt
     (a Delivered-but-UNDERPAID receipt). The same canonical read used for old
     entity responses takes priority over a stale cached outstanding summary.
+    ``source`` is 0 when nothing can derive the debt and the stored summary
+    was read instead: it is then the only record of what the customer owes.
     """
     gross_minor = financial_due_total(data)
     covered_minor = (
@@ -277,7 +279,19 @@ def _read_company_coverage_state(
         if data.get("customerOutstandingUSD") is not None
         else None
     )
-    if outstanding_stored_minor is not None:
+    collected_cash_is_the_gross = (
+        str(data.get("deliveryStatus") or "").strip().lower() == "delivered"
+        and data.get("debtAmountUSD") is None
+    )
+    if outstanding_stored_minor is not None and collected_cash_is_the_gross:
+        # An older Delivered receipt saved without debtAmountUSD: the gross
+        # read above falls back to amountUSD, which is the cash the driver
+        # collected, not the debt. It bounds neither summary. Clamping by it
+        # cut the stored outstanding (and later the covered share) down to
+        # that cash, so the server refused the amount the receipt screen
+        # offers. Both stored figures are already non-negative, in-cap money.
+        outstanding_minor = outstanding_stored_minor
+    elif outstanding_stored_minor is not None:
         outstanding_minor = outstanding_stored_minor
         # Keep the two stored summaries internally consistent so a later
         # coverage run cannot mint a negative or over-reported liability.
@@ -963,6 +977,7 @@ def scan_legacy_link_coverage_gap(
     affected_customers: set[str] = set()
     total_overage_minor = 0
     all_examples: list[dict[str, Any]] = []
+    unreadable: list[str] = []
 
     for receipt_id, ads_by_id in referencing_ads.items():
         ads = list(ads_by_id.values())
@@ -981,10 +996,20 @@ def scan_legacy_link_coverage_gap(
         if _receipt_still_tracks_debt(receipt):
             continue  # correctly excluded today — receipt path still owns this
 
-        capacity_minor = financial_due_total(receipt)
-        committed_minor = sum(
-            _financial_ad_general_usage(ad, receipt_id) for ad in ads
-        )
+        # A single corrupt legacy row must not abort the whole survey, the
+        # same rule scan_unfunded_ad_spend follows: old rowless ads are what
+        # this scan exists to find. _financial_minor raises on a negative,
+        # non-numeric or over-cap stored amount, on the receipt or on any ad
+        # sharing its pot. That pot cannot be judged without every ad on it,
+        # so the receipt is listed as unreadable and kept out of the totals.
+        try:
+            capacity_minor = financial_due_total(receipt)
+            committed_minor = sum(
+                _financial_ad_general_usage(ad, receipt_id) for ad in ads
+            )
+        except HTTPException:
+            unreadable.append(receipt_id)
+            continue
         overage_minor = max(committed_minor - capacity_minor, 0)
         if overage_minor <= 0:
             continue
@@ -1012,6 +1037,8 @@ def scan_legacy_link_coverage_gap(
         "affectedCustomerCount": len(affected_customers),
         "affectedReceiptCount": len(all_examples),
         "totalGapUSD": _financial_usd(total_overage_minor),
+        "unreadableReceiptIds": unreadable[:20],
+        "unreadableReceiptCount": len(unreadable),
         "examples": all_examples[:example_limit],
         "examplesTruncated": len(all_examples) > example_limit,
     }
@@ -1221,7 +1248,35 @@ def explain_customer_company_coverage(
         ad = json_loads(row["data_json"]) or {}
         if not isinstance(ad, dict):
             continue
-        reason, gap_minor = coverable_ad_debt_detail(ad, receipt_lookup=receipt_lookup)
+        # One corrupt stored amount (negative, non-numeric, over the cap) must
+        # not hide the explanation of every other ad and receipt of this
+        # customer, the rule both scans follow. Its raw amounts are still
+        # shown as stored; its money is never read as zero and adds nothing.
+        try:
+            reason, gap_minor = coverable_ad_debt_detail(ad, receipt_lookup=receipt_lookup)
+            rows_usd = {
+                "paidRowsUSD": _financial_usd(
+                    sum(_financial_allocation_map(ad.get("receiptAllocations")).values())
+                ),
+                "dueRowsUSD": _financial_usd(
+                    sum(_financial_allocation_map(ad.get("dueAllocations")).values())
+                ),
+                "companyRowsUSD": _financial_usd(
+                    sum(
+                        _financial_allocation_map(
+                            ad.get("companyFundingAllocations")
+                        ).values()
+                    )
+                ),
+                "companyDirectCoverageUSD": _financial_usd(
+                    _financial_ad_direct_coverage(ad)
+                ),
+            }
+        except HTTPException:
+            reason, gap_minor = "unreadable_stored_money", 0
+            rows_usd = dict.fromkeys(
+                ("paidRowsUSD", "dueRowsUSD", "companyRowsUSD", "companyDirectCoverageUSD")
+            )
         coverable_total_minor += gap_minor
         ads.append(
             {
@@ -1245,22 +1300,7 @@ def explain_customer_company_coverage(
                     }
                     if value
                 ],
-                "paidRowsUSD": _financial_usd(
-                    sum(_financial_allocation_map(ad.get("receiptAllocations")).values())
-                ),
-                "dueRowsUSD": _financial_usd(
-                    sum(_financial_allocation_map(ad.get("dueAllocations")).values())
-                ),
-                "companyRowsUSD": _financial_usd(
-                    sum(
-                        _financial_allocation_map(
-                            ad.get("companyFundingAllocations")
-                        ).values()
-                    )
-                ),
-                "companyDirectCoverageUSD": _financial_usd(
-                    _financial_ad_direct_coverage(ad)
-                ),
+                **rows_usd,
                 "reason": reason,
                 "coverableUSD": _financial_usd(gap_minor),
             }
@@ -1272,6 +1312,10 @@ def explain_customer_company_coverage(
         if not isinstance(receipt, dict):
             continue
         tracks_debt = _receipt_still_tracks_debt(receipt)
+        try:
+            capacity_usd = _financial_usd(financial_due_total(receipt))
+        except HTTPException:
+            capacity_usd = None  # same rule as the ads above: unreadable, never zero
         receipts.append(
             {
                 "receiptId": str(row["id"]),
@@ -1280,12 +1324,15 @@ def explain_customer_company_coverage(
                 "paymentState": _receipt_payment_state(receipt),
                 "receiptType": str(receipt.get("receiptType") or ""),
                 "deliveryStatus": str(receipt.get("deliveryStatus") or ""),
-                "capacityUSD": _financial_usd(financial_due_total(receipt)),
+                "capacityUSD": capacity_usd,
                 "companyCoveredUSD": receipt.get("companyCoveredUSD"),
                 "customerOutstandingUSD": receipt.get("customerOutstandingUSD"),
                 # A receipt only offers the receipt-level button while it is
                 # still an active unpaid debt of its own.
                 "stillTracksDebtSoCoverable": tracks_debt,
+                # The receipt route refuses a receipt whose stored amount it
+                # cannot read, so such a receipt is not counted as coverable.
+                "unreadableStoredMoney": capacity_usd is None,
             }
         )
 
@@ -1293,7 +1340,9 @@ def explain_customer_company_coverage(
         "customerId": customer_id,
         "coverableAdDebtUSD": _financial_usd(coverable_total_minor),
         "coverableReceiptCount": sum(
-            1 for item in receipts if item["stillTracksDebtSoCoverable"]
+            1
+            for item in receipts
+            if item["stillTracksDebtSoCoverable"] and not item["unreadableStoredMoney"]
         ),
         "ads": ads,
         "receipts": receipts,
@@ -1592,12 +1641,22 @@ def create_company_debt_coverage_router(
                     )
 
                 requested_amount_minor = int(body.amountMinorUSD)
+                # Mirror the BEFORE read: coverage moves exactly the requested
+                # cents from the customer's outstanding to the company's share,
+                # from the same two figures the request was checked against.
+                # Where the debt derives this is the derivation's own result
+                # (gross - covered - collected, so collected cash stays out),
+                # and covered + requested never passes the gross there.
+                # Where it cannot (source 0: an older Delivered receipt saved
+                # without debtAmountUSD), re-deriving from the gross wrote 0,
+                # because that gross is the collected cash, and the rest of the
+                # debt vanished; capping the covered share at it would cut
+                # companyCoveredUSD below the company rows the ads just got.
+                # release_company_coverage keeps the same stored summary in
+                # step the other way (covered - r, outstanding + r).
                 covered_after_minor = covered_before_minor + requested_amount_minor
-                covered_after_minor = min(covered_after_minor, gross_minor)
-                # Mirror the BEFORE read: cash a driver already collected
-                # (Delivered receipt) is not outstanding either.
                 outstanding_after_minor = max(
-                    gross_minor - covered_after_minor - already_collected_minor, 0
+                    outstanding_before_minor - requested_amount_minor, 0
                 )
                 saved_receipt = ctx["financial_row_data"](row)
                 saved_receipt.update(existing)
