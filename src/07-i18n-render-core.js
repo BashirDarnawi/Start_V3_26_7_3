@@ -578,7 +578,8 @@ function closeAppAsk(answer) {
   _appAsk = null;
   document.removeEventListener('keydown', open.key, true);
   open.host.remove();
-  try { open.from?.focus?.(); } catch (_) {}
+  // A redraw while the box was open replaced the opener: its new copy takes the focus.
+  try { (open.from?.isConnected === false ? findByFocusKey(open.fromKey) : open.from)?.focus?.(); } catch (_) {}
   open.done(answer === undefined ? (open.input ? null : false) : answer);
 }
 
@@ -608,7 +609,7 @@ function appConfirm(message, kind = '', ask) {
     };
     let from = null;
     try { from = document.activeElement; } catch (_) {}
-    _appAsk = { host, key, done, input, from };
+    _appAsk = { host, key, done, input, from, fromKey: focusKeyOf(from) };
     host.onclick = event => { if (event.target === host || event.target === no) closeAppAsk(); else if (event.target === ok) closeAppAsk(input ? input.value : true); };
     document.addEventListener('keydown', key, true);
     document.body.appendChild(host);

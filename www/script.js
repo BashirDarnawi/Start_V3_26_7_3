@@ -7429,7 +7429,8 @@ function closeAppAsk(answer) {
   _appAsk = null;
   document.removeEventListener('keydown', open.key, true);
   open.host.remove();
-  try { open.from?.focus?.(); } catch (_) {}
+  // A redraw while the box was open replaced the opener: its new copy takes the focus.
+  try { (open.from?.isConnected === false ? findByFocusKey(open.fromKey) : open.from)?.focus?.(); } catch (_) {}
   open.done(answer === undefined ? (open.input ? null : false) : answer);
 }
 
@@ -7459,7 +7460,7 @@ function appConfirm(message, kind = '', ask) {
     };
     let from = null;
     try { from = document.activeElement; } catch (_) {}
-    _appAsk = { host, key, done, input, from };
+    _appAsk = { host, key, done, input, from, fromKey: focusKeyOf(from) };
     host.onclick = event => { if (event.target === host || event.target === no) closeAppAsk(); else if (event.target === ok) closeAppAsk(input ? input.value : true); };
     document.addEventListener('keydown', key, true);
     document.body.appendChild(host);
@@ -15848,13 +15849,34 @@ function unlockLayoutAfterRender(app) {
   app.style.removeProperty('--app-height');
 }
 
+// A focused button or link, known again after a redraw replaced it: by id, or by an onclick no other
+// element of its tag shares (twins would risk the focus on the wrong row).
+function focusKeyOf(el) {
+  if (!el || el === document.body || !el.isConnected || !/^(BUTTON|A)$/.test(el.tagName || '')) return null;
+  if (el.id) return { id: el.id };
+  const onclick = el.getAttribute('onclick');
+  return onclick && findByFocusKey({ tag: el.tagName, onclick }) === el ? { tag: el.tagName, onclick } : null;
+}
+
+function findByFocusKey(key) {
+  if (!key) return null;
+  if (key.id) return document.getElementById(key.id);
+  const found = Array.from(document.querySelectorAll(`${key.tag}[onclick]`)).filter(el => el.getAttribute('onclick') === key.onclick);
+  return found.length === 1 ? found[0] : null;
+}
+
 // Capture the currently-focused text field (by id) and its caret, so a
 // full/partial re-render can put the cursor back where the user was typing.
+// Any other focused control (a button, a link) is captured by its focus key.
 function _captureFocusState() {
   const el = document.activeElement;
-  if (!el || !el.id) return null;
+  if (!el) return null;
   const tag = el.tagName;
-  if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return null;
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+    const key = focusKeyOf(el);
+    return key && { key };
+  }
+  if (!el.id) return null;
   const state = { id: el.id };
   try {
     if (tag !== 'SELECT' && typeof el.selectionStart === 'number') {
@@ -15865,9 +15887,10 @@ function _captureFocusState() {
   return state;
 }
 
-function _restoreFocusState(saved) {
-  if (!saved) return;
-  const el = document.getElementById(saved.id);
+// A button comes back only on a same-view redraw (a live-sync poll), so a keyboard user keeps their place.
+function _restoreFocusState(saved, sameView = false) {
+  if (!saved || (saved.key && !sameView)) return;
+  const el = saved.key ? findByFocusKey(saved.key) : document.getElementById(saved.id);
   if (!el || el === document.activeElement) return;
   try {
     el.focus({ preventScroll: true });
@@ -16037,7 +16060,7 @@ function render() {
         _lastViewHTML = viewHTML;
       }
 
-      _restoreFocusState(_focusBefore);
+      _restoreFocusState(_focusBefore, canPartialUpdate);
 
       _lastRenderedView = currentView;
       _lastFrameTab = frameTab;
