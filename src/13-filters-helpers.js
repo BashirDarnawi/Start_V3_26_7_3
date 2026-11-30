@@ -7061,12 +7061,21 @@ async function saveSplitPayments() {
   // they would hold money the receipt no longer contains).
   const committedStats = getReceiptUsageStats(state.receipts.find(r => r.id === receiptId));
   const committedUSD = Math.round(((committedStats.usedUSD || 0) + (committedStats.transferredUSD || 0)) * 100) / 100;
-  if (totalR2 < committedUSD - 0.01) {
+  // The total is the pot as getReceiptUsageStats reads it, as in the receipt form: a paid receipt's
+  // amountUSD is customer cash only and its company-covered share is pot money too (the usage above
+  // counts the ads' company rows). This editor never changes the status, so the stored one decides.
+  const coveredUSD = (_permReceipt.isPaid === true || String(_permReceipt.status || '') === 'Paid')
+    ? Math.max(parseFloat(_permReceipt.companyCoveredUSD) || 0, 0) : 0;
+  const potUSD = totalR2 + coveredUSD;
+  if (potUSD < committedUSD - 0.01) {
+    const coveredNote = coveredUSD > 0.005
+      ? (state.language === 'ar' ? ` (منها ${fmtUsd(coveredUSD)} غطّتها الشركة)` : ` (including ${fmtUsd(coveredUSD)} the company covered)`)
+      : '';
     showNotification(
       state.language === 'ar' ? 'غير ممكن' : 'Not possible',
       state.language === 'ar'
-        ? `${fmtUsd(committedUSD)} من هذا الوصل مستخدمة بالفعل (إعلانات وتحويلات) — لا يمكن خفض الإجمالي إلى ${fmtUsd(totalR2)}. حرِّر المبلغ أولاً (عدِّل/أوقف الإعلانات أو احذف التحويل).`
-        : `${fmtUsd(committedUSD)} of this receipt is already used (ads + transfers) — the total cannot go down to ${fmtUsd(totalR2)}. Free the money first (edit/stop the ads or delete the transfer).`,
+        ? `${fmtUsd(committedUSD)} من هذا الوصل مستخدمة بالفعل (إعلانات وتحويلات) — لا يمكن خفض الإجمالي إلى ${fmtUsd(potUSD)}${coveredNote}. حرِّر المبلغ أولاً (عدِّل/أوقف الإعلانات أو احذف التحويل).`
+        : `${fmtUsd(committedUSD)} of this receipt is already used (ads + transfers) — the total cannot go down to ${fmtUsd(potUSD)}${coveredNote}. Free the money first (edit/stop the ads or delete the transfer).`,
       'error'
     );
     return;

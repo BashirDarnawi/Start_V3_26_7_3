@@ -308,11 +308,13 @@ check('ad links offer a clipboard Paste link button with safe fallbacks',
 // from tempReceiptNo turns into a forbidden ''->DELIVERY_TEMP change and the
 // save fails outright ("Failed to save receipts: Receipt type is
 // server-controlled" — the 2026-08-20 employee incident). Edits must echo
-// the stored type verbatim; only a NEW receipt derives its tag.
+// the stored type verbatim; only a NEW receipt derives its tag. A new
+// delivery receipt is never tagged CARRIED_BALANCE: in server mode it has no
+// D-number yet, and the server fills DELIVERY_TEMP only into an empty type.
 check('a receipt edit echoes its stored type instead of recomputing it',
   forms.includes('receiptType: editTarget') &&
   forms.includes("? (editTarget.receiptType || '')") &&
-  forms.includes(": (tempReceiptNo ? 'DELIVERY_TEMP' : (_newReceiptCarried ? 'CARRIED_BALANCE' : ''))"));
+  forms.includes(": (tempReceiptNo ? 'DELIVERY_TEMP' : (_newReceiptCarried && !isTempDelivery ? 'CARRIED_BALANCE' : ''))"));
 // The owner's requested escape hatch: admins may deliberately re-point an
 // imported ad, but only through a warned flow whose confirmation is a
 // request-only flag — never for employees, never silently, never stored.
