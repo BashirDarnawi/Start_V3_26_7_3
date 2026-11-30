@@ -8955,9 +8955,13 @@ async function studioBuilderLoadPages(force = false) {
     pages.state = 'done';
     pages.loadedAt = Date.now();
     pages.failedAt = 0;
+    // The post picker shows the open request's own page, else the page it showed while that is still
+    // linked, else the first one. A request opened after another one (for another page) starts on its
+    // own page; inside a request ChoosePage / ChoosePost set the request's page and the picker's page
+    // together, so a re-read never moves the picker away from a page the customer tapped.
     const session = _studioBuilder.session;
     const chosen = session ? String(session.draft.connectedAssetId || '') : '';
-    if (!list.some(page => page.id === pages.pageId)) pages.pageId = (list.find(page => page.id === chosen) || list[0] || { id: '' }).id;
+    pages.pageId = (list.find(page => page.id === chosen) || list.find(page => page.id === pages.pageId) || list[0] || { id: '' }).id;
   } else if (shown) {
     pages.failedAt = Date.now();
   } else {
@@ -9174,6 +9178,11 @@ function studioBuilderOpenSession(kind, draft, extra = {}) {
   }
   if (kind === 'boost') studioBuilderBoostPlatforms(draft);
   _studioBuilder.session = session;
+  // The post picker moves to this request's page when it is linked: the page an earlier request showed
+  // in this tab is not this one's (its posts would be listed, its chip pressed). A new draft has no page
+  // yet and keeps the page shown last; a list still loading picks it on arrival (studioBuilderLoadPages).
+  const own = String(draft.connectedAssetId || '');
+  if (own && _studioBuilder.pages.list.some(page => page.id === own)) _studioBuilder.pages.pageId = own;
   if (extra.created) studioBuilderRemember(session);
   return session;
 }
@@ -9801,11 +9810,20 @@ function studioBuilderChoosePage(index) {
   const page = _studioBuilder.pages.list[Number(index)];
   if (!session || !page) return;
   const d = session.draft;
+  // The chosen post is a post of the request's page (ChoosePost sets both), so it goes only when that
+  // page changes, whatever page the picker showed: tapping the request's own page keeps its post. A
+  // request without a page id is compared with the page the picker shows, as before.
+  const before = String(d.connectedAssetId || '') || _studioBuilder.pages.pageId;
   d.connectedAssetId = page.id;
   if (page.name) d.pageName = page.name;
   const platforms = [page.fb ? 'facebook' : '', page.ig ? 'instagram' : ''].filter(Boolean);
   if (platforms.length) d.platforms = platforms;
-  if (d.sourcePostId && _studioBuilder.pages.pageId !== page.id) { d.sourcePostId = ''; d.sourcePostPlatform = ''; d.sourcePostRef = ''; }
+  if (d.sourcePostId && before !== page.id) {
+    // The old post's link was only its destination: it goes with the post, so the next post's link
+    // becomes it (r8 #16, as ChoosePost). A link the customer typed stays.
+    if (String(d.destination || '') && String(d.destination) === String(d.sourcePostRef || '')) d.destination = '';
+    d.sourcePostId = ''; d.sourcePostPlatform = ''; d.sourcePostRef = '';
+  }
   _studioBuilder.pages.pageId = page.id;
   studioBuilderChanged('page');
 }
@@ -9814,7 +9832,10 @@ function studioBuilderOtherPage() {
   const session = studioBuilderSession();
   if (!session) return;
   const d = session.draft;
-  if (d.sourcePostId) { d.sourcePostId = ''; d.sourcePostPlatform = ''; d.sourcePostRef = ''; }
+  if (d.sourcePostId) {
+    if (String(d.destination || '') && String(d.destination) === String(d.sourcePostRef || '')) d.destination = '';  // as ChoosePage
+    d.sourcePostId = ''; d.sourcePostPlatform = ''; d.sourcePostRef = '';
+  }
   d.connectedAssetId = '';
   const known = _studioBuilder.pages.list.find(page => page.name && page.name === d.pageName);
   if (known) d.pageName = '';
