@@ -1705,7 +1705,10 @@ function renderModal() {
               <div class="space-y-1 text-xs text-slate-600 dark:text-slate-300 max-h-24 overflow-y-auto custom-scrollbar pr-1">
                 ${transferReceipt.transfers.map(t => {
                   const targetCustomer = state.customers.find(c => c.id === t.toCustomerId);
-                  const name = Security.escapeHtml(String(targetCustomer ? targetCustomer.name : (isArT ? 'غير معروف' : 'Unknown')));
+                  // Live name, then the stamped toCustomerName (the target customer is not
+                  // loaded for this role), then Unknown for an old row with no stamp.
+                  const stampedOrUnknown = t.toCustomerName || (isArT ? 'غير معروف' : 'Unknown');
+                  const name = Security.escapeHtml(String(targetCustomer ? targetCustomer.name || stampedOrUnknown : stampedOrUnknown));
                   return `<div class="flex justify-between">
                     <span>${fmtDay(t.date, true)}</span>
                     <span class="font-medium">${fmtUsd((t.amountUSD || 0))} ${isArT ? '←' : '→'} ${name}</span>

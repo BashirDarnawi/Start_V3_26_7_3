@@ -235,6 +235,11 @@ function getFilteredAds(customersById = null, tabCounts = null) {
       const page = ad.pageId ? pageMap.get(ad.pageId) : null;
       return (
         foldSearchText(customer?.name).includes(searchTerm) ||
+        // The row shows the ad's stamped customerName when the customer record is not
+        // on this device (ads view without the customers permission, or viewOwn and
+        // someone else's customer), so that name is searchable too. Only then: a loaded
+        // customer shows its live name, and an old stamp from before a rename must not match.
+        (!customer?.name && foldSearchText(ad.customerName).includes(searchTerm)) ||
         foldSearchText(ad.id).includes(searchTerm) ||
         (canSearchContacts && (foldSearchText(ad.phoneNumber).includes(searchTerm) || (phoneDigitsTerm.length >= 4 && String(normalizeCustomerPhoneKey(ad.phoneNumber || '') || '').includes(phoneDigitsTerm)))) ||
         foldSearchText(ad.serialNumber).includes(searchTerm) ||
@@ -6251,7 +6256,10 @@ function showReceiptTransferHistory(receiptId) {
   }
   const lines = transfers.map(t => {
     const targetCustomer = state.customers.find(c => c.id === t.toCustomerId);
-    const name = targetCustomer ? targetCustomer.name : (isArT ? 'غير معروف' : 'Unknown');
+    // Same order as the receipt card: the live name, then the toCustomerName stamped on
+    // the transfer row (a role without that customer loaded), then Unknown for an old
+    // row with no stamp. showNotification escapes the message.
+    const name = targetCustomer?.name || t.toCustomerName || (isArT ? 'غير معروف' : 'Unknown');
     return isArT
       ? `${fmtDay(t.date, true)}: ${fmtUsd((t.amountUSD || 0))} إلى ${name}`
       : `${fmtDay(t.date, true)}: ${fmtUsd((t.amountUSD || 0))} to ${name}`;
