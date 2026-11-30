@@ -34,6 +34,7 @@ const _studioHealth = {
   token: null,
   tokenError: '',
   pages: [],
+  pagesError: '',   // the last /api/social-studio/pages read failed ('' = it answered)
   diag: null,       // the last /diagnostics answer (jobs, metaLanes)
   diagAt: 0,        // when it was last READ (a failed read keeps it, so the next 60 s reload asks again; Refresh from Meta clears it)
   diagError: '',
@@ -136,6 +137,7 @@ function resetStudioHealthState() {
   _studioHealth.token = null;
   _studioHealth.tokenError = '';
   _studioHealth.pages = [];
+  _studioHealth.pagesError = '';
   _studioHealth.diag = null;
   _studioHealth.diagAt = 0;
   _studioHealth.diagError = '';
@@ -219,6 +221,7 @@ async function studioHealthEnsureLoaded(force = false) {
     _studioHealth.token = token.status === 'fulfilled' ? token.value : null;
     _studioHealth.tokenError = token.status === 'fulfilled' ? '' : studioHealthErrorText(token.reason);
     if (pages.status === 'fulfilled') _studioHealth.pages = Array.isArray(pages.value?.pages) ? pages.value.pages : [];
+    _studioHealth.pagesError = pages.status === 'fulfilled' ? '' : studioHealthErrorText(pages.reason);  // the last good list stays
     if (wantDiag) {
       // Only a read that answered starts the 10 minutes; a failed one keeps the old stamp, so the
       // 60 s reload asks again (the facts loaded, so this is no request loop: one try a minute).
@@ -746,8 +749,9 @@ function renderStudioHealthFacts() {
     studioHealthCard('list-checks', studioHealthText('Ad-account allowlist', 'قائمة الحسابات الإعلانية المسموحة'),
       studioHealthLine(studioHealthText('Configured', 'مُعدّة'), studioHealthYesNo(f.d?.allowlistConfigured === true))
       + studioHealthFix('allowlist', 'diagnostics', '0.3',
-        'Not configured: set ALBAYAN_STUDIO_AD_ACCOUNT_IDS in Jelastic and restart before any studio link (PLAN 12.2(f)); the Meta connection is checked in',
-        'غير مُعدّة: اضبط ALBAYAN_STUDIO_AD_ACCOUNT_IDS في Jelastic وأعد التشغيل قبل أي ربط في الاستوديو (الخطة 12.2(f))؛ اتصال ميتا يُفحص في')),
+        'Not configured: before any studio link, choose the ad accounts in Meta Sync (Connect with Facebook), or list them in the ad-account variable in Jelastic and restart; the Meta connection is checked in',
+        'غير مُعدّة: قبل أي ربط في الاستوديو، اختر الحسابات الإعلانية في مزامنة ميتا (الربط مع فيسبوك)، أو اكتبها في متغيّر الحسابات الإعلانية في Jelastic وأعد التشغيل؛ اتصال ميتا يُفحص في',
+        studioHealthSetting('ALBAYAN_META_AD_ACCOUNT_IDS'))),
     studioHealthCard('wallet', studioHealthText('Meta minimum daily budget', 'الحد الأدنى اليومي لميزانية ميتا'),
       `<p class="text-[11px] text-slate-500">${budget.checked ? studioHealthAge(budget.ageSeconds) : studioHealthText('Not read yet: press Refresh from Meta.', 'لم تُقرأ بعد: اضغط تحديث من ميتا.')}${budget.stale && budget.checked ? ` · ${studioHealthText('older than 24 h', 'أقدم من 24 ساعة')}` : ''}</p>`
       + (budget.accounts || []).filter(a => a && typeof a === 'object').map(studioHealthBudgetRow).join('')
@@ -852,7 +856,9 @@ function renderStudioHealthSection() {
       <div class="mt-3">${renderStudioHealthFacts()}</div>
       <h3 id="studio-health-pages" class="mt-6 mb-3 text-lg font-black text-slate-900 dark:text-white">${studioHealthText('Linked pages: Meta tests', 'الصفحات المربوطة: اختبارات ميتا')}</h3>
       ${studioHealthSteps('page-tests', `<p class="mb-3 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300" data-testid="studio-health-fix-page-tests"><strong>${studioHealthText('What to do (runbook 3.10)', 'ماذا تفعل (دليل التشغيل 3.10)')}:</strong> ${studioHealthText('Test subscription subscribes a page whose comments do not arrive; Read test and Check recent comments now prove an Instagram account. A page whose access stopped needs its owner to share it with Albayan again: the fix they see in Pages & replies is the one to send them.', 'اختبار الاشتراك يشترك بالصفحة التي لا تصل تعليقاتها؛ واختبار القراءة و«افحص التعليقات الأخيرة الآن» يثبتان حساب إنستغرام. الصفحة التي توقف وصولها تحتاج أن يشاركها مالكها مع البيان مرة أخرى: الإصلاح الذي يراه في الصفحات والردود هو ما ترسله له.')}</p>`)}
-      <div class="space-y-3">${pages.length ? pages.map(renderStudioHealthPage).join('') : `<p class="text-sm text-slate-500">${studioHealthText('No linked pages yet.', 'لا توجد صفحات مربوطة بعد.')}</p>`}</div>
+      <div class="space-y-3">${pages.length ? pages.map(renderStudioHealthPage).join('')
+        : _studioHealth.pagesError ? `<p class="text-sm text-amber-700 dark:text-amber-300" data-testid="studio-health-pages-failed">${studioHealthText('The linked pages could not be read', 'تعذّرت قراءة الصفحات المربوطة')}: ${studioHealthEsc(_studioHealth.pagesError)} · ${studioHealthText('read again within a minute; Refresh from Meta asks now', 'تُعاد القراءة خلال دقيقة؛ وتحديث من ميتا يطلبها الآن')}</p>`
+        : `<p class="text-sm text-slate-500">${studioHealthText('No linked pages yet.', 'لا توجد صفحات مربوطة بعد.')}</p>`}</div>
     </div>
   </section>`;
 }

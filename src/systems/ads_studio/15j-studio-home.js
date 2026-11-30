@@ -524,8 +524,9 @@ function renderStudioHomeStart(requests, wallet) {
   const added = usd ? studioDataMinor(usd.addedMinor) : null;
   // Unknown while its read is on the way (null); a failed read offers the step's action.
   const known = (value, kind) => (value !== null ? value : (studioDataState(kind).error ? false : null));
+  // An old cache may lack a renewed plan: unknown, with no Activate, until the start-up load settles.
   const steps = [
-    ['plan', adsStudioCanUse(), 'Activate your plan', 'فعّل اشتراكك', 'Paid in Libyan dinars', 'يُدفع بالدينار الليبي',
+    ['plan', adsStudioCanUse() ? true : (adsStudioStartupLoading() ? null : false), 'Activate your plan', 'فعّل اشتراكك', 'Paid in Libyan dinars', 'يُدفع بالدينار الليبي',
       "showSubscriptionModal('ad_maker', 'ad_maker')", 'Activate', 'فعّل'],
     ['page', known(pages === null ? null : pages > 0, 'pages'), 'Ask us to link your page', 'اطلب منا ربط صفحتك', 'So we can run ads and replies on it', 'لنشغّل عليها الإعلانات والردود',
       "studioV2Open('replies')", 'Pages', 'الصفحات'],

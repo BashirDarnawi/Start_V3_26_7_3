@@ -146,11 +146,19 @@ function studioV2ClassicChosen() {
 function studioV2ChooseClassic(classic) {
   const uid = studioMeUserId();
   const on = !!classic && !!uid;
+  // From a v2-only screen above Home (Account): the classic Overview takes Home's own entry. Rewriting
+  // this one left an unmarked entry above Home that "New studio" marked as a second Home (a dead Back).
+  const chain = on && !studioV2ClassicTabKnown(studioV2ReadAddress().tab) ? studioV2HistoryChain() : null;
   _studioV2.classicFor = on ? uid : '';
   try {
     if (on) window.sessionStorage.setItem(STUDIO_V2_CLASSIC_KEY, uid);
     else window.sessionStorage.removeItem(STUDIO_V2_CLASSIC_KEY);
   } catch (_) { /* a private window: the memory copy holds the choice for this page */ }
+  if (chain && chain.length > 1) {
+    studioV2AfterPop(studioV2Rerender);
+    studioV2HistoryGo(-(chain.length - 1));
+    return on;
+  }
   studioV2Rerender();  // the draw that follows marks or rebuilds the history path as any v2 draw does
   return on;
 }
@@ -208,6 +216,9 @@ function studioV2NoteVisit() {
     _studioV2.reapplied = false;
     _studioV2.enteredAt = 0;
     _studioV2.openedAt = 0;
+    _studioV2.waitFor = '';  // the same user signing in again waits for their first /me read again
+    _studioV2.waitUntil = 0;
+    if (_studioV2.waitTimer) { clearTimeout(_studioV2.waitTimer); _studioV2.waitTimer = null; }
   }
   const previous = typeof _lastRenderedView !== 'undefined' ? _lastRenderedView : null;
   if (!previous || previous === 'ads-studio') return;
