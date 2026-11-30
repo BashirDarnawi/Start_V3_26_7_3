@@ -78,10 +78,29 @@ def _server_amount_change(
     return None
 
 
+def _apply_staff_move(base: int, extra: int, move: int) -> tuple[int, int]:
+    """(manual base, staff delta) after staff moved the amount by ``move`` cents.
+
+    A raise adds to the delta. A cut first takes back the staff's own raises
+    and then lowers the manual base (never below zero), so the delta is never
+    negative. A cut kept as a negative delta outlived the growth that used it
+    up: when the ads later needed more than the receipt held, the receipt
+    grew to exactly the ads' money, but a later staff raise was still netted
+    against the spent cut, so the next boot or ad save released the staff's
+    charge ($50 -> ad $60 -> ad $10 -> staff $40 -> ad $60 -> staff $70
+    ended at $60).
+    """
+    if move >= 0:
+        return base, extra + move
+    cut = -move
+    taken = min(extra, cut)
+    return max(base - (cut - taken), 0), extra - taken
+
+
 def _proven_manual_debt_split_minor(
     receipt: dict[str, Any], current_minor: int | None = None
 ) -> tuple[int, int] | None:
-    """(pre-growth base, staff delta) cents, when history proves them.
+    """(manual base, staff delta) cents, when history proves them.
 
     ``None`` is intentionally different from zero: without a server growth
     event there is no safe way to distinguish genuine manual debt from a
@@ -91,9 +110,10 @@ def _proven_manual_debt_split_minor(
     own writes chain (each ``from`` is the previous ``to``); an amount that
     moved BETWEEN two server writes, or after the last one (``current_minor``
     differs from its ``to``), was moved by staff, and only that MOVE is
-    manual: it adds to the delta. Making the whole new amount the base let a
-    1-cent form re-save lock every ad-grown dollar, so a stop released
-    nothing. Client history rows are not needed to see the manual change.
+    manual (``_apply_staff_move``): a raise adds to the delta, a cut takes
+    back staff raises and then lowers the base. Making the whole new amount
+    the base let a 1-cent form re-save lock every ad-grown dollar, so a stop
+    released nothing. Client history rows are not needed to see the change.
     """
     history = receipt.get("editHistory")
     if not isinstance(history, list):
@@ -109,7 +129,7 @@ def _proven_manual_debt_split_minor(
         if base is None:
             base = from_minor
         elif running is not None:
-            extra += from_minor - running
+            base, extra = _apply_staff_move(base, extra, from_minor - running)
         if to_minor is not None and to_minor < base + extra:
             # A write already below the manual floor (older releases froze
             # the first base) stays; re-growing needs a user action.
@@ -121,7 +141,7 @@ def _proven_manual_debt_split_minor(
     if base is None:
         return None
     if current_minor is not None and running is not None:
-        extra += current_minor - running
+        base, extra = _apply_staff_move(base, extra, current_minor - running)
     return base, extra
 
 
@@ -130,7 +150,7 @@ def _manual_debt_target_minor(
 ) -> int:
     """The receipt amount the manual debt and the live ad money call for.
 
-    ``max(pre-growth base, ads' money) + staff delta``: a stop releases the
+    ``max(manual base, ads' money) + staff delta``: a stop releases the
     ad's unspent money and keeps what staff added. Never below the ads'
     money, and never above the stored amount unless the ads need more, so a
     growth still equals the shortfall the ad form asks for. A receipt with
