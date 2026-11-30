@@ -8900,9 +8900,12 @@ function getReceiptUsageStats(receipt, adsByReceiptId = null) {
     ? new Date(Math.max(...fundedAds.map(ad => new Date(ad.endDate || ad.startDate || ad.createdAt || 0).getTime())))
     : null;
 
+  // Whole cents, like the $0.00 beside the badge: 78.53 + 45.76 sums to 124.28999999999999, so a
+  // fully used $124.29 receipt was badged Partially Used. remainingUSD itself stays unrounded.
+  const remainingCents = Math.round((totalUSD - usedUSD - transferredUSD) * 100);
   let usageStatus = 'Unused';
-  if (usedUSD > 0 && remainingUSD > 0) usageStatus = 'Partially Used';
-  if (remainingUSD <= 0 && totalUSD > 0) usageStatus = 'Fully Used';
+  if (usedUSD > 0 && remainingCents > 0) usageStatus = 'Partially Used';
+  if (remainingCents <= 0 && totalUSD > 0) usageStatus = 'Fully Used';
 
   return {
     fundedAds,
@@ -8913,6 +8916,48 @@ function getReceiptUsageStats(receipt, adsByReceiptId = null) {
     usageStatus,
     lastUsedAt
   };
+}
+
+// An uncollected debt receipt's capacity: the smaller of two server figures, to the cent.
+// - What the server lets ads reserve (_financial_due_total): the receipt's own USD figure
+//   (debtAmountUSD ?? amountUSD) when positive, else its LYD at its own trusted rate. LYD / rate
+//   gave $0 for a Rate 1 = 0 plan (no LYD stored) and $1,000,000 at the 0.001 sentinel, and a
+//   receipt with no rate borrowed today's default (a guessed rate).
+// - What the driver's exact collection credits (apply_delivery_completion_truth): the collected LYD
+//   at the receipt's own rate. The form rounds the USD figure UP, so Cash (LYD) 700 at 9.7 promises
+//   $72.18 while an exact 700 LYD credits $72.16: an ad holding the $72.18 makes that completion
+//   fail with 409 ("Receipt amount is below committed ads and transfers") until the office edits
+//   the ad. A one-row Libyana / Madar plan stores its Rate 2 (13.857), so there 700 LYD credits
+//   $50.52 of $72.18 until the completion converts at the debt's own LYD/USD ratio.
+function _receiptDebtCapacityUSD(receipt) {
+  // Half-up cents like the server's _financial_minor (the epsilon keeps 1.005 at 101).
+  const halfUp = value => Math.floor(value + 0.5 + Number.EPSILON * Math.max(1, value) * 4);
+  const cents = value => {
+    const amount = typeof value === 'boolean' ? NaN : Number(value);
+    return Number.isFinite(amount) && amount > 0 ? halfUp(amount * 100) : 0;
+  };
+  const raw = receipt?.exchangeRate;
+  const rate = raw == null || typeof raw === 'boolean' || String(raw).trim() === '' ? NaN : Number(raw);
+  // The completion's rate test (_financial_valid_rate). It accepts 1; the capacity never converts at 1.
+  const validRate = rate > 0.001 && rate <= 1000;
+
+  let capacity = cents(receipt?.debtAmountUSD ?? receipt?.amountUSD);
+  if (!capacity && validRate && rate !== 1) {
+    capacity = halfUp(cents(receipt?.debtAmountLocal ?? receipt?.amountLocal) / rate);
+  }
+
+  // The driver collects _financial_delivery_collection_target: the debt pair, else the amount pair
+  // (old aliases too). A pair with no LYD (a Rate 1 = 0 plan) has it rebuilt from the USD at the
+  // rate, so it credits its USD back. With no valid rate the pair's USD is credited (its own LYD/USD
+  // ratio converts the cash back exactly), which is nothing when the debt holds LYD only.
+  let usd = cents(receipt?.debtAmountUSD);
+  let local = cents(receipt?.debtAmountLocal);
+  if (!usd && !local) {
+    usd = cents(receipt?.amountUSD ?? receipt?.amount);
+    local = cents(receipt?.amountLocal ?? receipt?.amountLYD);
+  }
+  const exactCollectionCredit = validRate ? halfUp((local || halfUp(usd * rate)) / rate) : usd;
+  return Math.min(capacity, exactCollectionCredit) / 100;
 }
 
 // Compute usage stats for a receipt's promised/due amount (Not Paid receipts).
@@ -8928,21 +8973,24 @@ function getDeliveryReceiptDueUsage(receipt) {
 
   // ONE POT: "delivery due" and "paid balance" are two names for one sum. Both readers are
   // views over the SAME committed total (getReceiptUsageStats sums every commitment).
+  // The rate (with its default fallback) prices only the legacy LYD mirror and the returned display
+  // rate, never the capacity; buildCustomerStatsIndex repeats the mirror math exactly.
   const exchangeRate = receiptObj.exchangeRate || state.defaultExchangeRate || 1;
-  const dueAmountLocal = Number(receiptObj.debtAmountLocal ?? receiptObj.amountLocal ?? 0) || 0;
-  const debtUSD = exchangeRate > 0 ? dueAmountLocal / exchangeRate : 0;
   const statusDetail = receiptObj.statusDetail && typeof receiptObj.statusDetail === 'object'
     ? receiptObj.statusDetail
     : {};
   const notPaidCollection = String(statusDetail.notPaidCollection || '').trim().toLowerCase();
 
   // Capacity: the debt the driver will collect until collection, then what was ACTUALLY collected
-  // (amountUSD); the debt fields stay as history (re-reading them invents balance).
+  // (amountUSD); the debt fields stay as history (re-reading them invents balance). An office
+  // receipt's amountUSD is its promised credit, except on a legacy Delivered one (collected cash),
+  // which reads its debt like the server.
   const collected = receiptObj.isPaid === true || String(receiptObj.status || '') === 'Paid';
-  const isShopReceipt = ['office', 'in_shop', 'shop'].includes(notPaidCollection);
+  const isShopReceipt = ['office', 'in_shop', 'shop'].includes(notPaidCollection)
+    && String(receiptObj.deliveryStatus || '').trim().toLowerCase() !== 'delivered';
   const totalDueUSD = (collected || isShopReceipt)
     ? (Number(receiptObj.amountUSD) || 0)
-    : debtUSD;
+    : _receiptDebtCapacityUSD(receiptObj);
 
   // Count only EXPLICIT commitments (rows in either pool, or the legacy due mirror), NOT
   // getReceiptUsageStats.usedUSD: its whole-ad fallback charges an ad's spend to any receipt it merely
@@ -18573,8 +18621,15 @@ function renderReceiptsView() {
           const debtFallbackUSD = Array.isArray(collectionTarget.linkedAds) && collectionTarget.linkedAds.length
             ? Number(collectionTarget.amountUSD || 0)
             : 0;
+          // usage.usedUSD counts this receipt's company-covered rows, but the target is net of that
+          // coverage: the company's dollars showed as linked customer debt and hid unassigned debt.
+          const companyRowsUSD = hasCustomerDebt
+            ? usage.fundedAds.reduce((sum, ad) => sum + (Array.isArray(ad.companyFundingAllocations) ? ad.companyFundingAllocations : [])
+              .filter(row => String(row?.receiptId || '') === String(receipt.id || ''))
+              .reduce((s, row) => s + (parseFloat(row?.amountUSD) || 0), 0), 0)
+            : 0;
           const displayedUsedUSD = hasCustomerDebt
-            ? (Number(usage.usedUSD || 0) || debtFallbackUSD)
+            ? (Math.max(Number(usage.usedUSD || 0) - companyRowsUSD, 0) || debtFallbackUSD)
             : Number(usage.usedUSD || 0);
           const displayedRemainingUSD = hasCustomerDebt
             ? Math.max(Number(collectionTarget.amountUSD || 0) - displayedUsedUSD, 0)
@@ -19996,6 +20051,10 @@ async function checkStuckDeliveries() {
     const stuckList = result.stuck_deliveries.map(d => {
       const customer = state.customers.find(c => c.id === d.customerId);
       const driver = state.users.find(u => u.id === d.deliveryPersonId);
+      // The server row has no payment or coverage fields (it priced the gross): price the local
+      // receipt, as the Deliveries card does. A row sent without money (no receipts.view) shows none.
+      const full = (state.receipts || []).find(r => r && !r._deleted && String(r.id) === String(d.id));
+      const amountLocal = full ? _deliveryDisplayAmounts(full).local : (d.amountLocal == null ? null : Number(d.amountLocal) || 0);
       return `
         <div class="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700">
           <div class="flex justify-between items-start mb-2">
@@ -20009,7 +20068,7 @@ async function checkStuckDeliveries() {
             </div>
           </div>
           <div class="flex justify-between text-xs">
-            <span class="text-slate-600 dark:text-slate-400">${isAr ? 'المبلغ' : 'Amount'}: ${fmtLyd(_deliveryDisplayAmounts(d).local)}</span>
+            <span class="text-slate-600 dark:text-slate-400">${amountLocal == null ? '' : `${isAr ? 'المبلغ' : 'Amount'}: ${fmtLyd(amountLocal)}`}</span>
             <button onclick="navigateTo('deliveries'); this.closest('#app-modal').remove();" class="text-indigo-600 hover:text-indigo-700 font-bold">${isAr ? 'عرض ←' : 'View →'}</button>
           </div>
         </div>
@@ -20110,8 +20169,10 @@ function _getOutstandingDueLocal(item) {
   if (!item) return 0;
   const ds = String(item.deliveryStatus || '').trim();
   if (ds === 'Canceled') return 0;
+  // Paid owes nothing, remainingDue or not (paid in the office mid-delivery, or by a Rate 1 = 0 method).
+  if (getReceiptPaymentState(item) === 'paid') return 0;
   const rem = Number(item.remainingDue);
-  if (Number.isFinite(rem)) return getReceiptPaymentState(item) === 'paid' ? 0 : _deliveryRemainingLocal(item, _getCollectionTargetCached(item).amountLocal);
+  if (Number.isFinite(rem)) return _deliveryRemainingLocal(item, _getCollectionTargetCached(item).amountLocal);
   const debt = _getCollectionTargetCached(item).amountLocal;
   if (debt > 0) return Math.max(0, debt - _getCollectedCashLocal(item));
   if (item.isPaid) return 0;
@@ -31033,7 +31094,9 @@ async function saveReceiptTransfer() {
   }
 
   const usage = getReceiptUsageStats(receipt);
-  if (amountUSD > usage.remainingUSD) {
+  // Float residue ($2.00 - $1.12 = 0.8799999999999999) made the exact compare refuse the $0.88 this
+  // modal pre-fills. The tolerance never rounds the balance up: a legacy 0.875 still refuses 0.88.
+  if (amountUSD > (Number(usage.remainingUSD) || 0) + 0.0001) {
     showNotification(isArTr ? 'خطأ في الإدخال' : 'Validation', isArTr ? 'المبلغ يتجاوز الرصيد المتاح.' : 'Amount exceeds available balance.', 'error');
     return;
   }

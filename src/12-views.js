@@ -2968,8 +2968,15 @@ function renderReceiptsView() {
           const debtFallbackUSD = Array.isArray(collectionTarget.linkedAds) && collectionTarget.linkedAds.length
             ? Number(collectionTarget.amountUSD || 0)
             : 0;
+          // usage.usedUSD counts this receipt's company-covered rows, but the target is net of that
+          // coverage: the company's dollars showed as linked customer debt and hid unassigned debt.
+          const companyRowsUSD = hasCustomerDebt
+            ? usage.fundedAds.reduce((sum, ad) => sum + (Array.isArray(ad.companyFundingAllocations) ? ad.companyFundingAllocations : [])
+              .filter(row => String(row?.receiptId || '') === String(receipt.id || ''))
+              .reduce((s, row) => s + (parseFloat(row?.amountUSD) || 0), 0), 0)
+            : 0;
           const displayedUsedUSD = hasCustomerDebt
-            ? (Number(usage.usedUSD || 0) || debtFallbackUSD)
+            ? (Math.max(Number(usage.usedUSD || 0) - companyRowsUSD, 0) || debtFallbackUSD)
             : Number(usage.usedUSD || 0);
           const displayedRemainingUSD = hasCustomerDebt
             ? Math.max(Number(collectionTarget.amountUSD || 0) - displayedUsedUSD, 0)
@@ -4391,6 +4398,10 @@ async function checkStuckDeliveries() {
     const stuckList = result.stuck_deliveries.map(d => {
       const customer = state.customers.find(c => c.id === d.customerId);
       const driver = state.users.find(u => u.id === d.deliveryPersonId);
+      // The server row has no payment or coverage fields (it priced the gross): price the local
+      // receipt, as the Deliveries card does. A row sent without money (no receipts.view) shows none.
+      const full = (state.receipts || []).find(r => r && !r._deleted && String(r.id) === String(d.id));
+      const amountLocal = full ? _deliveryDisplayAmounts(full).local : (d.amountLocal == null ? null : Number(d.amountLocal) || 0);
       return `
         <div class="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700">
           <div class="flex justify-between items-start mb-2">
@@ -4404,7 +4415,7 @@ async function checkStuckDeliveries() {
             </div>
           </div>
           <div class="flex justify-between text-xs">
-            <span class="text-slate-600 dark:text-slate-400">${isAr ? 'المبلغ' : 'Amount'}: ${fmtLyd(_deliveryDisplayAmounts(d).local)}</span>
+            <span class="text-slate-600 dark:text-slate-400">${amountLocal == null ? '' : `${isAr ? 'المبلغ' : 'Amount'}: ${fmtLyd(amountLocal)}`}</span>
             <button onclick="navigateTo('deliveries'); this.closest('#app-modal').remove();" class="text-indigo-600 hover:text-indigo-700 font-bold">${isAr ? 'عرض ←' : 'View →'}</button>
           </div>
         </div>
@@ -4505,8 +4516,10 @@ function _getOutstandingDueLocal(item) {
   if (!item) return 0;
   const ds = String(item.deliveryStatus || '').trim();
   if (ds === 'Canceled') return 0;
+  // Paid owes nothing, remainingDue or not (paid in the office mid-delivery, or by a Rate 1 = 0 method).
+  if (getReceiptPaymentState(item) === 'paid') return 0;
   const rem = Number(item.remainingDue);
-  if (Number.isFinite(rem)) return getReceiptPaymentState(item) === 'paid' ? 0 : _deliveryRemainingLocal(item, _getCollectionTargetCached(item).amountLocal);
+  if (Number.isFinite(rem)) return _deliveryRemainingLocal(item, _getCollectionTargetCached(item).amountLocal);
   const debt = _getCollectionTargetCached(item).amountLocal;
   if (debt > 0) return Math.max(0, debt - _getCollectedCashLocal(item));
   if (item.isPaid) return 0;

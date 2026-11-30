@@ -6664,7 +6664,9 @@ async function saveReceiptTransfer() {
   }
 
   const usage = getReceiptUsageStats(receipt);
-  if (amountUSD > usage.remainingUSD) {
+  // Float residue ($2.00 - $1.12 = 0.8799999999999999) made the exact compare refuse the $0.88 this
+  // modal pre-fills. The tolerance never rounds the balance up: a legacy 0.875 still refuses 0.88.
+  if (amountUSD > (Number(usage.remainingUSD) || 0) + 0.0001) {
     showNotification(isArTr ? 'خطأ في الإدخال' : 'Validation', isArTr ? 'المبلغ يتجاوز الرصيد المتاح.' : 'Amount exceeds available balance.', 'error');
     return;
   }
