@@ -10,9 +10,9 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 | | |
 |---|---|
 | Source files read | 49 |
-| Places where a text with an Arabic side is written | 8137 |
-| …of which have their English beside them | 7976 |
-| Different English/Arabic pairs | 6055 |
+| Places where a text with an Arabic side is written | 8143 |
+| …of which have their English beside them | 7982 |
+| Different English/Arabic pairs | 6059 |
 | Arabic texts with no English beside them in the code | 119 (in 161 places) |
 | English texts written with more than one Arabic | 243 |
 
@@ -24,7 +24,7 @@ Some of these are right as they are (one English word with two meanings, a verb 
 |---|---|
 | Access Denied | تم رفض الوصول (76) · رفض الوصول (12) · غير مسموح (1) |
 | Validation | تنبيه (40) · تحقق (25) · خطأ في الإدخال (10) |
-| Not Allowed | غير مسموح (22) · غير ممكن (6) |
+| Not Allowed | غير مسموح (23) · غير ممكن (6) |
 | Receipt | وصل (13) · الوصل (9) |
 | Page | الصفحة (13) · صفحة (6) |
 | Paid | مدفوع (13) · المدفوع (3) · دُفع (1) |

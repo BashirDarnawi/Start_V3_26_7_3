@@ -4612,12 +4612,14 @@ async function removeDeliveryMission(itemId, sure) {
     showNotification(isAr ? 'غير مسموح' : 'Not Allowed', isAr ? 'لا يمكن للسائقين حذف مهام التوصيل.' : 'Drivers cannot delete delivery missions.', 'warning');
     return;
   }
-  if (!currentUserHasPermission('deliveries', 'assign') && !isCurrentUserAdmin()) {
+  const receipt = state.receipts.find(r => r && !r._deleted && String(r.id) === id);
+  // As the server: an editor of the receipt needs no deliveries.assign (deliveryStatusChoices offers them 'Office').
+  if (!currentUserHasPermission('deliveries', 'assign') && !isCurrentUserAdmin()
+      && !(receipt && canActOnRecord('receipts', 'edit', receipt.createdBy || receipt.creatorId))) {
     showNotification(isAr ? 'رفض الوصول' : 'Access Denied', isAr ? 'ليس لديك صلاحية إزالة مهام التوصيل' : 'You do not have permission to remove delivery missions', 'error');
     return;
   }
 
-  const receipt = state.receipts.find(r => r && !r._deleted && String(r.id) === id);
   if (!receipt) {
     showNotification(isAr ? 'خطأ' : 'Error', isAr ? 'وصل التوصيل غير موجود' : 'Delivery receipt not found', 'error');
     return;

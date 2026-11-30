@@ -606,6 +606,8 @@ function updateRecord(array, id, updates, expectedLastModified) {
     for (const field of protectedFields) {
       if (sanitizedUpdates[field] !== undefined) delete sanitizedUpdates[field];
     }
+    // A client-only read marker (migrateOldDataFormats): never sent to the server or set by an edit.
+    delete sanitizedUpdates._legacyRowless;
     // Users: only an Admin changes role/permissions/subscriptions; others edit their own profile
     // (name, password, passkeys), never privilege fields.
     if (collectionName === 'users' && state.currentUser && !isAdminRole(state.currentUser.role)) {

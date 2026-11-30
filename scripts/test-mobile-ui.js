@@ -1736,7 +1736,10 @@ check('reporting: pending-setup ads are unpaid, no default-rate revenue, hero co
   clothes.includes("updateRecord(state.clothesProducts, editTarget.id, payload, _clothesEditBaseline || undefined)") &&
   clothes.includes("if (amountPaidLYD > total + 0.005 && amountPaidLYD > alreadyCollected + 0.005) {") &&
   clothes.includes("amountPaidLYD = editTarget ? Math.max(total, alreadyCollected) : total;") &&
-  helpers.includes("if (e?.status === 409 && isVersionConflict409(e)) {") &&
+  // Re-read on a version conflict or a re-sent completion's "already Delivered" (its reply was lost); only
+  // a real version conflict rebases the form (bug hunt f16: scripts/bughunt/delivery-flows.test.js).
+  helpers.includes("if (e?.status === 409 && (isVersionConflict409(e) || alreadyDelivered)) {") &&
+  helpers.includes("if (latestData && latestData.id && !alreadyDelivered) {") &&
   helpers.includes("if (e?.status === 409 && /already exists/i.test(String(e?.message || ''))) {") &&
   helpers.includes("const openId = String(_deliveryCompletionOpen?.id || '');"));
 

@@ -1015,6 +1015,15 @@ function migrateOldDataFormats({ records = state, collections = ['receipts', 'ad
     for (const ad of records.ads) {
       if (!ad) continue;
 
+      // The server charges an ad STORED without allocation arrays that names a receipt to that receipt
+      // (company_debt_coverage.coverable_ad_debt_detail); the empty arrays added below hid that shape
+      // from getCustomerCoverableAdDebt. A client-only read marker keeps it: never sent (updateRecord
+      // drops it), and a server copy stored with arrays arrives as a fresh row without it.
+      if (!Array.isArray(ad.receiptAllocations) && !Array.isArray(ad.dueAllocations)
+          && !Array.isArray(ad.companyFundingAllocations)) {
+        ad._legacyRowless = true;
+      }
+
       // Ensure ad has receiptAllocations array
       if (!Array.isArray(ad.receiptAllocations)) {
         ad.receiptAllocations = [];

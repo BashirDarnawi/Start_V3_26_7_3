@@ -6511,6 +6511,15 @@ function migrateOldDataFormats({ records = state, collections = ['receipts', 'ad
     for (const ad of records.ads) {
       if (!ad) continue;
 
+      // The server charges an ad STORED without allocation arrays that names a receipt to that receipt
+      // (company_debt_coverage.coverable_ad_debt_detail); the empty arrays added below hid that shape
+      // from getCustomerCoverableAdDebt. A client-only read marker keeps it: never sent (updateRecord
+      // drops it), and a server copy stored with arrays arrives as a fresh row without it.
+      if (!Array.isArray(ad.receiptAllocations) && !Array.isArray(ad.dueAllocations)
+          && !Array.isArray(ad.companyFundingAllocations)) {
+        ad._legacyRowless = true;
+      }
+
       // Ensure ad has receiptAllocations array
       if (!Array.isArray(ad.receiptAllocations)) {
         ad.receiptAllocations = [];
@@ -8030,6 +8039,8 @@ function updateRecord(array, id, updates, expectedLastModified) {
     for (const field of protectedFields) {
       if (sanitizedUpdates[field] !== undefined) delete sanitizedUpdates[field];
     }
+    // A client-only read marker (migrateOldDataFormats): never sent to the server or set by an edit.
+    delete sanitizedUpdates._legacyRowless;
     // Users: only an Admin changes role/permissions/subscriptions; others edit their own profile
     // (name, password, passkeys), never privilege fields.
     if (collectionName === 'users' && state.currentUser && !isAdminRole(state.currentUser.role)) {
@@ -20329,12 +20340,14 @@ async function removeDeliveryMission(itemId, sure) {
     showNotification(isAr ? 'غير مسموح' : 'Not Allowed', isAr ? 'لا يمكن للسائقين حذف مهام التوصيل.' : 'Drivers cannot delete delivery missions.', 'warning');
     return;
   }
-  if (!currentUserHasPermission('deliveries', 'assign') && !isCurrentUserAdmin()) {
+  const receipt = state.receipts.find(r => r && !r._deleted && String(r.id) === id);
+  // As the server: an editor of the receipt needs no deliveries.assign (deliveryStatusChoices offers them 'Office').
+  if (!currentUserHasPermission('deliveries', 'assign') && !isCurrentUserAdmin()
+      && !(receipt && canActOnRecord('receipts', 'edit', receipt.createdBy || receipt.creatorId))) {
     showNotification(isAr ? 'رفض الوصول' : 'Access Denied', isAr ? 'ليس لديك صلاحية إزالة مهام التوصيل' : 'You do not have permission to remove delivery missions', 'error');
     return;
   }
 
-  const receipt = state.receipts.find(r => r && !r._deleted && String(r.id) === id);
   if (!receipt) {
     showNotification(isAr ? 'خطأ' : 'Error', isAr ? 'وصل التوصيل غير موجود' : 'Delivery receipt not found', 'error');
     return;
@@ -27100,10 +27113,17 @@ async function assignDelivery(itemId, userId) {
 async function updateDeliveryStatus(itemId, status) {
   const s = String(status || '').trim();
   if (!s) return;
+  // Check if it's a receipt or an ad
+  const isReceipt = state.receipts.find(r => r && r.id === itemId);
+  const item = isReceipt || (state.ads || []).find(a => a && a.id === itemId) || {};
+  // As the server and assignDelivery: an editor of the record skips the workflow grant
+  // (deliveryStatusChoices offers them every status). A driver's server branch ignores receipts.edit.
+  const editor = !isDeliveryRole(state.currentUser?.role)
+    && canActOnRecord(isReceipt ? 'receipts' : 'ads', 'edit', item.createdBy || item.creatorId);
   if (s === 'Canceled') {
     // Cancelling is an assign-level action for office staff; the assigned
     // driver may cancel their own delivery.
-    if (!canDoDeliveryAction('assign', itemId)) {
+    if (!editor && !canDoDeliveryAction('assign', itemId)) {
       denyDeliveryAction();
       return;
     }
@@ -27132,12 +27152,10 @@ async function updateDeliveryStatus(itemId, status) {
   }
   // In Progress => accept; anything else => assign-level change.
   const neededAction = s === 'In Progress' ? 'accept' : 'assign';
-  if (!canDoDeliveryAction(neededAction, itemId)) {
+  if (!editor && !canDoDeliveryAction(neededAction, itemId)) {
     denyDeliveryAction();
     return;
   }
-  // Check if it's a receipt or an ad
-  const isReceipt = state.receipts.find(r => r.id === itemId);
   let savedOk = false;
   if (isReceipt) {
     savedOk = await updateRecord(state.receipts, itemId, { deliveryStatus: s });
@@ -28854,7 +28872,11 @@ async function submitReceiptDeliveryCompletion(receiptId) {
       // Idempotency / retries: on a VERSION conflict, load latest and succeed
       // if already delivered. A rule refusal also arrives as 409 ("number
       // already exists"); rebasing on that looped "tap again" forever.
-      if (e?.status === 409 && isVersionConflict409(e)) {
+      // A completion re-sent after its reply was lost (withRetry re-sends a timed-out photo save, or the
+      // driver taps again) is refused BEFORE the version check with "Delivery is already 'Delivered'":
+      // it was a red "Failed to save delivery" on a committed collection. Same re-read, never the rebase.
+      const alreadyDelivered = e?.status === 409 && /^Delivery is already 'Delivered'/i.test(String(e?.message || '').trim());
+      if (e?.status === 409 && (isVersionConflict409(e) || alreadyDelivered)) {
         try {
           const latest = await apiGetEntity('receipts', receipt.id);
           const latestData = latest?.data ? Security.sanitizeObject(latest.data) : null;
@@ -28872,7 +28894,29 @@ async function submitReceiptDeliveryCompletion(receiptId) {
             _clearDeliveryCompletionDraft(receipt.id);
             document.getElementById('delivery-complete-modal')?.remove();
             forceFullRender();
-            showNotification(state.language === 'ar' ? 'تم التوصيل' : 'Delivered', state.language === 'ar' ? 'تم إكمال التوصيل وحفظه' : 'Delivery completed and saved', 'success');
+            // "Saved" only when the stored completion is this entry (its reply was lost): the trail's last
+            // DELIVERED row (kept as sent; the record's own money the server may adjust) is this user's,
+            // with what was typed here. One the office recorded meanwhile did not save it: say so.
+            const storedNo = String(latestData.finalReceiptNo || latestData.serialNumber || '').trim();
+            const lastDone = (Array.isArray(latestData.deliveryHistory) ? latestData.deliveryHistory : [])
+              .filter(row => row && row.action === 'DELIVERED').pop();
+            const sameAmount = (stored, typed) => Math.abs((Number(stored) || 0) - typed) < 0.005;
+            const savedHere = !!lastDone
+              && String(lastDone.userId || '') === String(state.currentUser?.id || '')
+              && String(lastDone.finalReceiptNo || '') === finalNo
+              && sameAmount(lastDone.amountCollectedFromCustomer, collected)
+              && sameAmount(lastDone.actualDeliveryFeeCollected, actualFee);
+            if (savedHere) {
+              showNotification(state.language === 'ar' ? 'تم التوصيل' : 'Delivered', state.language === 'ar' ? 'تم إكمال التوصيل وحفظه' : 'Delivery completed and saved', 'success');
+            } else {
+              showNotification(
+                state.language === 'ar' ? 'تم التوصيل مسبقاً' : 'Already delivered',
+                state.language === 'ar'
+                  ? `تم إكمال هذا التوصيل مسبقاً${storedNo ? ` (رقم الوصل النهائي ${storedNo})` : ''}، لذلك لم يُحفظ ما أدخلته الآن.`
+                  : `This delivery was already completed${storedNo ? ` (final receipt no. ${storedNo})` : ''}, so what you entered now was not saved.`,
+                'warning'
+              );
+            }
             if (paidAfterRetry) {
               refreshAdsAfterReceiptServerCascade(latestData).then((adRefresh) => {
                 if (adRefresh && adRefresh.consistent) {
@@ -28889,7 +28933,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
             }
             return;
           }
-          if (latestData && latestData.id) {
+          if (latestData && latestData.id && !alreadyDelivered) {
             // A real concurrent edit: rebase on the fresh copy (the driver's inputs
             // stay) so the next tap succeeds instead of 409ing forever.
             const idxLive = state.receipts.findIndex(r => r && !r._deleted && String(r.id) === String(receipt.id));
@@ -28968,7 +29012,30 @@ async function submitReceiptDeliveryCompletion(receiptId) {
             );
             return;
           }
-        } catch (_) {}
+        } catch (readErr) {
+          // A driver may read only a job assigned to them: a reassigned or unassigned job answers 403 and
+          // a deleted one 404, so the re-read above never reached "reassigned" and a raw "Forbidden" stayed
+          // on the open form. Either answer means the job left this driver: drop the local copy (the next
+          // delivery sync drops it too) and close the form. Any other failure keeps the refusal below.
+          const readStatus = Number(readErr?.status) || 0;
+          if ((readStatus === 403 || readStatus === 404) && isDeliveryRole(state.currentUser?.role)) {
+            const idxGone = state.receipts.findIndex(r => r && !r._deleted && String(r.id) === String(receipt.id));
+            if (idxGone !== -1) state.receipts.splice(idxGone, 1);
+            markCollectionDirty('receipts');
+            saveState();
+            _clearDeliveryCompletionDraft(receipt.id);
+            document.getElementById('delivery-complete-modal')?.remove();
+            forceFullRender();
+            showNotification(
+              state.language === 'ar' ? 'غير مسموح' : 'Not Allowed',
+              readStatus === 404
+                ? (state.language === 'ar' ? 'تم حذف هذا التوصيل من الإدارة.' : 'This delivery was deleted by an admin.')
+                : (state.language === 'ar' ? 'تم تحويل هذا التوصيل إلى سائق آخر.' : 'This delivery was reassigned to another driver.'),
+              'error'
+            );
+            return;
+          }
+        }
       }
       const netMessage = describeNetworkError(e);
       if (netMessage) {
@@ -29706,9 +29773,11 @@ function getCustomerCoverableAdDebt(customerId, statsIndex = null) {
       const linkedReceipt = visibleReceipt(deliveryReceiptId);
       if (!linkedReceipt || getReceiptPaymentState(linkedReceipt) !== 'paid') return;
     }
-    const hasArrays = Array.isArray(ad.receiptAllocations)
+    // Load normalization gives every ad the arrays; _legacyRowless (migrateOldDataFormats) says the
+    // stored row had none, or this offered the spend here AND on its receipt, and the server 409ed.
+    const hasArrays = ad._legacyRowless !== true && (Array.isArray(ad.receiptAllocations)
       || Array.isArray(ad.dueAllocations)
-      || Array.isArray(ad.companyFundingAllocations);
+      || Array.isArray(ad.companyFundingAllocations));
     if (!hasArrays && (
       String(ad.fundingReceiptId || '').trim()
       || String(ad.receiptId || '').trim()
