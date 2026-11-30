@@ -706,9 +706,12 @@ table tbody tr {
   transition: all 0.2s ease;
 }
 
+/* No transform here: a transformed row is its own stacking context, so the
+   open "More" menu (details.row-menu, z-index 30) of the hovered row was
+   painted, and clicked, under the next rows' "More" buttons that it opens
+   across. The tint and shadow are the hover feedback. */
 table tbody tr:hover {
   background: linear-gradient(90deg, rgba(var(--brand-teal-rgb), 0.07), rgba(var(--brand-blue-rgb), 0.05));
-  transform: scale(1.01);
   box-shadow: 0 2px 8px rgba(var(--brand-blue-rgb), 0.08);
 }
 
@@ -987,17 +990,6 @@ table tbody tr:hover {
   box-shadow: 0 2px 8px rgba(var(--brand-blue-rgb), 0.08);
 }
 
-/* Responsive Sidebar */
-@media (max-width: 768px) {
-  #sidebar {
-    transform: translateX(-100%);
-  }
-  
-  #sidebar.mobile-open {
-    transform: translateX(0);
-  }
-}
-
 /* Print Styles */
 @media print {
   @page {
@@ -1011,7 +1003,14 @@ table tbody tr:hover {
     zoom: 0.8;
   }
   
-  #sidebar,
+  /* The app frame is <aside id="app-sidebar" class="app-sidebar">; the old
+     #sidebar matched nothing, so the fixed frame (border, logo mark, avatar)
+     printed down the side of every page and pushed the content over. The
+     sync pill is appended to <body>, outside #sync-status-container. */
+  #app-sidebar,
+  .app-sidebar,
+  .mobile-menu-backdrop,
+  #sync-status-indicator,
   header,
   nav,
   button,
@@ -1019,6 +1018,13 @@ table tbody tr:hover {
   #sync-status-container,
   #notification-container {
     display: none !important;
+  }
+  /* With the frame gone, give its width back to the content (the 72/264px
+     frame offset and Tailwind's md:ml-72 / md:mr-72, in both directions). */
+  .app-shell > .app-sidebar ~ .app-main {
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+    margin-inline-start: 0 !important;
   }
   
   .glass-panel {
@@ -1061,6 +1067,20 @@ table tbody tr:hover {
   }
   body.print-single {
     zoom: 1; /* one card doesn't need the 0.8 shrink */
+  }
+  /* visibility:hidden keeps every hidden box in the layout, so the sheet was
+     still as tall as the whole Receipts or Clothes page: the card printed on
+     page 1 and blank pages followed for the rest of the list. Take every
+     branch that neither is nor holds the target out of layout. Only the
+     chain from <body> down to the target stays, so a live-sync render that
+     swaps the card is followed with no extra JS. With no target left (the
+     receipt was deleted) every child of <body> goes and the sheet is blank,
+     never the whole page. Browsers without :has() keep the old behaviour. */
+  @supports selector(:has(*)) {
+    body.print-single > :not(.print-target):not(:has(.print-target)),
+    body.print-single :has(.print-target) > :not(.print-target):not(:has(.print-target)) {
+      display: none !important;
+    }
   }
   /* Clothes order slip: parked off-screen while on screen, brought into the
      page only for print (printClothesOrderSlip). Declared after the generic
@@ -1954,6 +1974,16 @@ textarea:disabled {
 
 .mobile-dialog-overlay > :first-child {
   margin-top: auto;
+  margin-bottom: auto;
+}
+
+/* The command palette is top-anchored on purpose (items-start pt-20
+   sm:pt-28), not items-center. Centring it made the search box jump up and
+   down by ~200px as each keystroke changed the results list's height. Keep
+   the bottom auto margin so a tall panel still scrolls from its top. Phones
+   and short windows still get margin:0 !important below. */
+#command-palette-modal > :first-child {
+  margin-top: 0;
   margin-bottom: auto;
 }
 
@@ -3935,11 +3965,20 @@ body.platform-ios .studio-v2-header::before, body.platform-android .studio-v2-he
   .ui-workspace select, .ops-workspace .ops-select, select.glass-input, #app-modal select, .mobile-dialog-overlay select {
     -webkit-appearance: none; appearance: none;
     min-height: 44px; line-height: 1.25; padding-inline-end: 2.25rem;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-    background-repeat: no-repeat; background-position: right 0.75rem center; background-size: 1rem;
   }
-  [dir="rtl"] .ui-workspace select, [dir="rtl"] .ops-workspace .ops-select, [dir="rtl"] select.glass-input, [dir="rtl"] #app-modal select, [dir="rtl"] .mobile-dialog-overlay select {
-    background-position: left 0.75rem center;
+  /* The chevron is !important: appearance:none above always removes the native arrow, but the
+     `background` shorthands of .ui-workspace :is(.glass-input, …), .glass-input:hover/:focus,
+     .dark .glass-input and .ops-workspace .ops-select (same or higher specificity) reset
+     background-image to none, and .ops-select's `padding` took back the end padding. Those
+     selects showed no arrow at all and looked like text boxes. Selects marked .appearance-none
+     draw their own icon (the customer sort and financial filters), so they get no second one. */
+  .ui-workspace select:not(.appearance-none), .ops-workspace .ops-select:not(.appearance-none), select.glass-input:not(.appearance-none), #app-modal select:not(.appearance-none), .mobile-dialog-overlay select:not(.appearance-none) {
+    padding-inline-end: 2.25rem !important;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") !important;
+    background-repeat: no-repeat !important; background-position: right 0.75rem center !important; background-size: 1rem !important;
+  }
+  [dir="rtl"] .ui-workspace select:not(.appearance-none), [dir="rtl"] .ops-workspace .ops-select:not(.appearance-none), [dir="rtl"] select.glass-input:not(.appearance-none), [dir="rtl"] #app-modal select:not(.appearance-none), [dir="rtl"] .mobile-dialog-overlay select:not(.appearance-none) {
+    background-position: left 0.75rem center !important;
   }
   /* Landscape phones: the chrome kept its portrait height (37% of the screen). */
   @media (max-height: 500px) {
