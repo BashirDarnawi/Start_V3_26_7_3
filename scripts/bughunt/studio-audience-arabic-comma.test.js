@@ -112,15 +112,15 @@ check('English lists with the ASCII comma read exactly as before', () => {
   }
 });
 
-check('the per-field limits still hold with Arabic commas: 25 places, 20 languages, 25 interests', () => {
+check('the per-field limits still hold with Arabic commas: 25 places, 20 languages, 50 interests (the server\'s)', () => {
   freshDraft();
-  const many = Array.from({ length: 30 }, (_, i) => `مدينة ${i + 1}`);
+  const many = Array.from({ length: 60 }, (_, i) => `مدينة ${i + 1}`);
   typeInto('locations', many.join('، '));
   assert.deepEqual(read('_adsStudioDraft.locations'), many.slice(0, 25));
   typeInto('languages', many.join('، '));
   assert.deepEqual(read('_adsStudioDraft.languages'), many.slice(0, 20));
   typeInto('interests', many.join('، '));
-  assert.deepEqual(read('_adsStudioDraft.interests'), many.slice(0, 25));
+  assert.deepEqual(read('_adsStudioDraft.interests'), many.slice(0, 50));
 });
 
 check('a saved entry that holds an Arabic comma is shown and sent as it is until the box is typed in', () => {

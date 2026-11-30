@@ -150,7 +150,7 @@ html.dark .studio-v2-row.is-danger { color: #fda4af; }
   .studio-v2-title { font-size: 24px; }
   .studio-v2-body { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 24px; align-items: start; }
   .studio-v2-frame[data-focus="1"] .studio-v2-body { grid-template-columns: minmax(0, 1fr); }
-  .studio-v2-nav { position: sticky; top: 88px; right: auto; bottom: auto; left: auto; z-index: 1; grid-auto-flow: row; grid-auto-columns: auto; gap: 4px; padding: 8px; border: 1px solid var(--ui-line); border-radius: var(--ui-radius); }
+  .studio-v2-nav { position: sticky; top: calc(88px + var(--app-safe-top, 0px)); right: auto; bottom: auto; left: auto; z-index: 1; grid-auto-flow: row; grid-auto-columns: auto; gap: 4px; padding: 8px; border: 1px solid var(--ui-line); border-radius: var(--ui-radius); }
   .studio-v2-nav-item { flex-direction: row; justify-content: flex-start; gap: 10px; min-height: 46px; padding: 8px 12px; font-size: 14px; text-align: start; }
   .studio-v2-nav.is-staff .studio-v2-nav-item { font-size: 14px; }
   .studio-v2-nav-icon { width: 20px; height: 20px; }

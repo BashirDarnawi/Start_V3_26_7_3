@@ -60,7 +60,7 @@ def same_file(path: Path, other: Path) -> bool:
     """Also true for a hard link or a case-only spelling of the same file."""
     try:
         return path.resolve() == other.resolve() or (path.exists() and other.exists() and os.path.samefile(path, other))
-    except OSError:
+    except (OSError, RuntimeError):  # Python 3.10-3.12 raise RuntimeError for a symlink loop
         return False
 
 

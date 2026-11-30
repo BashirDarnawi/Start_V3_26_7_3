@@ -2355,9 +2355,12 @@ function adsStudioToggleDraftArray(field, value, checked, exclusive = false) {
 // Splitting on ',' alone made an Arabic list ONE entry, which sanitizeInput then cut at 80 characters:
 // every place, language or interest past that was lost without a word. A saved entry that holds ،
 // stays as it is until the box is typed in again (stored drafts are never rewritten on read).
+// The server's limits (ad_campaign_fields.py): [items, characters per item].
+const ADS_STUDIO_LIST_LIMITS = { locations: [25, 160], languages: [20, 80], interests: [50, 120] };
 function adsStudioSetListField(field, raw) {
   if (!_adsStudioDraft || !['locations', 'languages', 'interests'].includes(field)) return;
-  _adsStudioDraft[field] = String(raw || '').split(/[,\n،]/).map(item => Security.sanitizeInput(item.trim(), { maxLength: 80 })).filter(Boolean).slice(0, field === 'languages' ? 20 : 25);  // the server's limits
+  const [maxItems, maxLength] = ADS_STUDIO_LIST_LIMITS[field];
+  _adsStudioDraft[field] = String(raw || '').split(/[,\n،]/).map(item => Security.sanitizeInput(item.trim(), { maxLength })).filter(Boolean).slice(0, maxItems);
 }
 
 function adsStudioWizardSteps() {
@@ -3453,7 +3456,7 @@ function sanitizedAdsStudioDraft() {
   const text = (value, max) => Security.sanitizeInput(String(value || ''), { maxLength: max }).trim();
   // The ad's words: the one plain-text rule (02 Security.plainText), never "data:" or "on…=" stripped (r8 #15).
   const copy = (value, max) => Security.plainText(value, max);
-  const list = (values, maxItems = 30) => Array.from(new Set((Array.isArray(values) ? values : []).map(value => text(value, 80)).filter(Boolean))).slice(0, maxItems);
+  const list = (values, maxItems = 30, maxLength = 80) => Array.from(new Set((Array.isArray(values) ? values : []).map(value => text(value, maxLength)).filter(Boolean))).slice(0, maxItems);
   const boostType = ['boost_post', 'boost_page'].includes(String(d.boostType || '')) ? String(d.boostType) : '';
   // A half-typed post link must never brick "Save draft": only a link the
   // server would accept is sent; anything else stays local until fixed.
@@ -3493,12 +3496,12 @@ function sanitizedAdsStudioDraft() {
     description: copy(d.description, 500),
     callToAction: text(d.callToAction, 80),
     destination,
-    locations: list(d.locations),
+    locations: list(d.locations, ...ADS_STUDIO_LIST_LIMITS.locations),
     ageMin: Math.max(18, Math.min(65, Math.trunc(Number(d.ageMin) || 18))),
     ageMax: Math.max(18, Math.min(65, Math.trunc(Number(d.ageMax) || 65))),
     genders: list(d.genders, 3),
-    languages: list(d.languages),
-    interests: list(d.interests),
+    languages: list(d.languages, ...ADS_STUDIO_LIST_LIMITS.languages),
+    interests: list(d.interests, ...ADS_STUDIO_LIST_LIMITS.interests),
     startDate: text(d.startDate, 10),
     endDate: text(d.endDate, 10),
     budgetMinorUSD: Math.max(0, Math.min(100000000, Math.trunc(Number(d.budgetMinorUSD) || 0))),
