@@ -67,10 +67,12 @@ in use.
 **Due times** (P3-16, studio_hours.py): a ticket waiting for the team is due
 ``targets.ticketFirstResponseMinutes`` working minutes after the customer's first unanswered message
 (``stopRequestMinutes`` for an urgent one), counted in the ``hours`` setting. An answer or a wait for
-the customer clears it; the customer's next message starts it again. A customer's reopen of a resolved
-stop request's ticket whose stop row is resolved (the system resolved it, or ``stopHandled``: the row
-was resolved after the team) turns it into a normal question (``_demote_handled_stop``): it is no
-longer urgent and no longer counted as a stop ticket.
+the customer clears it; the customer's next message starts it again. Once a stop request's stop row is
+resolved (the system resolved its ticket, or ``stopHandled``: the row was resolved after the team), the
+ticket's next message from either side, the customer's reopen or a team status change other than
+resolved turns it into a normal question (``_demote_handled_stop``), also when the team answered or
+reopened it before the customer wrote: it is no longer urgent, no longer counted as a stop ticket, and
+due at the plain ticket target.
 
 **Records** (router-only types; the generic /api/collections API refuses them):
 
@@ -758,16 +760,21 @@ def count_tiktok_requests_today(conn: Any, owner_id: str, now: datetime) -> int:
     ).scalar() or 0)
 
 
-def staff_ticket_counts(conn: Any | None = None, *, include_admin: bool, now: datetime | None = None) -> dict[str, int]:
+def staff_ticket_counts(
+    conn: Any | None = None, *, include_admin: bool, now: datetime | None = None, stop_ticket_ids: set[str] | None = None,
+) -> dict[str, int]:
     """Counts for the staff pulse (P3-17), no texts: ``open`` (waiting for the team), ``overdue``
     (waiting past dueAt), ``urgent`` (unresolved stop requests and other urgent tickets),
     ``active`` (not resolved) and ``stopOpen`` (the part of ``open`` that is a stop request's own
     ticket, kind ``stop_request``: the desk subtracts it from the open stop requests so one stop
-    request is counted once, not as a ticket AND a queue row). Reviewers' counts leave out
-    admin-audience tickets."""
+    request is counted once, not as a ticket AND a queue row). ``stop_ticket_ids``: the tickets of the
+    stop requests still open (studio_stop.desk_counts passes them); then ``stopOpen`` counts only
+    those, so a stop ticket open again after its stop row was resolved (an older version left a
+    team-reopened one urgent, kind stop_request) is a plain open ticket there, never an overlap with a
+    stop request the desk no longer counts. Reviewers' counts leave out admin-audience tickets."""
     if conn is None:
         with db_conn() as own:
-            return staff_ticket_counts(own, include_admin=include_admin, now=now)
+            return staff_ticket_counts(own, include_admin=include_admin, now=now, stop_ticket_ids=stop_ticket_ids)
     now = now or utc_now()
     unresolved = f"type = :type AND deleted = false AND COALESCE({json_field_sql('status')}, '') <> 'resolved'"  # resolved rows only grow
     rows = conn.execute(
@@ -785,7 +792,9 @@ def staff_ticket_counts(conn: Any | None = None, *, include_admin: bool, now: da
         counts["urgent"] += row.get("f_priority") == "urgent"
         if status in ("", "open"):
             counts["open"] += 1
-            counts["stopOpen"] += row.get("f_kind") == "stop_request"
+            counts["stopOpen"] += row.get("f_kind") == "stop_request" and (
+                stop_ticket_ids is None or str(row.get("id") or "") in stop_ticket_ids
+            )
             due = _parse(row.get("f_dueat"))
             counts["overdue"] += bool(due and due < now)
     return counts
@@ -827,17 +836,22 @@ def _set_status(data: dict[str, Any], status: str, *, by: str, now: datetime, se
 
 
 def _demote_handled_stop(data: dict[str, Any]) -> None:
-    """A customer's reopen (a message or the reopen route) of a resolved stop request's ticket whose stop
-    row is resolved: resolvedBy 'system' and ``stopHandled`` are only written by system_resolve_ticket_conn,
-    after studio_stop resolved the stop row (the ad is Stopped, or Meta paused or ended it); ``stopHandled``
-    also marks a ticket the team had already resolved by hand. The follow-up is a plain question: normal
-    priority and kind ``question``, so its due time, the urgent pin and the desk's ``stopOpen`` count
-    follow a plain ticket. A stop ticket the team resolved by hand while its stop row is still open keeps
-    its kind. Call it before _set_status."""
-    if data.get("kind") == "stop_request" and data.get("status") == "resolved" \
-            and (data.get("resolvedBy") == "system" or data.get("stopHandled")):
+    """A stop request's ticket whose stop row is resolved, back in the conversation: any message (the
+    customer's or the team's), the customer's reopen, or a team status change other than resolved.
+    resolvedBy 'system' and ``stopHandled`` are only written by system_resolve_ticket_conn, after
+    studio_stop resolved the stop row (the ad is Stopped, or Meta paused or ended it), and a stop row never
+    opens again, so they still hold after the team answered, reopened or set the ticket waiting for the
+    customer first (checking only a ticket still ``resolved`` let the customer's reply after a team answer
+    bring it back urgent); ``stopHandled`` also marks a ticket the team had already resolved by hand. The
+    follow-up is a plain question: normal priority and kind ``question``, and ``dueAt`` is cleared so
+    _set_status gives the plain ticket target even to a ticket already open (an open ticket keeps its dueAt;
+    an older version left a team-reopened one open and urgent), so its due time, the urgent pin and the
+    desk's ``stopOpen`` count follow a plain ticket. A stop ticket the team resolved by hand while its stop
+    row is still open keeps its kind. Call it before _set_status."""
+    if data.get("kind") == "stop_request" and (data.get("resolvedBy") == "system" or data.get("stopHandled")):
         data["priority"] = "normal"
         data["kind"] = "question"
+        data["dueAt"] = None  # _set_status starts the plain ticket's clock, or clears it
 
 
 def open_ticket_conn(
@@ -1039,8 +1053,8 @@ def _append_message(
     if count >= MAX_MESSAGES:
         studio_error(409, "TICKET_MESSAGE_LIMIT", f"This ticket already holds {MAX_MESSAGES} messages. Open a new ticket.")
     at = iso(now)
+    _demote_handled_stop(data)  # a message on a stop ticket whose stop row is resolved, from either side: a plain follow-up
     if author == "customer":
-        _demote_handled_stop(data)  # a reply on a stop ticket the system resolved is a plain follow-up
         _set_status(data, "open", by="customer", now=now, settings=settings)
         data["lastCustomerAt"] = at
     else:
@@ -1113,8 +1127,8 @@ def change_status_conn(
             service_before = service_before if service_before != data.get("tiktokState") else None
         elif by == "team" and status == "resolved":
             service_before = _finish_tiktok_service(data, "declined", now)  # never left open behind a resolved ticket
-    if by == "customer" and status == "open":
-        _demote_handled_stop(data)  # a reopen of a stop ticket the system resolved is a plain follow-up
+    if status != "resolved":
+        _demote_handled_stop(data)  # a reopen or a team status change of a handled stop ticket: a plain follow-up
     _set_status(data, status, by=by, now=now, settings=settings)
     if operation_id:
         data["lastStatusOperationId"] = operation_id

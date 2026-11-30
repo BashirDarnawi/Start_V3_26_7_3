@@ -19,7 +19,8 @@ baselines B1, B2, B5 and B6 read ALL rows, archived included; the "now" numbers 
   and never settled (a settled request is ``Stopped``).
 * **B5** median hours from creating the draft (the row's ``created_at``) to its FIRST submit;
   a request that was already reviewed before its latest submit is left out (its first submit
-  time is not stored).
+  time is not stored), and so is a request ever withdrawn back to Draft (``withdrawnAt``,
+  P1-03): a resubmit overwrites ``submittedAt`` and only the latest withdraw time is kept.
 * **B6** median hours from a customer's account creation (``users.created_at``, read through
   the platform door server/user_directory.py) to their first approval (earliest ``approvedAt``).
 
@@ -41,8 +42,12 @@ amounts and counts only, no ids, names or users.
   service promises, P5-01), stop requests (request -> handled, against the due time stored with the
   request) and payment confirmations (charge request -> confirmed, through the platform door
   wallet_payments.payment_request_timings). An item still waiting past its due time counts as
-  missed. ``onTarget`` compares the share with ``thresholds.queueOnTargetPercent`` (the §12.3
-  widening rule); None while there is no sample.
+  missed; a ticket (or TikTok request) reopened before any team answer is timed from that reopen,
+  as its desk due time is. A stop request's ticket stays with the stop queue after its stop row
+  resolved (``stopHandled``, or resolvedBy ``system`` on older rows), also once a message turned it
+  into a plain question, unless it was reopened before any team answer: then that follow-up is timed
+  from the reopen. ``onTarget`` compares the share with ``thresholds.queueOnTargetPercent``
+  (the §12.3 widening rule); None while there is no sample.
 * ``staffTimes``: p50/p90 in minutes over the last TIMES_WINDOW_DAYS days: review, link (approval ->
   Meta link), settle (the settle gate opening -> the staff settle), ticket first response, stop ->
   paused, payment confirmation.
@@ -116,6 +121,7 @@ _FIELDS = (
     # P3-19 operations lines: the link, settle and money stamps (never the creative images).
     "linkedAt", "stoppedAt", "closeReason", "settleBasis", "paidMinorUSD", "refundMinorUSD", "totalBudgetMinorUSD",
     "metaCampaignId",
+    "withdrawnAt",  # B5: a request withdrawn back to Draft (P1-03) may have lost its first submit time
 )
 
 
@@ -261,8 +267,12 @@ def compute_diagnostics(
                 b4_count += today > end + timedelta(days=UNSETTLED_GRACE_DAYS)
 
         created = _from_ms(row.get("createdAtMs"))
-        # The latest submit is the first one only when no review happened before it.
-        if submitted and created and submitted >= created and not any(t is None or t < submitted for t in review_times):
+        # The latest submit is the first one only when no review happened before it and the request was never
+        # withdrawn back to Draft (P1-03): a resubmit overwrites submittedAt and only the latest withdraw time is
+        # kept, so a withdrawn request sent once looks exactly like one withdrawn, sent again and withdrawn again.
+        withdrawn = bool(str(row.get("withdrawnAt") or "").strip())
+        if submitted and created and submitted >= created and not withdrawn \
+                and not any(t is None or t < submitted for t in review_times):
             b5.append(_hours(submitted, created))
 
         approved = parse_time(row.get("approvedAt"))
@@ -319,7 +329,7 @@ _RESULTS_FIELDS = (
     "campaignId", "metaCampaignId", "spendMinorUSD", "currency", "lastSyncedAt", "settleReadDueAt", "deliveryEndedAt",
     "neverDelivered",
 )
-_TICKET_FIELDS = ("kind", "status", "createdAt", "firstStaffAt")
+_TICKET_FIELDS = ("kind", "status", "createdAt", "firstStaffAt", "reopenedAt", "stopHandled", "resolvedBy")
 _STOP_FIELDS = ("campaignId", "requestedAt", "dueAt", "resolvedAt", "state", "resolvedReason")
 _REPLY_FIELDS = ("source", "commentAt", "actions", "error", "retryAfter", "processing", "parkedReason", "problemCode")
 _ALERT_FIELDS = ("kind", "acknowledgedAt")
@@ -586,13 +596,31 @@ def compute_operations(inputs: dict[str, Any], settings: dict[str, Any], now: da
         first = parse_time(row.get("firstStaffAt"))
         if created is None:
             continue
-        if first is not None and first >= created:
+        # A ticket reopened before any team answer waits for its first answer from the reopen, where the
+        # desk's due time starts again (studio_support._set_status): a stop request's ticket the system
+        # resolved, which the customer's follow-up turned into a plain question, or a question the customer
+        # resolved and reopened. Only the latest reopen is stored; a reopen after the team's first answer
+        # changes nothing (that answer already happened). A row without reopenedAt counts from createdAt.
+        reopened = parse_time(row.get("reopenedAt"))
+        reopened_first = reopened is not None and reopened > created and (first is None or first >= reopened)
+        # A stop request's ticket whose stop row resolved (stopHandled; resolvedBy 'system' on rows older than
+        # that marker, written only by studio_support.system_resolve_ticket_conn for studio_stop) becomes a
+        # plain question at the next message or status change from either side, and a team message or an
+        # answered -> open reply stamps no reopenedAt. Timed from createdAt, its stop phase would count again
+        # here (it belongs to the stop queue), so it stays left out unless reopened before any team answer:
+        # then its follow-up is timed from that reopen, as above. A later reopen after an answer cannot tell
+        # which answer followed which reopen, so that ticket is left out too.
+        stop_handled = _flag(row.get("stopHandled")) or str(row.get("resolvedBy") or "") == "system"
+        if stop_handled and not reopened_first:
+            continue
+        start = reopened if reopened_first else created
+        if first is not None and first >= start:
             if first >= queue_since:
-                (tiktok_done if tiktok else ticket_done).append((first, _due(target_name, created, settings)))
+                (tiktok_done if tiktok else ticket_done).append((first, _due(target_name, start, settings)))
             if first >= times_since:
-                ticket_minutes.append(_minutes(first, created))
+                ticket_minutes.append(_minutes(first, start))
         elif str(row.get("status") or "open") in ("", "open"):
-            due = _due(target_name, created, settings)
+            due = _due(target_name, start, settings)
             late = int(bool(due is not None and now > due))
             if tiktok:
                 tiktok_overdue += late

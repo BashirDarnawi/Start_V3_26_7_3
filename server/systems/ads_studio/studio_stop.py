@@ -54,9 +54,9 @@ paymentsWaiting, toLaunch, toSettle, alerts, updatedAt}``. waitingReview = live 
 left out: no self-review; PostgreSQL answers it from the status index); stopRequests = open queue
 rows; openTickets = tickets waiting for the team (status ``open``; reviewers count only tickets
 whose audience is not ``admin`` and that are not about a payment), the stop requests' own urgent tickets INCLUDED;
-stopTicketsOpen = the overlap, the open tickets of kind ``stop_request`` (a stop request opens a
-queue row AND a ticket, so the desk badge adds ``openTickets + (stopRequests - stopTicketsOpen)``
-and counts one stop request once); alerts = studio alerts of the last 24 hours nobody
+stopTicketsOpen = the overlap, the open tickets (kind ``stop_request``) of the open queue rows (a stop
+request opens a queue row AND a ticket, so the desk badge adds ``openTickets + (stopRequests -
+stopTicketsOpen)`` and counts one stop request once); alerts = studio alerts of the last 24 hours nobody
 acknowledged; ``paymentsWaiting`` (charge requests waiting for confirmation, the platform door
 wallet_payments.pending_payment_requests_count) exists for admins only and is reused for up to a
 minute. ``toLaunch`` and ``toSettle`` (admins only, for the owner dashboard's two Ads Studio lines;
@@ -664,16 +664,22 @@ def desk_counts(conn: Any, *, admin: bool = True, now: datetime | None = None) -
     """The ONE source of the desk's numbers, so the pulse, the STAFF_DESK_IN_USE guard and the desk
     lists always agree: ``stopRequests`` = open queue rows; ``openTickets`` = tickets waiting for the
     team (status open), a stop request's own urgent ticket included; ``stopTicketsOpen`` = the
-    overlap (open tickets of kind ``stop_request``), so a caller adding tickets and stop requests
-    counts one stop request once; ``unresolvedTickets`` = open, answered or waiting for the
-    customer (the desk's ``active`` list). The ticket counts come from
+    overlap (the open tickets, kind ``stop_request``, of those open queue rows), so a caller adding
+    tickets and stop requests counts one stop request once; ``unresolvedTickets`` = open, answered or
+    waiting for the customer (the desk's ``active`` list). The ticket counts come from
     studio_support.staff_ticket_counts (a reviewer's counts leave out admin-audience tickets, as
     their list does)."""
     from . import studio_support  # late, see create_stop_ticket
 
-    tickets = studio_support.staff_ticket_counts(conn, include_admin=admin, now=now)
+    stops = open_stop_requests(conn)
+    # The overlap is matched to the open queue rows themselves: a stop ticket open again after its row was
+    # resolved (an older version left a team-reopened one urgent, kind stop_request) is an open ticket of
+    # its own, never subtracted from a stop request the desk no longer counts.
+    tickets = studio_support.staff_ticket_counts(
+        conn, include_admin=admin, now=now, stop_ticket_ids={str(row.get("ticketId") or "") for row in stops} - {""},
+    )
     return {"openTickets": tickets["open"], "stopTicketsOpen": tickets["stopOpen"],
-            "unresolvedTickets": tickets["active"], "stopRequests": len(open_stop_requests(conn))}
+            "unresolvedTickets": tickets["active"], "stopRequests": len(stops)}
 
 
 def staff_desk_in_use(conn: Any) -> dict[str, int]:
