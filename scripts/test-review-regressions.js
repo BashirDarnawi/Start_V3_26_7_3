@@ -1239,7 +1239,8 @@ async function main() {
     assert.deepEqual(driver.lines(driver.sidebar()), ['delivery-dashboard', 'deliveries']);
   });
   await test('redesign M4 frame: one account menu holds profile, theme, language, privacy, account deletion and sign-out, also for an account with no access', async () => {
-    const controls = [`onclick="editUser('`, 'onclick="toggleTheme()"', 'onclick="toggleLanguage()"', 'href="https://albayanhub.com/privacy"', 'href="https://albayanhub.com/delete-account"', 'onclick="handleLogout()"'];
+    // The two public pages are named with the app's language (bug hunt s09, html-07#1): the phone's browser has none of the app's memory.
+    const controls = [`onclick="editUser('`, 'onclick="toggleTheme()"', 'onclick="toggleLanguage()"', 'href="https://albayanhub.com/privacy?lang=en"', 'href="https://albayanhub.com/delete-account?lang=en"', 'onclick="handleLogout()"'];
     for (const user of [frameAdmin, { id: 'emp1', name: 'Sara', role: 'Employee', permissions: { customers: ['view'] } }, { id: 'none', name: 'New', role: 'Employee', permissions: {} }]) {
       const f = frameFixture(user, user.id === 'none' ? 'no-access' : 'customers');
       const html = f.sidebar();
@@ -9220,7 +9221,7 @@ async function main() {
       // On the phone only the system's own strip is on the screen (the frame's sidebar is for wide screens), so the
       // four controls must be inside the strip itself.
       const strip = (html.split('data-testid="clothes-account-strip"')[1] || '').split(/<!-- Header -->|<div class="glass-panel rounded-2xl p-12/)[0];
-      for (const control of ['onclick="toggleLanguage()"', 'onclick="handleLogout()"', 'href="https://albayanhub.com/privacy"', 'href="https://albayanhub.com/delete-account"']) {
+      for (const control of ['onclick="toggleLanguage()"', 'onclick="handleLogout()"', 'href="https://albayanhub.com/privacy?lang=en"', 'href="https://albayanhub.com/delete-account?lang=en"']) {
         assert.ok(strip.includes(control), `${subscribed ? 'main view' : 'paywall'}: before, no ${control}`);
       }
     }
@@ -9235,7 +9236,7 @@ async function main() {
     studio.replies['/api/studio/profile'] = { whatsappNumber: '' };
     studio.state.serverBaseUrl = 'https://albayanhub.com';
     const account = String(studio.run('renderStudioAccountScreen()'));
-    assert.ok(account.includes('data-testid="studio-account-delete" href="https://albayanhub.com/delete-account"'), 'before: no account-deletion row');
+    assert.ok(account.includes('data-testid="studio-account-delete" href="https://albayanhub.com/delete-account?lang=en"'), 'before: no account-deletion row');
     assert.ok(account.indexOf('studio-account-terms') < account.indexOf('studio-account-delete') && account.indexOf('studio-account-delete') < account.indexOf('studio-account-logout'));
     studio.state.language = 'ar';
     assert.ok(String(studio.run('renderStudioAccountScreen()')).includes('طلب حذف الحساب'));
@@ -9368,7 +9369,7 @@ async function main() {
           language === 'ar' ? 'تم تغييره من جهاز آخر. راجع أحدث نسخة ثم أعد المحاولة.' : 'It was changed on another device. Check the latest version, then try again.', `${platform} ${language}: the other refusals`);
         if (ios) {
           // Never a dead end: the subscriber keeps the account strip, staff get the way back.
-          for (const control of ['onclick="toggleLanguage()"', 'onclick="handleLogout()"', 'href="https://albayanhub.com/privacy"', 'href="https://albayanhub.com/delete-account"']) {
+          for (const control of ['onclick="toggleLanguage()"', 'onclick="handleLogout()"', `href="https://albayanhub.com/privacy?lang=${language}"`, `href="https://albayanhub.com/delete-account?lang=${language}"`]) {
             assert.ok(alone.includes(control), `${language} subscriber: ${control}`);
           }
           assert.ok(staff.includes("onclick=\"navigateTo('customers')\""), `${language} staff: the way back`);

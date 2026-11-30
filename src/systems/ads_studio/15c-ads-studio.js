@@ -4090,7 +4090,13 @@ async function adsStudioCreateWalletCharge() {
   }
   _adsStudioChargeBusy = true;
   try {
-    const created = await apiWalletPaymentRequestCreate(amountMinor, method, adsStudioChargeIdemKey(amountMinor, `${method}|${currency}`), currency);
+    let created = await apiWalletPaymentRequestCreate(amountMinor, method, adsStudioChargeIdemKey(amountMinor, `${method}|${currency}`), currency);
+    if (['canceled', 'confirmed'].includes(created?.data?.status)) {
+      // The kept key replayed the request of a lost reply, since cancelled or confirmed: never "created"
+      // again. The key is spent; a new key makes the new request (once: it finds no older request).
+      _adsStudioChargeIdem = { fingerprint: '', key: '' };
+      created = await apiWalletPaymentRequestCreate(amountMinor, method, adsStudioChargeIdemKey(amountMinor, `${method}|${currency}`), currency);
+    }
     _adsStudioChargeIdem = { fingerprint: '', key: '' };
     adsStudioChargeDraft().amount = '';  // a later redraw never offers the same amount again
     showNotification(adsStudioText('Charge request created', 'تم إنشاء طلب الشحن'), adsStudioPayInstruction(created?.data || {}), 'success');

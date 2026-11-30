@@ -10,8 +10,8 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 | | |
 |---|---|
 | Source files read | 49 |
-| Places where a text with an Arabic side is written | 8113 |
-| …of which have their English beside them | 7953 |
+| Places where a text with an Arabic side is written | 8114 |
+| …of which have their English beside them | 7954 |
 | Different English/Arabic pairs | 6043 |
 | Arabic texts with no English beside them in the code | 119 (in 160 places) |
 | English texts written with more than one Arabic | 243 |
@@ -30,7 +30,7 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Paid | مدفوع (13) · المدفوع (3) · دُفع (1) |
 | Success | نجاح (11) · تمت الإضافة (5) · تم بنجاح (1) |
 | Please try again. | حاول مرة أخرى. (13) · لم تُنشأ النسخة. حاول مرة أخرى. (1) · لم يُقفل الشهر. راجع فحص الشهر ثم حاول مرة أخرى. (1) |
-| Try again | أعد المحاولة (13) · حاول مرة أخرى (1) |
+| Try again | أعد المحاولة (14) · حاول مرة أخرى (1) |
 | Updated | تم التحديث (13) · تعديل (1) |
 | Validation Error | خطأ في الإدخال (11) · خطأ في التحقق (3) |
 | Customer | العميل (8) · عميل (4) · الزبون (1) |

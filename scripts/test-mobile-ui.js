@@ -5420,7 +5420,7 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const accountCases = [
     account.includes('data-testid="studio-screen-account"') && account.includes('Sara &lt;script&gt;x&lt;/script&gt;') && !account.includes('<script>x')
       && account.includes('data-testid="studio-account-language"') && account.includes('onclick="toggleLanguage()"') && account.includes('onclick="toggleTheme()"')
-      && /data-testid="studio-account-logout"[^>]*onclick="handleLogout\(\)"/.test(account) && account.includes('href="/privacy"')
+      && /data-testid="studio-account-logout"[^>]*onclick="handleLogout\(\)"/.test(account) && account.includes('href="/privacy?lang=en"')
       && account.includes('data-testid="studio-account-whatsapp-none"') && calls('GET', PROFILE).length === 1,
     editor.includes('id="studio-account-whatsapp"') && editor.includes('type="tel"') && editor.includes('id="studio-account-whatsapp-consent"') && !editor.includes(' checked'),
     noConsent.puts === 0 && noConsent.error === 'Tick the box to allow us to contact you on WhatsApp.' && noConsent.screen.includes(noConsent.error)
@@ -9202,10 +9202,11 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const webAccount = String(run('renderStudioAccountScreen()'));
   const appLinkCases = [
     mobileServerUrl === 'https://albayanhub.com',
-    appAccount.includes('data-testid="studio-account-privacy" href="https://albayanhub.com/privacy"') && appAccount.includes('data-testid="studio-account-terms" href="https://albayanhub.com/privacy#terms"'),
+    // bug hunt s09 (html-07#1): the phone's browser has none of the app's memory, so the link names the app's language
+    appAccount.includes('data-testid="studio-account-privacy" href="https://albayanhub.com/privacy?lang=en"') && appAccount.includes('data-testid="studio-account-terms" href="https://albayanhub.com/privacy#terms"'),
     appHelp.includes('href="https://albayanhub.com/privacy#terms"') && appHelpAr.includes('href="https://albayanhub.com/privacy#terms-ar"'),
     [appAccount, appHelp, appHelpAr].every(out => !out.includes('href="/privacy')),
-    webAccount.includes('data-testid="studio-account-privacy" href="/privacy"') && webAccount.includes('data-testid="studio-account-terms" href="/privacy#terms"')
+    webAccount.includes('data-testid="studio-account-privacy" href="/privacy?lang=en"') && webAccount.includes('data-testid="studio-account-terms" href="/privacy#terms"')
   ];
   check('Studio policy links in the packaged app (R1): Account Privacy / Customer terms and the Help terms link open https://albayanhub.com/privacy in the browser, never the app bundle\'s /privacy; the web keeps /privacy',
     !loadError && appLinkCases.every(Boolean), loadError || `cases ${failedCases(appLinkCases)}`);

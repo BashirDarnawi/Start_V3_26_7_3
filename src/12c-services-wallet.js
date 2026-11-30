@@ -555,8 +555,15 @@ async function chargeWalletCreateRequest() {
   _chargeWallet.busy = true;
   render();
   try {
+    const method = _chargeWallet.method;  // this press's method (the picker stays live while it is sent)
     const idem = chargeWalletIdemKey(amountMinor, currency, _chargeWallet.method);
-    const created = await apiWalletPaymentRequestCreate(amountMinor, _chargeWallet.method, idem, currency);
+    let created = await apiWalletPaymentRequestCreate(amountMinor, _chargeWallet.method, idem, currency);
+    if (['canceled', 'confirmed'].includes(created?.data?.status)) {
+      // The kept key replayed the request of a lost answer, since cancelled or confirmed: never "created"
+      // again. The key is spent; a new key makes the new request (once: it finds no older request).
+      _chargeWalletIdem = { fingerprint: '', key: '' };
+      created = await apiWalletPaymentRequestCreate(amountMinor, method, chargeWalletIdemKey(amountMinor, currency, method), currency);
+    }
     _chargeWalletIdem = { fingerprint: '', key: '' };
     _chargeWallet.created = created && created.data ? created.data : created;
     showNotification(hubText('Request created', 'تم إنشاء الطلب'), chargeWalletInstructions(_chargeWallet.created), 'success');

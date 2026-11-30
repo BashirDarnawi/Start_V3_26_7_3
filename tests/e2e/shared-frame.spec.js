@@ -86,7 +86,7 @@ test('the Admin changes area from the switcher by keyboard and pointer, each are
   expect(await openMenus(page)).toEqual([false, true]);
   const account = page.locator('#app-sidebar .frame-account .frame-menu-list');
   await expect(account).toBeInViewport({ ratio: 1 });
-  for (const control of ['button[onclick^="editUser("]', 'button[onclick="toggleTheme()"]', 'button[onclick="toggleLanguage()"]', 'a[href$="/privacy"]', 'a[href$="/delete-account"]', 'button[onclick="handleLogout()"]']) {
+  for (const control of ['button[onclick^="editUser("]', 'button[onclick="toggleTheme()"]', 'button[onclick="toggleLanguage()"]', 'a[href$="/privacy?lang=en"]', 'a[href$="/delete-account?lang=en"]', 'button[onclick="handleLogout()"]']) {
     await expect(account.locator(control)).toHaveCount(1);
   }
   await page.mouse.click(900, 500);

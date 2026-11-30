@@ -721,14 +721,16 @@ function _renderLoginBrandHeader(subtitle) {
           </div>`;
 }
 
-// "See also"-style footer: policy links + copyright (shared by both surfaces).
+// "See also"-style footer: policy links + copyright (shared by both surfaces). Links to the two pages
+// name the app's language (?lang=): the packaged app opens them in the phone's browser, which has none
+// of the app's memory (without it the page shows the phone's language).
 function renderLoginFooterLinks(isRTL) {
   return `
           <div data-account-policy-links class="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs">
-            <a href="https://albayanhub.com/privacy" target="_blank" rel="noopener noreferrer" class="min-h-11 inline-flex items-center px-3 font-semibold text-indigo-600 dark:text-indigo-300 hover:underline">
+            <a href="https://albayanhub.com/privacy?lang=${isRTL ? 'ar' : 'en'}" target="_blank" rel="noopener noreferrer" class="min-h-11 inline-flex items-center px-3 font-semibold text-indigo-600 dark:text-indigo-300 hover:underline">
               ${isRTL ? 'سياسة الخصوصية' : 'Privacy Policy'}
             </a>
-            <a href="https://albayanhub.com/delete-account" target="_blank" rel="noopener noreferrer" class="min-h-11 inline-flex items-center px-3 font-semibold text-rose-600 dark:text-rose-300 hover:underline">
+            <a href="https://albayanhub.com/delete-account?lang=${isRTL ? 'ar' : 'en'}" target="_blank" rel="noopener noreferrer" class="min-h-11 inline-flex items-center px-3 font-semibold text-rose-600 dark:text-rose-300 hover:underline">
               ${isRTL ? 'طلب حذف الحساب' : 'Request Account Deletion'}
             </a>
           </div>
@@ -1407,10 +1409,10 @@ function renderAlwaysAvailableAccountLinks() {
   const isAr = state.language === 'ar';
   return `
     <div data-account-policy-links class="grid grid-cols-2 gap-2 text-[11px]">
-      <a href="https://albayanhub.com/privacy" target="_blank" rel="noopener noreferrer" class="min-h-11 rounded-lg px-2 py-2 flex items-center justify-center text-center font-semibold text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/20">
+      <a href="https://albayanhub.com/privacy?lang=${isAr ? 'ar' : 'en'}" target="_blank" rel="noopener noreferrer" class="min-h-11 rounded-lg px-2 py-2 flex items-center justify-center text-center font-semibold text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/20">
         ${isAr ? 'سياسة الخصوصية' : 'Privacy Policy'}
       </a>
-      <a href="https://albayanhub.com/delete-account" target="_blank" rel="noopener noreferrer" class="min-h-11 rounded-lg px-2 py-2 flex items-center justify-center text-center font-semibold text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-900/20">
+      <a href="https://albayanhub.com/delete-account?lang=${isAr ? 'ar' : 'en'}" target="_blank" rel="noopener noreferrer" class="min-h-11 rounded-lg px-2 py-2 flex items-center justify-center text-center font-semibold text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-900/20">
         ${isAr ? 'طلب حذف الحساب' : 'Delete Account'}
       </a>
     </div>
@@ -6558,11 +6560,11 @@ function renderSettingsView() {
             : 'Read the privacy policy or submit a verified account-deletion request. A request does not erase records automatically; an administrator reviews it to protect shared business records.'}
         </p>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <a href="https://albayanhub.com/privacy" target="_blank" rel="noopener noreferrer" class="min-h-11 glass-panel rounded-xl px-4 py-3 font-bold flex items-center justify-center space-x-2 hover:shadow-xl">
+          <a href="https://albayanhub.com/privacy?lang=${isAr ? 'ar' : 'en'}" target="_blank" rel="noopener noreferrer" class="min-h-11 glass-panel rounded-xl px-4 py-3 font-bold flex items-center justify-center space-x-2 hover:shadow-xl">
             <i data-lucide="file-lock-2" class="w-5 h-5 text-indigo-600"></i>
             <span>${isAr ? 'سياسة الخصوصية' : 'Privacy Policy'}</span>
           </a>
-          <a href="https://albayanhub.com/delete-account" target="_blank" rel="noopener noreferrer" class="min-h-11 rounded-xl px-4 py-3 font-bold flex items-center justify-center space-x-2 border border-rose-300 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30">
+          <a href="https://albayanhub.com/delete-account?lang=${isAr ? 'ar' : 'en'}" target="_blank" rel="noopener noreferrer" class="min-h-11 rounded-xl px-4 py-3 font-bold flex items-center justify-center space-x-2 border border-rose-300 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30">
             <i data-lucide="user-round-x" class="w-5 h-5"></i>
             <span>${isAr ? 'طلب حذف الحساب' : 'Request Account Deletion'}</span>
           </a>

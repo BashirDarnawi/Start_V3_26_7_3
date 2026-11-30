@@ -22,8 +22,9 @@
 //     method, a confirm screen, then the PAY- code and how to pay. One idempotency key per
 //     (user, currency, amount, method) until the server answers with the request (kept across
 //     reopening Add money), so a retry after a lost answer replays the same request instead of
-//     adding a second one. Other screens open it with studioWalletOpenAdd(purpose, amountMinor):
-//     the request builder's "Add money" (15l) asks for the missing dollars.
+//     adding a second one (a replay that finds it cancelled or confirmed makes a new one). Other
+//     screens open it with studioWalletOpenAdd(purpose, amountMinor): the request builder's "Add
+//     money" (15l) asks for the missing dollars.
 // Account (?tab=account) — name (read only), language, theme, the optional WhatsApp number with
 // consent (GET/PUT /api/studio/profile, P2-07, the same phone rule as the server), privacy and
 // sign out (the app's own handleLogout).
@@ -253,9 +254,10 @@ function studioWalletMethodName(id) {
 }
 
 // The payment methods and today's dollar rate: read once. After a failure only a person asks
-// again (Try again, Refresh), so a screen that redraws never loops on a failing read.
+// again (Try again, Refresh), so a screen that redraws never loops on a failing read. An answer
+// without a rate blocks dollars the same way: a person's retry asks again (the methods stay shown).
 function studioWalletLoadMethods(retry = false) {
-  if (_studioWallet.methods) return Promise.resolve(_studioWallet.methods);
+  if (_studioWallet.methods && (_studioWallet.rate > 0 || retry !== true)) return Promise.resolve(_studioWallet.methods);
   if (_studioWallet.methodsLoading) return _studioWallet.methodsLoading;
   if (_studioWallet.methodsFailed && retry !== true) return Promise.resolve(null);
   const generation = _studioWallet.generation;
@@ -337,7 +339,7 @@ function studioWalletLoad(force = false) {
   const started = !!summaryRead && (force || !joined);
   const listRead = studioWalletLoadRequests(force || started);
   if (!started && !listRead) return Promise.resolve(summaryRead).then(() => studioWalletSummary());
-  if (!_studioWallet.methods) studioWalletLoadMethods(force);
+  if (!_studioWallet.methods || !(_studioWallet.rate > 0)) studioWalletLoadMethods(force);  // no rate: asked again on force only
   const generation = _studioWallet.generation;
   return Promise.allSettled([summaryRead, listRead]).then(() => {
     if (generation === _studioWallet.generation) studioWalletRedraw();
@@ -952,14 +954,23 @@ async function studioWalletCreate() {
   if (_studioWallet.idem.fingerprint !== fingerprint || !_studioWallet.idem.key) {
     _studioWallet.idem = { fingerprint, key: Security.generateSecureId('studiopay') };
   }
-  const key = _studioWallet.idem.key;
+  let key = _studioWallet.idem.key;
   const generation = _studioWallet.generation;
   _studioWallet.busy.add('create');
   flow.error = '';
   studioWalletRedraw();
   try {
-    const created = studioWalletRequestRow(await apiWalletPaymentRequestCreate(parsed.minor, method.id, key, currency));
+    let created = studioWalletRequestRow(await apiWalletPaymentRequestCreate(parsed.minor, method.id, key, currency));
     if (generation !== _studioWallet.generation) return;
+    if (created && (created.status === 'canceled' || created.status === 'confirmed')) {
+      // The kept key replayed the request of a lost answer, since cancelled, or paid and confirmed: it can
+      // never be paid again, so it is not "created" again. The key is spent; one create with a new key
+      // makes the new request (a new key finds no older request).
+      key = Security.generateSecureId('studiopay');
+      _studioWallet.idem = { fingerprint, key };
+      created = studioWalletRequestRow(await apiWalletPaymentRequestCreate(parsed.minor, method.id, key, currency));
+      if (generation !== _studioWallet.generation) return;
+    }
     if (!created || !created.reference) throw new Error('The payment request answer had no reference');
     flow.created = created;
     if (_studioWallet.idem.key === key) _studioWallet.idem = { fingerprint: '', key: '' };
@@ -1134,7 +1145,7 @@ function renderStudioWalletConfirmStep(flow) {
               ${lyd !== null ? row('About, in dinars', 'نحو، بالدينار', `${studioLtr(studioLyd(lyd))} <span class="studio-v2-wallet-note">${studioEsc(adsStudioText('(estimate; the exact amount is on the next screen)', '(تقديري؛ المبلغ الدقيق في الشاشة التالية)'))}</span>`, 'studio-wallet-confirm-lyd') : ''}
               ${row('Method', 'طريقة الدفع', studioEsc(method ? studioWalletMethodName(method.id) : '—'), 'studio-wallet-confirm-method')}
             </dl>
-            ${noRate ? `<div class="studio-v2-wallet-banner is-warn" role="alert" data-testid="studio-wallet-no-rate">${studioWalletIcon('triangle-alert')}<div class="studio-v2-wallet-banner-body"><p class="studio-v2-wallet-banner-text">${studioEsc(adsStudioText("Today's dollar rate is not available yet, so we cannot tell you the amount in dinars.", 'سعر الدولار لليوم غير متاح بعد، لذلك لا نستطيع أن نحسب لك المبلغ بالدينار.'))} ${studioEsc(studioWalletContactLine())}</p></div></div>` : ''}
+            ${noRate ? `<div class="studio-v2-wallet-banner is-warn" role="alert" data-testid="studio-wallet-no-rate">${studioWalletIcon('triangle-alert')}<div class="studio-v2-wallet-banner-body"><p class="studio-v2-wallet-banner-text">${studioEsc(adsStudioText("Today's dollar rate is not available yet, so we cannot tell you the amount in dinars.", 'سعر الدولار لليوم غير متاح بعد، لذلك لا نستطيع أن نحسب لك المبلغ بالدينار.'))} ${studioEsc(studioWalletContactLine())}</p><button type="button" class="studio-v2-action" data-testid="studio-wallet-rate-retry" onclick="studioWalletRetryMethods()">${studioWalletIcon('refresh-cw')}<span>${studioEsc(adsStudioText('Try again', 'أعد المحاولة'))}</span></button></div></div>` : ''}
             <div class="studio-v2-wallet-card">
               <h3 class="studio-v2-wallet-h3">${studioEsc(adsStudioText('What happens next', 'ماذا يحدث بعد ذلك'))}</h3>
               <ol class="studio-v2-wallet-next">
@@ -1285,8 +1296,10 @@ function renderStudioAccountScreen() {
   const email = studioWalletText(user.email, 254);
   const dark = typeof state !== 'undefined' && state.theme === 'dark';
   // The app's own /privacy is its bundle (iPhone: nothing opens; Android: the app reloads): the
-  // server address opens the browser there; the web keeps /privacy ('' base).
+  // server address opens the browser there; the web keeps /privacy ('' base). That browser has none
+  // of the app's memory: ?lang= names the app's language (the terms link's #terms-ar does the same).
   const base = studioEsc(typeof getServerBaseUrl === 'function' ? getServerBaseUrl() : '');
+  const lang = adsStudioIsAr() ? 'ar' : 'en';
   const row = (onclick, icon, label, value, testid, extra = '') => `
               <button type="button" class="studio-v2-row${extra}" data-testid="${testid}" onclick="${onclick}">
                 ${studioWalletIcon(icon)}
@@ -1309,7 +1322,7 @@ function renderStudioAccountScreen() {
             </div>
             ${renderStudioAccountWhatsapp()}
             <div class="studio-v2-list">
-              <a class="studio-v2-row" data-testid="studio-account-privacy" href="${base}/privacy" target="_blank" rel="noopener">
+              <a class="studio-v2-row" data-testid="studio-account-privacy" href="${base}/privacy?lang=${lang}" target="_blank" rel="noopener">
                 ${studioWalletIcon('shield-check')}
                 <span class="studio-v2-row-label">${studioEsc(adsStudioText('Privacy', 'الخصوصية'))}</span>
               </a>
@@ -1317,7 +1330,7 @@ function renderStudioAccountScreen() {
                 ${studioWalletIcon('scroll-text')}
                 <span class="studio-v2-row-label">${studioEsc(adsStudioText('Customer terms', 'شروط العملاء'))}</span>
               </a>
-              <a class="studio-v2-row" data-testid="studio-account-delete" href="${base}/delete-account" target="_blank" rel="noopener noreferrer">
+              <a class="studio-v2-row" data-testid="studio-account-delete" href="${base}/delete-account?lang=${lang}" target="_blank" rel="noopener noreferrer">
                 ${studioWalletIcon('user-x')}
                 <span class="studio-v2-row-label">${studioEsc(adsStudioText('Request account deletion', 'طلب حذف الحساب'))}</span>
               </a>
