@@ -35948,7 +35948,10 @@ function useAllDueAmount() {
   if (!dueInput) return;
   
   const maxDue = parseFloat(dueInput.dataset.maxDue) || 0;
-  const budget = normalizeAdDriverBudgetUSD(document.getElementById('ad-driver-budget-usd')?.value);
+  // Driver only: In Shop the due amount IS the budget, and this hidden Driver field (the saved amount,
+  // or a value typed before a switch) stopped the button at $50 of a receipt's $100.
+  const budget = document.getElementById('ad-collection-method')?.value === 'driver'
+    ? normalizeAdDriverBudgetUSD(document.getElementById('ad-driver-budget-usd')?.value) : 0;
   const mergedTotal = state.tempMergeFunding?.enabled
     ? (state.tempMergeFunding.allocations || []).reduce((sum, row) => sum + (parseFloat(row?.amountUSD) || 0), 0)
     : 0;
@@ -35997,18 +36000,21 @@ function updateAdDueSummary() {
   }
 }
 
-// When merge funding is already enabled (e.g. seeded from an ad being edited),
-// make the UI match: reveal the section, set the toggle label, and render the
-// saved allocations so they can be seen and kept.
+// Make the merged paid-funds UI match tempMergeFunding: open with its rows when on (e.g. seeded from
+// an ad being edited), closed under the Add label when off. It only ever opened, so a reset (customer
+// or page change) left the section open, and rows added there were dropped: Save reads an enabled merge only.
 function reflectMergeFundingUI() {
-  if (!state.tempMergeFunding?.enabled) return;
+  renderAdMergedFundingList();
+  const on = !!state.tempMergeFunding?.enabled;
+  const isAr = state.language === 'ar';
   const mergedSection = document.getElementById('ad-merged-paid-funds');
   const mergeIcon = document.getElementById('ad-merge-icon');
   const mergeText = document.getElementById('ad-merge-text');
-  if (mergedSection) mergedSection.classList.remove('hidden');
-  if (mergeIcon) mergeIcon.setAttribute('data-lucide', 'minus-circle');
-  if (mergeText) mergeText.textContent = state.language === 'ar' ? 'إزالة أموال الوصولات المدفوعة' : 'Remove Paid Receipt Funds';
-  renderAdMergedFundingList();
+  if (mergedSection) mergedSection.classList.toggle('hidden', !on);
+  if (mergeIcon) mergeIcon.setAttribute('data-lucide', on ? 'minus-circle' : 'plus-circle');
+  if (mergeText) mergeText.textContent = on
+    ? (isAr ? 'إزالة أموال الوصولات المدفوعة' : 'Remove Paid Receipt Funds')
+    : (isAr ? 'إضافة أموال وصولات مدفوعة' : 'Add Paid Receipt Funds');
   if (window.lucide) lucide.createIcons();
 }
 
@@ -36016,32 +36022,17 @@ function reflectMergeFundingUI() {
 function toggleMergePaidFunds() {
   initMergeFunding();
   state.tempMergeFunding.enabled = !state.tempMergeFunding.enabled;
-  
-  const mergedSection = document.getElementById('ad-merged-paid-funds');
-  const mergeIcon = document.getElementById('ad-merge-icon');
-  const mergeText = document.getElementById('ad-merge-text');
-  
-  if (state.tempMergeFunding.enabled) {
-    if (mergedSection) mergedSection.classList.remove('hidden');
-    if (mergeIcon) mergeIcon.setAttribute('data-lucide', 'minus-circle');
-    if (mergeText) mergeText.textContent = state.language === 'ar' ? 'إزالة أموال الوصولات المدفوعة' : 'Remove Paid Receipt Funds';
-    renderAdMergedFundingList();
-  } else {
-    if (mergedSection) mergedSection.classList.add('hidden');
-    if (mergeIcon) mergeIcon.setAttribute('data-lucide', 'plus-circle');
-    if (mergeText) mergeText.textContent = state.language === 'ar' ? 'إضافة أموال وصولات مدفوعة' : 'Add Paid Receipt Funds';
-    // Clear allocations when disabled
-    state.tempMergeFunding.allocations = [];
-  }
-  
-  if (window.lucide) lucide.createIcons();
+  // Clear allocations when disabled
+  if (!state.tempMergeFunding.enabled) state.tempMergeFunding.allocations = [];
+  reflectMergeFundingUI();
 }
 
-// Add funding allocation for merge mode
+// Add funding allocation for merge mode. A row on screen is a row Save keeps, so adding one turns the merge on.
 function addAdFundingAllocationForMerge() {
   initMergeFunding();
+  state.tempMergeFunding.enabled = true;
   state.tempMergeFunding.allocations.push({ receiptId: '', amountUSD: '' });
-  renderAdMergedFundingList();
+  reflectMergeFundingUI();
 }
 
 // Remove funding allocation from merge mode
@@ -36100,9 +36091,11 @@ function syncMixedShopReceiptDifference() {
   const dueAvailable = document.getElementById('ad-due-available');
   if (dueAvailable) {
     const newTotal = (Number(reusableInfo.totalDebtUSD) || 0) + debtIncrease;
+    // Translated as onAdDueAmountChange writes the same line: it flipped to English in the Arabic form.
+    const isAr = state.language === 'ar';
     dueAvailable.textContent = debtIncrease > 0.009
-      ? `Available: ${fmtUsd(available)} • New debt: ${fmtUsd(debtIncrease)} • New total: ${fmtUsd(newTotal)}`
-      : `Available: ${fmtUsd(available)}`;
+      ? `${isAr ? 'المتاح' : 'Available'}: ${fmtUsd(available)} • ${isAr ? 'دين جديد' : 'New debt'}: ${fmtUsd(debtIncrease)} • ${isAr ? 'الإجمالي الجديد' : 'New total'}: ${fmtUsd(newTotal)}`
+      : `${isAr ? 'المتاح' : 'Available'}: ${fmtUsd(available)}`;
   }
   updateAdDueSummary();
   syncShopDueAllocationToFunding();
@@ -36118,10 +36111,12 @@ function getPaidReceiptsForMerge(customerId) {
     // Exclude temp delivery receipts that aren't finalized
     const looksTemp = (String(r.receiptType || '').toUpperCase() === 'DELIVERY_TEMP') || isTempDeliveryReceiptNo(r.tempReceiptNo);
     if (looksTemp) {
-      const dsLower = String(r.deliveryStatus || '').toLowerCase();
+      // The Paid picker's rule (getReceiptsForAd): Paid + a final number is credit, as the server holds, even
+      // with deliveryStatus still Office (a D# paid in the shop). Also demanding 'Delivered' hid it here and
+      // showed its saved row as "Select...".
       const finalNo = String(r.finalReceiptNo || r.serialNumber || '').trim();
       const hasFinalNo = (/^\d+$/.test(finalNo) && !finalNo.startsWith('0')) || isAutoSerialNumber(finalNo);
-      if (!(dsLower === 'delivered' && hasFinalNo)) return false;
+      if (!hasFinalNo) return false;
     }
     return true;
   });
@@ -36423,6 +36418,12 @@ function updateAdDriverBudgetSummary() {
     : `Budget: ${fmtUsd(budget)} ≈ ${fmtLyd((budget * rate))}`;
 }
 
+// The Not Paid working state (merged paid rows + intended mixed budget) that a mixed In-Shop ad's switch
+// to Paid folds into the Paid list, kept for the way back. Outside `state`, which saveState writes, and
+// void once anything replaces the fold's empty set: closeModal, Back, logout, a customer or page change,
+// a conflict reload or "Use Paid + Unpaid".
+let _adNotPaidFundingSetAside = null;
+
 // Set Ad Payment Status (Paid / Not Paid)
 function setAdPaymentStatus(status) {
   const paidBtn = document.getElementById('ad-pay-status-paid');
@@ -36463,8 +36464,22 @@ function setAdPaymentStatus(status) {
         amountUSD: (Math.round(amountUSD * 100) / 100).toFixed(2)
       }))
     };
+    // Set aside, not dropped: Paid -> Not Paid -> In Shop then saved only the due part ($4.63 paid +
+    // $0.37 due became a $0.37 ad, and the $4.63 was free for another ad).
+    const setAside = { merge: state.tempMergeFunding, targetUSD: state.tempMixedReceiptTargetUSD };
     state.tempMergeFunding = { allocations: [], enabled: false };
     state.tempMixedReceiptTargetUSD = null;
+    _adNotPaidFundingSetAside = { ...setAside, foldedInto: state.tempMergeFunding };
+  } else if (status === 'not_paid' && previousStatus !== 'not_paid') {
+    // Back to Not Paid (directly or via Won't Pay): the rows and budget return as they were; In Shop
+    // re-links the unpaid receipt with its due.
+    const setAside = _adNotPaidFundingSetAside;
+    _adNotPaidFundingSetAside = null;
+    if (setAside && setAside.foldedInto === state.tempMergeFunding) {
+      state.tempMergeFunding = setAside.merge;
+      state.tempMixedReceiptTargetUSD = setAside.targetUSD;
+      reflectMergeFundingUI();
+    }
   }
   
   // Update hidden input
