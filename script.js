@@ -4332,6 +4332,28 @@ function _concatBytes(a, b) {
   return out;
 }
 
+// WebAuthn ES256 signs in ASN.1 DER (SEQUENCE { INTEGER r, INTEGER s }, ~70-72 bytes), but
+// WebCrypto ECDSA verify takes raw r||s (64 bytes) and returns false for anything else.
+// Bytes that are not well-formed DER pass through unchanged, so verify just says no.
+function _ecdsaDerToRaw(sig, n = 32) {
+  const bytes = new Uint8Array(sig);
+  const readInt = (p) => {
+    const len = bytes[p + 1];
+    if (bytes[p] !== 0x02 || !(len >= 1 && len <= n + 1) || p + 2 + len > bytes.length) return null;
+    let v = bytes.subarray(p + 2, p + 2 + len);
+    while (v.length > 1 && v[0] === 0) v = v.subarray(1);
+    return v.length > n ? null : { v, next: p + 2 + len };
+  };
+  if (bytes.length < 8 || bytes[0] !== 0x30 || bytes[1] !== bytes.length - 2) return bytes;
+  const r = readInt(2);
+  const s = r && readInt(r.next);
+  if (!s || s.next !== bytes.length) return bytes;
+  const out = new Uint8Array(2 * n);
+  out.set(r.v, n - r.v.length);
+  out.set(s.v, 2 * n - s.v.length);
+  return out;
+}
+
 // Minimal CBOR decoder for WebAuthn objects (maps/arrays/bytes/ints/strings)
 function _cborDecode(data) {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
@@ -4599,7 +4621,7 @@ async function passkeySignIn() {
 
     const clientDataHash = await _sha256(assertion.response.clientDataJSON);
     const signedData = _concatBytes(authData, clientDataHash);
-    const signature = new Uint8Array(assertion.response.signature);
+    const signature = _ecdsaDerToRaw(assertion.response.signature);
 
     const jwk = key.publicKeyJwk;
     const cryptoKey = await crypto.subtle.importKey(
@@ -22340,7 +22362,7 @@ function renderSettingsView() {
                         <div class="font-bold text-slate-700 dark:text-slate-200">${state.language === 'ar' ? 'Passkey' : 'Passkey'} #${idx + 1}</div>
                         <div class="font-mono text-[10px] text-slate-400 break-all">${Security.escapeHtml(String(k.id || '').slice(0, 20))}…</div>
                       </div>
-                      <button type="button" onclick="removePasskey('${Security.escapeHtml(String(k.id || ''))}')" class="text-rose-600 hover:text-rose-700 text-xs font-bold">
+                      <button type="button" data-passkey-id="${Security.escapeHtml(String(k.id || ''))}" onclick="removePasskey(this.dataset.passkeyId)" class="text-rose-600 hover:text-rose-700 text-xs font-bold">
                         <i data-lucide="trash-2" class="w-4 h-4 inline mr-1"></i>${state.language === 'ar' ? 'حذف' : 'Remove'}
                       </button>
                     </div>

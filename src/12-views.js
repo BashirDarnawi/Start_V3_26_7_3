@@ -6600,7 +6600,7 @@ function renderSettingsView() {
                         <div class="font-bold text-slate-700 dark:text-slate-200">${state.language === 'ar' ? 'Passkey' : 'Passkey'} #${idx + 1}</div>
                         <div class="font-mono text-[10px] text-slate-400 break-all">${Security.escapeHtml(String(k.id || '').slice(0, 20))}…</div>
                       </div>
-                      <button type="button" onclick="removePasskey('${Security.escapeHtml(String(k.id || ''))}')" class="text-rose-600 hover:text-rose-700 text-xs font-bold">
+                      <button type="button" data-passkey-id="${Security.escapeHtml(String(k.id || ''))}" onclick="removePasskey(this.dataset.passkeyId)" class="text-rose-600 hover:text-rose-700 text-xs font-bold">
                         <i data-lucide="trash-2" class="w-4 h-4 inline mr-1"></i>${state.language === 'ar' ? 'حذف' : 'Remove'}
                       </button>
                     </div>
