@@ -5799,6 +5799,7 @@ function showAdModal() {
   }
   state.activeModal = 'ad';
   state.modalData = null;
+  state.tempMergeFunding = state.tempMixedReceiptTargetUSD = null;  // an ad form open under this one left them
   updateUrlParams({ modal: 'ad', id: 'new' }); // URL tracking for new ad
   renderModal();
 }

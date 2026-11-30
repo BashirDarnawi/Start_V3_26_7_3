@@ -1919,6 +1919,7 @@ async function editAd(id) {
   }
   state.activeModal = 'ad';
   state.modalData = ad;
+  state.tempMergeFunding = state.tempMixedReceiptTargetUSD = null;  // re-seeded from this ad, not an ad form under it
   updateUrlParams({ modal: 'ad', id }); // URL tracking
   renderModal();
 }

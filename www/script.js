@@ -6000,6 +6000,8 @@ function saveState() {
     delete toSave.activeModal;
     delete toSave.modalData;
     delete toSave.tempAdFunding;
+    delete toSave.tempMergeFunding;
+    delete toSave.tempMixedReceiptTargetUSD;
     delete toSave.tempAdPhotos;
     delete toSave.tempAdPrimaryPhotoIndex;
     delete toSave.tempAdPrimaryPhotoDirty;
@@ -6124,6 +6126,9 @@ function loadState() {
       delete sanitizedData.serverLogsLoadedAt;
       delete sanitizedData.serverLogsComplete;
       delete sanitizedData.subscriptionPlans;
+      // An open ad form's merged funds, which older builds saved: never brought into a later form.
+      delete sanitizedData.tempMergeFunding;
+      delete sanitizedData.tempMixedReceiptTargetUSD;
 
       // Merge saved state but keep runtime-only properties
       Object.assign(state, sanitizedData, {
@@ -26561,6 +26566,7 @@ async function editAd(id) {
   }
   state.activeModal = 'ad';
   state.modalData = ad;
+  state.tempMergeFunding = state.tempMixedReceiptTargetUSD = null;  // re-seeded from this ad, not an ad form under it
   updateUrlParams({ modal: 'ad', id }); // URL tracking
   renderModal();
 }
@@ -38195,6 +38201,7 @@ function showAdModal() {
   }
   state.activeModal = 'ad';
   state.modalData = null;
+  state.tempMergeFunding = state.tempMixedReceiptTargetUSD = null;  // an ad form open under this one left them
   updateUrlParams({ modal: 'ad', id: 'new' }); // URL tracking for new ad
   renderModal();
 }

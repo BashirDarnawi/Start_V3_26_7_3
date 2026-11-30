@@ -474,6 +474,8 @@ function saveState() {
     delete toSave.activeModal;
     delete toSave.modalData;
     delete toSave.tempAdFunding;
+    delete toSave.tempMergeFunding;
+    delete toSave.tempMixedReceiptTargetUSD;
     delete toSave.tempAdPhotos;
     delete toSave.tempAdPrimaryPhotoIndex;
     delete toSave.tempAdPrimaryPhotoDirty;
@@ -598,6 +600,9 @@ function loadState() {
       delete sanitizedData.serverLogsLoadedAt;
       delete sanitizedData.serverLogsComplete;
       delete sanitizedData.subscriptionPlans;
+      // An open ad form's merged funds, which older builds saved: never brought into a later form.
+      delete sanitizedData.tempMergeFunding;
+      delete sanitizedData.tempMixedReceiptTargetUSD;
 
       // Merge saved state but keep runtime-only properties
       Object.assign(state, sanitizedData, {
