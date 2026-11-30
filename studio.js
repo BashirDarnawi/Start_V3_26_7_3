@@ -2335,9 +2335,14 @@ function adsStudioToggleDraftArray(field, value, checked, exclusive = false) {
   _adsStudioDraft[field] = current;
 }
 
+// The Audience boxes hold a list "separated by commas", and the comma key of an Arabic keyboard types
+// the Arabic comma ، (U+060C): both split, as in the keyword boxes of Social Studio and Studio pages.
+// Splitting on ',' alone made an Arabic list ONE entry, which sanitizeInput then cut at 80 characters:
+// every place, language or interest past that was lost without a word. A saved entry that holds ،
+// stays as it is until the box is typed in again (stored drafts are never rewritten on read).
 function adsStudioSetListField(field, raw) {
   if (!_adsStudioDraft || !['locations', 'languages', 'interests'].includes(field)) return;
-  _adsStudioDraft[field] = String(raw || '').split(',').map(item => Security.sanitizeInput(item.trim(), { maxLength: 80 })).filter(Boolean).slice(0, field === 'languages' ? 20 : 25);  // the server's limits
+  _adsStudioDraft[field] = String(raw || '').split(/[,\n،]/).map(item => Security.sanitizeInput(item.trim(), { maxLength: 80 })).filter(Boolean).slice(0, field === 'languages' ? 20 : 25);  // the server's limits
 }
 
 function adsStudioWizardSteps() {
