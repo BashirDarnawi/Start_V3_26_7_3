@@ -520,6 +520,9 @@ function renderAdsStudioView() {
   const isAr = adsStudioIsAr();
   if (!adsStudioCanUse()) {
     if (adsStudioStartupLoading()) return renderAdsStudioLoadingState();  // a renewed plan may not be in the cache yet
+    // In the studio shell the paywall's "Charge wallet" has nowhere else to go: keep the wallet form reachable,
+    // with old campaigns above the activate card or without.
+    const shellWallet = IS_STUDIO_SHELL && adsStudioCanViewOwn() ? `<div class="mt-6">${renderAdsStudioWallet()}</div>` : '';
     // Expired, but their campaigns may still hold their money: show those
     // read-only (Stop & refund stays available) above the activate card.
     if (adsStudioCanViewOwn() && adsStudioHasRecoverableCampaigns()) {
@@ -534,12 +537,11 @@ function renderAdsStudioView() {
           </div>
           ${renderAdsStudioCampaigns()}
           <div class="mt-6">${renderAdsStudioSubscriptionGate()}</div>
+          ${shellWallet}
           ${adsStudioClassicWhatsapp()}
           ${renderAdsStudioSheets()}
         </div>`;
     }
-    // In the studio shell the paywall's "Charge wallet" has nowhere else to go: keep the wallet form reachable.
-    const shellWallet = IS_STUDIO_SHELL && adsStudioCanViewOwn() ? `<div class="mt-6">${renderAdsStudioWallet()}</div>` : '';
     return `<div class="studio-classic" dir="${isAr ? 'rtl' : 'ltr'}">${renderAdsStudioHeader()}${renderAdsStudioSubscriptionGate()}${shellWallet}${adsStudioClassicWhatsapp()}</div>`;
   }
 
@@ -661,14 +663,17 @@ function adsStudioEverLaunched(campaign) {
     || campaign?.everLinked === true || /^\d{1,40}$/.test(String(campaign?.lastLinkedMetaCampaignId || '').trim()));
 }
 
-function renderAdsStudioCampaignCard(campaign) {
+// options.readOnly (a lapsed plan's list): no Edit, Submit, Duplicate or Extend (no builder is drawn then and the
+// server refuses a send without the plan); the money actions stay. An object, as Array.map passes the index there.
+function renderAdsStudioCampaignCard(campaign, options = null) {
   const isAr = adsStudioIsAr();
+  const readOnly = !!(options && options.readOnly === true);
   const statusValue = String(campaign.status || 'Draft');
   const status = adsStudioStatusMeta(campaign.status);
   const editableStatus = ['Draft', 'Changes Requested'].includes(statusValue);
-  const canEdit = editableStatus && canActOnRecord('adCampaignRequests', 'edit', campaign.createdBy);
-  const canSubmit = editableStatus && canActOnRecord('adCampaignRequests', 'submit', campaign.createdBy);
-  const canDuplicate = adsStudioCanCreate() && canActOnRecord('adCampaignRequests', 'add', campaign.createdBy);
+  const canEdit = !readOnly && editableStatus && canActOnRecord('adCampaignRequests', 'edit', campaign.createdBy);
+  const canSubmit = !readOnly && editableStatus && canActOnRecord('adCampaignRequests', 'submit', campaign.createdBy);
+  const canDuplicate = !readOnly && adsStudioCanCreate() && canActOnRecord('adCampaignRequests', 'add', campaign.createdBy);
   const isLaunched = adsStudioEverLaunched(campaign);  // same predicate as the stop prompt and the server
   const markedNow = !!(String(campaign.publishStatus || '').trim() || String(campaign.metaCampaignId || '').trim());  // the publish chip
   const photoCount = getEntityPhotoCountHint('adCampaignRequests', campaign);
@@ -2200,16 +2205,18 @@ function renderAdsStudioReviewFeedback(campaign) {
 
 function renderAdsStudioCampaigns() {
   const isAr = adsStudioIsAr();
+  // A lapsed plan shows this list read-only (renderAdsStudioView never draws the builder then): nothing leads to it.
+  const readOnly = !adsStudioCanUse();
   // foldSearchText on BOTH sides (Arabic digits + unhamza'd spellings).
   const query = foldSearchText(_adsStudioSearch.trim());
   const campaigns = getVisibleAdsStudioCampaigns().filter(item => !query || [item.name, item.pageName, item.objective, item.status].some(value => foldSearchText(value).includes(query)));
   return `
     <section>
-      ${renderAdsStudioOpenDraft(true)}<div class="glass-panel sc-find">
+      ${readOnly ? '' : renderAdsStudioOpenDraft(true)}<div class="glass-panel sc-find">
         <div class="relative flex-1"><i data-lucide="search" class="absolute ${isAr ? 'right-3' : 'left-3'} top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400"></i><input type="search" value="${Security.escapeHtml(_adsStudioSearch)}" oninput="onAdsStudioSearch(this.value)" class="glass-input min-h-12 w-full rounded-xl ${isAr ? 'pr-11 pl-4' : 'pl-11 pr-4'}" placeholder="${isAr ? 'ابحث باسم الحملة أو الصفحة...' : 'Search campaign or Page...'}" /></div>
-        ${adsStudioCanCreate() ? `<button type="button" onclick="beginAdsStudioCampaign(); setAdsStudioTab('builder')" class="studio-v2-action is-primary"><i data-lucide="plus"></i>${isAr ? 'طلب جديد' : 'New request'}</button>` : ''}
+        ${adsStudioCanCreate() && !readOnly ? `<button type="button" onclick="beginAdsStudioCampaign(); setAdsStudioTab('builder')" class="studio-v2-action is-primary"><i data-lucide="plus"></i>${isAr ? 'طلب جديد' : 'New request'}</button>` : ''}
       </div>
-      <div id="ads-studio-campaign-list" class="space-y-4">${campaigns.length ? campaigns.map(renderAdsStudioCampaignCard).join('') : renderAdsStudioEmptyState()}</div>
+      <div id="ads-studio-campaign-list" class="space-y-4">${campaigns.length ? campaigns.map(item => renderAdsStudioCampaignCard(item, { readOnly })).join('') : renderAdsStudioEmptyState()}</div>
     </section>
   `;
 }
@@ -2218,11 +2225,13 @@ function onAdsStudioSearch(value) {
   _adsStudioSearch = Security.sanitizeInput(String(value || ''), { maxLength: 160 });
   if (window._adsStudioSearchTimer) clearTimeout(window._adsStudioSearchTimer);
   window._adsStudioSearchTimer = setTimeout(() => {
+    // The list is on the campaigns tab, or on a lapsed plan's page whatever the tab (it draws no tabs).
     const list = document.getElementById('ads-studio-campaign-list');
-    if (!list || state.currentView !== 'ads-studio' || _adsStudioActiveTab !== 'campaigns') return;
+    if (!list || state.currentView !== 'ads-studio') return;
+    const readOnly = !adsStudioCanUse();  // as renderAdsStudioCampaigns
     const query = foldSearchText(_adsStudioSearch.trim());
     const campaigns = getVisibleAdsStudioCampaigns().filter(item => !query || [item.name, item.pageName, item.objective, item.status].some(value => foldSearchText(value).includes(query)));
-    list.innerHTML = campaigns.length ? campaigns.map(renderAdsStudioCampaignCard).join('') : renderAdsStudioEmptyState();
+    list.innerHTML = campaigns.length ? campaigns.map(item => renderAdsStudioCampaignCard(item, { readOnly })).join('') : renderAdsStudioEmptyState();
     if (typeof IconQueue !== 'undefined') IconQueue.schedule(list);
   }, 100);
 }
