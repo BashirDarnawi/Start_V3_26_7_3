@@ -169,6 +169,7 @@ from .financial_core import (
     _financial_ad_effective_amount,
     _financial_ad_explicit_usage,
     _financial_ad_general_usage,
+    _financial_ad_holds_due_promise,
     _financial_ad_payment_status,
     _financial_allocation_map,
     _financial_destroyed_receipt_create_error,
@@ -8998,7 +8999,7 @@ def _financial_release_canceled_due(
         row
         for row in ad_rows
         if receipt_id in _financial_receipt_ids(_financial_row_data(row))
-        and _financial_ad_due_usage(_financial_row_data(row), receipt_id) > 0
+        and _financial_ad_holds_due_promise(_financial_row_data(row), receipt_id)  # a $0 stop / full refund keeps it in a frozen baseline
     ]
     saved: list[dict[str, Any]] = []
     for discovered in sorted(affected, key=lambda row: str(row.get("id") or "")):
@@ -9008,6 +9009,8 @@ def _financial_release_canceled_due(
         if not ad_row or bool(ad_row["deleted"]):
             continue
         ad = _financial_row_data(ad_row)
+        if _financial_ad_due_usage(ad, receipt_id) <= 0 and financial_period_is_closed("ads", ad, conn=conn):
+            continue  # only a frozen baseline links this closed-month ad, and its month refuses the re-stop/undo too: leave it, don't 423 the cancel
         is_shop_link = (
             _financial_ad_payment_status(ad) == "not_paid"
             and str(ad.get("collectionMethod") or "") == "in_shop"
@@ -9658,6 +9661,7 @@ def _financial_patch_receipt_atomic(
                 raise HTTPException(status_code=409, detail="A destroyed receipt is locked; delete its record to free the number")
             if str(clean.get("status") or "") == "Destroyed":
                 raise HTTPException(status_code=400, detail="A receipt cannot become destroyed; record the torn paper as a new destroyed receipt")
+            _financial_normalize_receipt_paid_pair(old, clean)  # first: {isPaid: true} alone becomes status Paid, and the reopen guard below must see that
             if str(old.get("status") or "") in {"Canceled", "Lost"} and str(clean.get("status") or "") in {"Not Paid", "Paid"}:
                 try:
                     _covered_before = float(old.get("companyCoveredUSD") or 0)
@@ -9665,7 +9669,6 @@ def _financial_patch_receipt_atomic(
                     _covered_before = 0.0
                 if _covered_before > 0:  # its ad rows were released on cancel; reopening would let the company pay the same debt twice
                     raise HTTPException(status_code=409, detail="A canceled receipt the company already covered cannot be reopened; record a new receipt")
-            _financial_normalize_receipt_paid_pair(old, clean)
             if keep_collected_money:  # the generic PATCH only: completion, settle and unsettle own this money
                 _keep_delivered_collected_money(old, clean)
             if convert_funding_to_debt:
@@ -10226,7 +10229,7 @@ def unsettle_receipt_and_linked_ads(
     # delivery-debt branch below, so a request naming another collection ("office") and a status
     # other than Needs Delivery reopened a finished job and handed it to any user id.
     delivery_workflow.refuse_regression(existing_data, updates, str(user.get("role") or "").lower(),
-                                        active_driver=lambda uid: _active_delivery_user(uid) or _get_user_by_id(uid) is None)
+                                        active_driver=lambda uid: _active_delivery_user(uid) or _get_user_by_id_any(uid) is None)
     # A delivery-debt conversion produces a REAL pending delivery receipt, so
     # mirror the create path's provisioning: a driver must be assigned and the
     # receipt needs its temporary D-number. The number is derived stably (the
@@ -10260,9 +10263,9 @@ def unsettle_receipt_and_linked_ads(
                 status_code=400,
                 detail="deliveryPersonId is required for delivery receipts",
             )
-        # A known user must be an active driver; an id the users table does not know (legacy rows) passes as before.
+        # A known user (a soft-deleted account too) must be an active driver; only an id the users table never knew (legacy rows) passes as before.
         delivery_workflow.refuse_regression(existing_data, {**updates, "deliveryPersonId": _person}, str(user.get("role") or "").lower(),
-                                            active_driver=lambda uid: _active_delivery_user(uid) or _get_user_by_id(uid) is None)
+                                            active_driver=lambda uid: _active_delivery_user(uid) or _get_user_by_id_any(uid) is None)
         _temp_no = _canonical_receipt_number(
             updates.get("tempReceiptNo")
         ) or _canonical_receipt_number(existing_data.get("tempReceiptNo"))

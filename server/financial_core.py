@@ -6,10 +6,10 @@ dicts — no database, no request context — and mirrors the frontend's money
 readers. main.py imports these names back; the moved functions behave exactly
 as before. Some functions are NEW here rather than moved:
 _financial_rowless_driver_gap, _financial_unfunded_spend_is_debt,
-_financial_shop_debt_link and the trusted-rate LYD mirror helpers
-(_financial_trusted_rate, _financial_legacy_lyd_due_minor,
-_financial_unpriced_lyd_due, _financial_refund_lyd_fields); see their
-docstrings.
+_financial_shop_debt_link, _financial_ad_holds_due_promise and the
+trusted-rate LYD mirror helpers (_financial_trusted_rate,
+_financial_legacy_lyd_due_minor, _financial_unpriced_lyd_due,
+_financial_refund_lyd_fields); see their docstrings.
 """
 
 import re
@@ -382,6 +382,35 @@ def _financial_ad_due_usage(ad: dict[str, Any], receipt_id: str) -> int:
     if direct:
         return direct
     return _financial_legacy_lyd_due_minor(ad)  # trusted ad rate only (same rule as _financial_due_total)
+
+
+def _financial_ad_holds_due_promise(ad: dict[str, Any], receipt_id: str) -> bool:
+    """Does this ad owe due on the receipt now, or can it put due back there?
+
+    A stop at $0 or a full refund empties the live due rows, but the frozen
+    stop/refund baseline keeps the promise: a later re-stop or refund undo
+    rebuilds due rows from it. Code that must find every ad still leaning on
+    a receipt (canceling it) asks this instead of _financial_ad_due_usage.
+    The baselines are read exactly like the paid-settle discovery and the
+    bounded startup scan read them. Discovery only: a frozen baseline is not
+    committed money, so no balance or capacity reader may count it.
+    """
+    if _financial_ad_due_usage(ad, receipt_id) > 0:
+        return True
+    stop_baseline = ad.get("stopAllocationBaseline")
+    if isinstance(stop_baseline, dict):
+        if _financial_allocation_map(stop_baseline.get("due")).get(receipt_id, 0) > 0:
+            return True
+        legacy_receipt_id = str(
+            stop_baseline.get("dueLegacyReceiptId")
+            or _financial_legacy_due_receipt_id(ad)
+            or ""
+        )
+        if legacy_receipt_id == receipt_id and _financial_minor(
+            stop_baseline.get("dueLegacy"), "stop baseline legacy due"
+        ) > 0:
+            return True
+    return _financial_allocation_map(ad.get("refundDueBaseline")).get(receipt_id, 0) > 0
 
 
 def _financial_ad_company_usage(ad: dict[str, Any], receipt_id: str) -> int:
