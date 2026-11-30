@@ -18054,7 +18054,8 @@ function renderCustomersGrid(customers, statsIndex, duplicateCustomerIds, totalC
             : (isAr ? 'أبداً' : 'Never');
 
     const phones = getCustomerPhoneEntries(c).map(entry => entry.value);
-    const profileLinks = Array.isArray(c.profileLinks) ? c.profileLinks : [];
+    // A legacy customer can hold one link as a plain string (Edit Customer reads it the same way).
+    const profileLinks = Array.isArray(c.profileLinks) ? c.profileLinks : (c.profileLinks ? [String(c.profileLinks)] : []);
           // Edit/Delete only when the handler allows it (canActOnRecord edit / customers.delete): no dead buttons.
           const canEditThisCustomer = canActOnRecord('customers', 'edit', c.createdBy);
           const canDeleteThisCustomer = can('customers', 'delete');
@@ -19873,7 +19874,8 @@ function renderDeliveriesView(logOnly) {
     const numTerm = term.replace(/^#/, '') || term;
     filteredDeliveries = filteredDeliveries.filter(d => {
       const customer = deliveryCustomersById.get(String(d.customerId));
-      const name = foldSearchText(customer?.name || '');
+      // The receipt's stamped customerName: a role that cannot load customers still finds the job by name.
+      const name = foldSearchText(customer?.name || d.customerName || '');
       const rawPhone = d.phoneNumber || customer?.phones?.[0] || '';
       const phoneText = (rawPhone && typeof rawPhone === 'object') ? String(rawPhone.number || rawPhone.phone || rawPhone.phoneNumber || rawPhone.value || '') : String(rawPhone);
       const phone = foldSearchText(phoneText);
@@ -19943,7 +19945,7 @@ function renderDeliveriesView(logOnly) {
           <span class="ops-record-icon" aria-hidden="true"><i data-lucide="receipt" class="w-5 h-5"></i></span>
           <div class="ops-record-identity">
             <p class="ops-eyebrow">${isAr ? 'وصل' : 'Receipt'} <bdi>#${esc(receiptNumber)}</bdi></p>
-            <h3>${esc(customer?.name || (isAr ? 'غير معروف' : 'Unknown'))}</h3>
+            <h3>${esc(customer?.name || ad.customerName || (isAr ? 'غير معروف' : 'Unknown'))}</h3>
             <p class="ops-record-phone">${ad.phoneNumber || customer?.phones?.[0] ? phoneLtrHtml(ad.phoneNumber || customer.phones[0]) : (isAr ? 'لا يوجد هاتف' : 'No phone')}</p>
           </div>
           <span class="ops-status ops-status--${tone}">${trStatus(ad.deliveryStatus)}</span>

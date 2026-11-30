@@ -557,7 +557,7 @@ check('delivery cards paginate filtered records with bilingual labels and scoped
   deliveryWorkspaceSource.includes('onclick="loadMoreDeliveries()"') &&
   ['Driver', 'Amount', 'Status', 'Office handover', 'Date', 'Actions']
     .every(label => deliveryWorkspaceSource.includes(`: '${label}'}`)) &&
-  deliveryWorkspaceSource.includes("customer?.name || (isAr ? 'غير معروف' : 'Unknown')") &&
+  deliveryWorkspaceSource.includes("customer?.name || ad.customerName || (isAr ? 'غير معروف' : 'Unknown')") &&
   deliveryWorkspaceSource.includes('id="delivery-log-results"') &&
   deliveryWorkspaceSource.includes('if (logOnlyPass) return resultsHtml;') &&
   deliveryWorkspaceSource.indexOf('onclick="loadMoreDeliveries()"') < deliveryWorkspaceSource.indexOf('if (logOnlyPass) return resultsHtml;') &&
@@ -897,7 +897,7 @@ check('search folds Arabic-Indic digits and Arabic spelling variants on both sid
   // ads, receipts, deliveries, audit log, command palette, pickers
   helpers.includes('foldSearchText(customer?.name).includes(searchTerm)') &&
   views.includes("const receiptSearchTerm = foldSearchText(state.receiptSearch || '');") &&
-  views.includes("const name = foldSearchText(customer?.name || '');") &&
+  views.includes("const name = foldSearchText(customer?.name || d.customerName || '');") &&
   views.includes('const auditSearchTerm = state.auditSearch ? foldSearchText(state.auditSearch) : \'\';') &&
   routing.includes('const matches = (...values) => values.some(value => foldSearchText(value).includes(term));') &&
   forms.includes('foldSearchText(item.phone).includes(searchTerm)') &&

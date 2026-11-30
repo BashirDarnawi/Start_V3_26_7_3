@@ -2689,7 +2689,8 @@ async function recordClothesOrderPayment(orderId) {
   const answer = await appPrompt(isAr
     ? `تسجيل دفعة${number}\nالإجمالي ${fmtLyd(totals.totalLYD)} · المدفوع حتى الآن ${fmtLyd(totals.paidLYD)}\nاكتب المبلغ المدفوع حتى الآن. الإجمالي كاملاً يجعل الطلب «مدفوع»، وصفر يجعله «غير مدفوع»، وما بينهما «مدفوع جزئياً».`
     : `Record payment${number}\nTotal ${fmtLyd(totals.totalLYD)} · Paid so far ${fmtLyd(totals.paidLYD)}\nType the amount paid so far. The whole total makes the order Paid, zero makes it Not Paid, anything between makes it Partially Paid.`,
-  String((Number(order.amountPaidLYD) || 0).toFixed(2)), isAr ? 'حفظ الدفعة' : 'Save payment');
+  // Never more than the total: that is refused (an order edited down below what was paid offers the total).
+  String(Math.min(Number(order.amountPaidLYD) || 0, totals.totalLYD).toFixed(2)), isAr ? 'حفظ الدفعة' : 'Save payment');
   if (answer === null || !String(answer).trim()) return;
   // The answer is checked and routed against the order as it is NOW (setClothesOrderPayment's rule): live sync
   // may have changed it while the box was open. With the totals read before the box, 150 typed against a
