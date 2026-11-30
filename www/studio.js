@@ -15066,7 +15066,10 @@ const STUDIO_TIKTOK_TEXTS = Object.freeze({
   deskSave: ['Save', 'حفظ'],
   deskCancel: ['Cancel', 'إلغاء'],
   deskNoteProblem: ['Write the note in both languages (500 characters each at most).', 'اكتب الملاحظة باللغتين (500 حرف لكل لغة على الأكثر).'],
-  deskSaved: ['The request moved on and the customer got your note.', 'انتقل الطلب إلى الخطوة التالية ووصلت ملاحظتك إلى العميل.']
+  deskSaved: ['The request moved on and the customer got your note.', 'انتقل الطلب إلى الخطوة التالية ووصلت ملاحظتك إلى العميل.'],
+  // a step the request already had (a colleague moved it first): the server added no note (message null)
+  deskNotSent: ['This request had already moved to that step, so your note was not sent.', 'سبق أن انتقل هذا الطلب إلى هذه الخطوة، لذلك لم تُرسل ملاحظتك.'],
+  deskNoteKept: ['It is in the reply box now.', 'ستجدها الآن في حقل الرد.']
 });
 // TIKTOK-TEXTS-END
 
@@ -15087,7 +15090,8 @@ const _studioTikTok = {
   forUser: '', generation: 0, service: null, items: [], nextCursor: null, openCount: 0, maxOpen: 3,
   loadedAt: 0, failedAt: 0, loading: null, again: false, error: null, draft: null, sentId: ''
 };
-const _studioTikTokDesk = { busy: new Map(), attempts: new Map(), editing: '', problem: '', onChange: '' };
+// `editing`: the one open note form (`${id}|${step}`); `problem` is drawn only under the form `problemFor` names.
+const _studioTikTokDesk = { busy: new Map(), attempts: new Map(), editing: '', problem: '', problemFor: '', onChange: '' };
 
 function studioTikTokText(pair) {
   return adsStudioText(pair[0], pair[1]);
@@ -15522,6 +15526,7 @@ function renderStudioTikTokDeskActions(request, onChange) {
   const kind = step => (step === 'in_progress' ? 'start' : step === 'done' ? 'done' : 'decline');
   const buttons = steps.map(step => `<button type="button" class="studio-v2-action studio-help-small${step === 'declined' ? ' studio-ads-danger' : ''}" data-testid="studio-tiktok-desk-${kind(step)}-${studioEsc(request.id)}" onclick="studioTikTokDeskEdit('${request.id}', '${step}')"${busy ? ' disabled' : ''}>${studioEsc(label(step))}</button>`).join('');
   const current = editing.startsWith(`${request.id}|`) ? editing.slice(request.id.length + 1) : '';
+  const problem = _studioTikTokDesk.problemFor === editing ? _studioTikTokDesk.problem : '';
   const form = current && steps.includes(current) ? `
                 <form class="studio-help-form studio-tiktok-desk-form" data-testid="studio-tiktok-desk-form-${studioEsc(request.id)}" data-step="${studioEsc(current)}" onsubmit="studioTikTokDeskSend('${request.id}', '${current}'); return false;">
                   <p class="studio-help-label">${studioEsc(label(current))}</p>
@@ -15533,7 +15538,7 @@ function renderStudioTikTokDeskActions(request, onChange) {
                     <label class="studio-help-label" for="studio-tiktok-note-ar-${studioEsc(request.id)}">${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.deskNoteAr))}</label>
                     <textarea id="studio-tiktok-note-ar-${studioEsc(request.id)}" class="studio-help-input" rows="2" maxlength="${STUDIO_TIKTOK_DESK_NOTE_MAX}" dir="rtl"${busy ? ' disabled' : ''}></textarea>
                   </div>
-                  ${_studioTikTokDesk.problem ? `<p class="studio-help-error" data-testid="studio-tiktok-desk-problem">${studioEsc(_studioTikTokDesk.problem)}</p>` : ''}
+                  ${problem ? `<p class="studio-help-error" data-testid="studio-tiktok-desk-problem">${studioEsc(problem)}</p>` : ''}
                   <div class="studio-help-actions">
                     <button type="submit" class="studio-v2-action is-primary studio-help-small" data-testid="studio-tiktok-desk-save-${studioEsc(request.id)}"${busy ? ' disabled aria-busy="true"' : ''}>${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.deskSave))}</button>
                     <button type="button" class="studio-v2-action studio-help-small" onclick="studioTikTokDeskEdit('', '')"${busy ? ' disabled' : ''}>${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.deskCancel))}</button>
@@ -15547,13 +15552,34 @@ function studioTikTokDeskEdit(id, step) {
   const ticketId = String(id || '');
   const wanted = String(step || '');
   _studioTikTokDesk.problem = '';
+  _studioTikTokDesk.problemFor = '';
   _studioTikTokDesk.editing = STUDIO_TIKTOK_TICKET_RE.test(ticketId) && ['in_progress', 'done', 'declined'].includes(wanted) ? `${ticketId}|${wanted}` : '';
   studioExtrasRedraw();
   return !!_studioTikTokDesk.editing;
 }
 
+// A problem of one request's step: under its form while that is the open one, else a toast (never another request's).
+function studioTikTokDeskProblem(key, problem) {
+  if (_studioTikTokDesk.editing === key) Object.assign(_studioTikTokDesk, { problem, problemFor: key });
+  else studioExtrasNotify(false, studioTikTokText(STUDIO_TIKTOK_TEXTS.title), problem);
+}
+
+// A note the server did not add waits in the ticket's reply box (15n) to go as a plain team message: only
+// into an empty box, never while a reply is on its way. True when it is there.
+function studioTikTokKeepNote(ticketId, text) {
+  if (typeof studioStaffReply !== 'function' || typeof studioStaffReplySet !== 'function') return false;
+  const words = `${text.en}\n\n${text.ar}`;
+  try {
+    const reply = studioStaffReply(ticketId);
+    if (!reply.sending && !reply.text.trim()) studioStaffReplySet(ticketId, words);
+    return reply.text === words;
+  } catch (_) { return false; }
+}
+
 // POST /api/studio/staff/tiktok/{id}/status {status, note: {en, ar}, operationId}: single flight per
 // request and step; one operation id per (request, step, the row's updatedAt), kept for retries.
+// `message` null: the request already had the step (a stale thread still offers it), so nothing was
+// written (tiktok_transition_conn) and the note is never reported as sent. A settle touches only its own form.
 async function studioTikTokDeskSend(id, step, note = null) {
   const ticketId = String(id || '');
   const status = String(step || '');
@@ -15567,7 +15593,7 @@ async function studioTikTokDeskSend(id, step, note = null) {
   text.en = text.en.trim();
   text.ar = text.ar.trim();
   if (!text.en || !text.ar || text.en.length > STUDIO_TIKTOK_DESK_NOTE_MAX || text.ar.length > STUDIO_TIKTOK_DESK_NOTE_MAX) {
-    _studioTikTokDesk.problem = studioTikTokText(STUDIO_TIKTOK_TEXTS.deskNoteProblem);
+    studioTikTokDeskProblem(key, studioTikTokText(STUDIO_TIKTOK_TEXTS.deskNoteProblem));
     studioExtrasRedraw();
     return null;
   }
@@ -15577,22 +15603,26 @@ async function studioTikTokDeskSend(id, step, note = null) {
     operationId = studioExtrasOperationId('tiktok-step');
     _studioTikTokDesk.attempts.set(attemptKey, operationId);
   }
-  _studioTikTokDesk.problem = '';
+  if (_studioTikTokDesk.problemFor === key) _studioTikTokDesk.problem = '';
   const uid = studioExtrasUserId();
   const promise = studioApi(`/api/studio/staff/tiktok/${encodeURIComponent(ticketId)}/status`, { method: 'POST', body: { status, note: text, operationId } }).then(raw => {
     if (uid !== studioExtrasUserId()) return null;
     const request = studioTikTokCleanRequest(raw && raw.request);
     _studioTikTokDesk.attempts.delete(attemptKey);
-    _studioTikTokDesk.editing = '';
-    studioExtrasNotify(true, studioTikTokText(STUDIO_TIKTOK_TEXTS.title), studioTikTokText(STUDIO_TIKTOK_TEXTS.deskSaved));
+    if (_studioTikTokDesk.editing === key) _studioTikTokDesk.editing = '';
+    const sent = !!(raw && raw.message && typeof raw.message === 'object');
+    const kept = !sent && studioTikTokKeepNote(ticketId, text);
+    const said = studioTikTokText(sent ? STUDIO_TIKTOK_TEXTS.deskSaved : STUDIO_TIKTOK_TEXTS.deskNotSent) + (kept ? ` ${studioTikTokText(STUDIO_TIKTOK_TEXTS.deskNoteKept)}` : '');
+    studioExtrasNotify(sent, studioTikTokText(STUDIO_TIKTOK_TEXTS.title), said);
     const onChange = _studioTikTokDesk.onChange;
     try { if (onChange && typeof window !== 'undefined' && typeof window[onChange] === 'function') window[onChange](request); } catch (_) { /* the desk's own redraw follows */ }
     return request;
   }, error => {
     if (uid !== studioExtrasUserId()) return null;
+    const code = studioExtrasErrorCode(error);
     // TICKET_CLOSED here is a finished request (done, declined, or cancelled by the customer meanwhile).
-    _studioTikTokDesk.problem = studioExtrasErrorCode(error) === 'TICKET_CLOSED' ? studioTikTokText(STUDIO_TIKTOK_TEXTS.errorFinished) : studioExtrasErrorText(error, 'action');
-    if (['IDEMPOTENCY_MISMATCH', 'TICKET_CLOSED', 'INVALID_VALUE'].includes(studioExtrasErrorCode(error))) _studioTikTokDesk.attempts.delete(attemptKey);
+    studioTikTokDeskProblem(key, code === 'TICKET_CLOSED' ? studioTikTokText(STUDIO_TIKTOK_TEXTS.errorFinished) : studioExtrasErrorText(error, 'action'));
+    if (['IDEMPOTENCY_MISMATCH', 'TICKET_CLOSED', 'INVALID_VALUE'].includes(code)) _studioTikTokDesk.attempts.delete(attemptKey);
     return null;
   }).finally(() => {
     _studioTikTokDesk.busy.delete(key);
