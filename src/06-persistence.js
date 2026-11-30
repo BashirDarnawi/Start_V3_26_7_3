@@ -319,18 +319,20 @@ async function flushDirtyCollections() {
   // requeue its names into the new user's namespace.
   if (flushGeneration !== idbSync.scopeGeneration) return;
 
-  // While the snapshot keeps unwritten start-up collections, save it after each write: once all are
-  // written it drops them (a copy left marked would win over later stored changes at the next start).
-  if (_inlineUnsavedCollections.size > 0 && written.length > 0) {
+  // Never lose the dirty marker when IndexedDB rejects a write (quota,
+  // transaction abort, temporary WebView failure). Requeue it with bounded
+  // backoff instead of tight-looping or waiting for an unrelated later edit.
+  for (const name of failed) idbSync.dirty.add(name);
+
+  // While the snapshot keeps unwritten start-up collections, save it after each flush: it drops the
+  // written ones (a copy left marked would win over later stored changes at the next start) and
+  // keeps the refused ones.
+  if (_inlineUnsavedCollections.size > 0 && (written.length > 0 || failed.length > 0)) {
     for (const name of written) _inlineUnsavedCollections.delete(name);
     saveState();
   }
 
-  // Never lose the dirty marker when IndexedDB rejects a write (quota,
-  // transaction abort, temporary WebView failure). Requeue it with bounded
-  // backoff instead of tight-looping or waiting for an unrelated later edit.
   if (failed.length > 0) {
-    for (const name of failed) idbSync.dirty.add(name);
     // Local mode: IndexedDB is the only saved copy. Warn once per failing spell;
     // "Storage Full" only for a quota refusal (it may follow one neutral note).
     const full = _idbQuotaHit, level = full ? 2 : 1, ar = state.language === 'ar';
@@ -437,11 +439,13 @@ function saveState() {
     const keepCollections = !serverBacked && (!db || _inlineUnsavedCollections.size > 0);
     delete toSave._collectionsInline;  // never re-emit a marker loaded from an older snapshot
     delete toSave._collectionsInlinePartial;
-    if (!keepCollections) {
-      for (const key of PERSISTED_COLLECTIONS) {
-        delete toSave[key];
-      }
-    } else if (db || window.__albayanIdbOpenInconclusive !== true || _inlineSnapshotAdopted) {
+    // With IndexedDB, only collections it has not written stay (start-up ones, pending or refused
+    // writes, ones read incomplete): a copy of a written one, left marked when localStorage refuses
+    // this save, would win over it next start.
+    for (const key of PERSISTED_COLLECTIONS) {
+      if (!keepCollections || (db && !_inlineUnsavedCollections.has(key) && !idbSync.dirty.has(key) && !_collectionChangesUnsaved(key))) delete toSave[key];
+    }
+    if (keepCollections && (db || window.__albayanIdbOpenInconclusive !== true || _inlineSnapshotAdopted)) {
       // This snapshot is the newest copy: the next startup must prefer it over IndexedDB.
       // (An inconclusive boot loaded nothing, so its empty arrays must never win, unless it
       // adopted a marked snapshot: that one is still the newest copy.)
@@ -538,7 +542,7 @@ function saveState() {
           _maybeSetHadDataSentinel();
           return;
         } catch (e) {
-          // Still over the quota: the previous snapshot stays (IndexedDB keeps the collections).
+          // Still over the quota: the previous snapshot stays (a marked one still wins next start).
         }
       }
     } else {
