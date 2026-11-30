@@ -255,7 +255,7 @@ from .security import (
 from .auth_security import upgrade_password_hash_after_login
 from .user_audit import user_create_audit_metadata, user_update_audit
 from .http_security import apply_security_headers, set_security_headers
-from .store_guards import STALE_BUILD_SCRIPT as _STALE_BUILD_SCRIPT, refuse_oversized_record as _refuse_oversized_record, refuse_unseen_customer_reference
+from .store_guards import STALE_BUILD_SCRIPT as _STALE_BUILD_SCRIPT, refuse_oversized_record as _refuse_oversized_record, refuse_unseen_customer_reference, plan_catalog_ids_kept_out_of_import, refuse_plan_catalog_delete
 from .profitability import validate_dollar_purchase
 from .operations import _business_today, FINANCIAL_CLOSE_COLLECTION, backup_key_state, create_operations_router, assert_financial_bulk_import_open, assert_financial_period_open, financial_period_is_closed, lock_financial_period_for_redaction, scrub_actor_name_stamps_conn, stop_operations_worker
 register_redacted_type("exchangeRateHistory", ("userId",))  # P1-05: every account reads the Manager's rates; data.userId = who set one
@@ -2365,6 +2365,7 @@ def soft_delete_entity(
         )
         if not exists:
             raise HTTPException(status_code=404, detail="Not found")
+        refuse_plan_catalog_delete(entity_type, exists)  # the plan catalog has its own route (server/store_guards.py)
         baseline = int(exists["last_modified"])
         if expected_last_modified is not None and (baseline != int(expected_last_modified) or bool(exists["deleted"])):
             raise HTTPException(status_code=409, detail="Conflict: record has changed")
@@ -4056,7 +4057,7 @@ _NON_STORE_COLLECTIONS = frozenset({"users", "deliveries", "settings", "analytic
 
 
 def _reject_non_store_collection(name: str) -> None:
-    if name in _NON_STORE_COLLECTIONS:
+    if name in _NON_STORE_COLLECTIONS or re.fullmatch(r"meta[A-Za-z]*State", name):  # + Meta sync state, as import/restore
         raise HTTPException(status_code=404, detail="Unknown collection")
 
 
@@ -12912,10 +12913,11 @@ def admin_bulk_import(
             assert_financial_bulk_import_open(name, existing_rows, active, conn=conn)
             existing_meta = {str(r["id"]): r for r in existing_rows}
             active_ids = {rid for (rid, _d, _c, _cb) in active}
+            plan_ids = plan_catalog_ids_kept_out_of_import(name, existing_rows, active_ids)  # never pruned nor overwritten
 
             pruned = 0
             for eid, meta in existing_meta.items():
-                if bool(meta["deleted"]):
+                if bool(meta["deleted"]) or eid in plan_ids:
                     continue
                 if eid not in active_ids:
                     conn.execute(
@@ -13032,6 +13034,7 @@ def batch_delete_entities(
         campaign_existing = None
         if col == "users":
             raise HTTPException(status_code=400, detail="Users cannot be deleted through this endpoint")
+        _reject_non_store_collection(col)  # Studio, Social, Meta state: 404 like the single DELETE (this route deleted them)
         if col in PERSONAL_SCOPED_COLLECTIONS:
             raise HTTPException(status_code=405, detail="Wallet and subscription history cannot be deleted")
         if col in CLOTHES_ORDER_SERVER_CONTROLLED_COLLECTIONS:
@@ -13084,16 +13087,17 @@ def batch_delete_entities(
     postgres = str(get_engine().dialect.name or "") == "postgresql"
     financial_batch = any(col in {"receipts", "customers", "ads"} for col, _ in normalized)
     batch_ad_ids = {eid for col, eid in normalized if col == "ads"}
+    batch_product_ids = sorted({eid for col, eid in normalized if col == "clothesProducts"})
     guard = (nullcontext() if postgres else _SQLITE_FINANCIAL_LOCK) if financial_batch else nullcontext()
-    with guard:
+    with guard, (_SQLITE_CLOTHES_LOCK if batch_product_ids and not postgres else nullcontext()):  # sales hold it on SQLite
         with db_conn() as conn:
             # A clothesProduct that an order or shipment still references may
-            # not be deleted — the single-item route refuses with 409. The
-            # batch route skipped that check entirely, so deleting through it
-            # left orders pointing at a product that no longer exists, which
-            # cannot be undone from the UI.
-            batch_product_ids = [eid for col, eid in normalized if col == "clothesProducts"]
-            for product_id in batch_product_ids:
+            # not be deleted — the single-item route refuses with 409. The batch
+            # route skipped that check (orders pointing at a product that no longer
+            # exists cannot be undone from the UI), then ran it before locking the
+            # product: a sale committed in between still landed on a deleted one.
+            for product_id in batch_product_ids:  # lock, THEN check, like _clothes_delete_product_atomic
+                _clothes_lock_row(conn, "clothesProducts", product_id, postgres=postgres)
                 if _clothes_product_is_referenced(conn, product_id):
                     raise HTTPException(
                         status_code=409,
@@ -13171,6 +13175,7 @@ def batch_delete_entities(
                 if not exists:
                     skipped += 1
                     continue
+                refuse_plan_catalog_delete(col, exists)  # the stored row decides; the 405 rolls the whole batch back
                 if not bool(exists["deleted"]):
                     assert_financial_period_open(col, json_loads(exists.get("data_json") or "{}") or {}, conn=conn)
                     if col == "receipts":  # same as the single-item route: company rows on this receipt become direct coverage

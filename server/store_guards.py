@@ -10,9 +10,13 @@ from typing import Any, Callable
 
 from fastapi import HTTPException
 
+from .db import json_loads
 from .rbac import _load_permissions, user_has_permission
+from .subscription_plans import PLAN_SETTINGS_KEY
 
 _SAFE_ENTITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")  # the same rule as main.SAFE_ENTITY_ID_RE
+# What POST, PATCH and the restore route already answer for the plan catalog.
+PLAN_CATALOG_REFUSAL = "Use PUT /api/admin/subscription-plans to change plan pricing"
 
 # What a tab opened BEFORE the current release gets when it asks for a lazy bundle (its ?v= is the
 # old main bundle's). The new bundle was written for the new main bundle: loaded into the old one it
@@ -127,3 +131,41 @@ def refuse_unseen_customer_reference(
     creator = customer.get("createdBy") or (customer.get("data") or {}).get("createdBy") or (customer.get("data") or {}).get("creatorId")
     if not user_has_permission(user, "customers", "view", record_creator_id=str(creator or "")):
         raise HTTPException(status_code=403, detail="You cannot use a customer you do not have access to")
+
+
+def _is_plan_catalog_row(collection: str, row: Any) -> bool:
+    """A STORED entities row (a mapping holding data_json) that is one version of the plan catalog."""
+    if collection != "appSettings" or not row:
+        return False
+    data = json_loads(row.get("data_json") or "{}") or {}
+    return isinstance(data, dict) and str(data.get("settingKey") or "") == PLAN_SETTINGS_KEY
+
+
+def refuse_plan_catalog_delete(collection: str, row: Any) -> None:
+    """405 for a generic delete (DELETE /api/collections, POST /api/batch/delete) of a plan-catalog row.
+
+    The catalog decides what customers are charged. It is append-only: every save through
+    PUT /api/admin/subscription-plans adds a version, under that route's version and audit rules.
+    POST, PATCH, the restore route and the import already refused it, but both deletes went
+    through: deleting the newest row silently brought back the previous prices, and deleting
+    every row made every plan FREE (the defaults are priced 0). ``row`` is the row as stored, read
+    in the caller's transaction (FOR UPDATE on PostgreSQL): the stored settingKey decides."""
+    if _is_plan_catalog_row(collection, row):
+        raise HTTPException(status_code=405, detail=PLAN_CATALOG_REFUSAL)
+
+
+def plan_catalog_ids_kept_out_of_import(collection: str, rows: Any, incoming_ids: set[str]) -> set[str]:
+    """The ids of the stored plan-catalog rows (deleted ones too) that an appSettings import leaves alone.
+
+    The import refuses an incoming plan row, so a backup it accepts never holds the live ones, and
+    its prune step deleted them all as "absent from the backup": every plan fell back to the free
+    defaults. Those rows are now neither pruned nor overwritten. An active backup record that
+    reuses one of their ids would be written over it: 405, as the restore route answers, and the
+    whole import rolls back. A deleted backup entry for one of them changes nothing."""
+    if collection != "appSettings":
+        return set()
+    plan_ids = {str(row["id"]) for row in rows if _is_plan_catalog_row(collection, row)}
+    clash = sorted(plan_ids & set(incoming_ids))
+    if clash:
+        raise HTTPException(status_code=405, detail=f"'appSettings' record '{clash[0]}': {PLAN_CATALOG_REFUSAL}")
+    return plan_ids
