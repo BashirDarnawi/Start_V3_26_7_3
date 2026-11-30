@@ -325,8 +325,15 @@ function getVisibleAdsStudioCampaigns() {
   }
   // A review-only employee must not browse a customer's unfinished copy or
   // targeting. Only workflow-visible states belong in the staff portal.
+  // Their OWN requests stay in every state, as the server sends them (list_entities
+  // keeps created_by = the caller): without that, a reviewer who may also create
+  // requests never saw their own drafts, Save & submit stopped after the save and
+  // the next Save called the draft no longer editable. A session without an id
+  // owns nothing.
   if (!isCurrentUserAdmin() && adsStudioCanReview()) {
-    records = records.filter(item => ['Submitted', 'Approved', 'Rejected', 'Stopped'].includes(String(item?.status || 'Draft')));
+    const uid = String(state.currentUser?.id || '');
+    records = records.filter(item => (uid && String(item?.createdBy || '') === uid)
+      || ['Submitted', 'Approved', 'Rejected', 'Stopped'].includes(String(item?.status || 'Draft')));
   }
   return records.slice().sort((a, b) => Number(b?._created || 0) - Number(a?._created || 0));
 }
@@ -583,8 +590,11 @@ function renderAdsStudioDashboard() {
   const isAr = adsStudioIsAr();
   const stats = [[isAr ? 'كل الحملات' : 'All campaigns', campaigns.length], [isAr ? 'تحتاج إكمال' : 'Needs work', draftCount], [isAr ? 'قيد المراجعة' : 'Under review', reviewCount], [isAr ? 'تمت الموافقة' : 'Approved', approvedCount]];
   // "Needs you" first (round 3, DESIGN.md template T13): a request sent back, then a draft not sent yet, each with the one button that moves it on.
+  // The viewer's OWN requests only, as on the v2 Home (studioDataRequests): an admin sees and may edit every
+  // customer's, but a customer's draft or sent-back request is that customer's work, not "Needs your changes".
   const open = renderAdsStudioOpenDraft();
-  const mine = campaigns.filter(item => ['Changes Requested', 'Draft'].includes(String(item.status || 'Draft')) && canActOnRecord('adCampaignRequests', 'edit', item.createdBy) && !(open && String(item.id) === _adsStudioEditingId))
+  const uid = String(state.currentUser?.id || '');
+  const mine = campaigns.filter(item => ['Changes Requested', 'Draft'].includes(String(item.status || 'Draft')) && uid && String(item.createdBy || '') === uid && canActOnRecord('adCampaignRequests', 'edit', item.createdBy) && !(open && String(item.id) === _adsStudioEditingId))
     .sort((x, y) => (x.status === 'Draft') - (y.status === 'Draft')).slice(0, 3);
   const start = (onclick, icon, en, ar, primary = '') => `<button type="button" onclick="${onclick}" class="studio-v2-action${primary}"><i data-lucide="${icon}"></i>${isAr ? ar : en}</button>`;
   return `
