@@ -144,25 +144,25 @@ async function pastePhotoFromClipboard(requestedTarget = '') {
   if (!target) return;
   const pasteContext = capturePhotoPasteContext(target);
   _focusPhotoPasteZone(target);
-
-  if (isPackagedMobileApp() && typeof readNativeClipboardImage === 'function') {
-    const nativeImage = await readNativeClipboardImage();
-    if (nativeImage) {
-      if (pasteContext === capturePhotoPasteContext(target)) {
-        _routePastedPhotoFiles(target, [nativeImage]);
-        if (typeof nativeHaptic === 'function') nativeHaptic('success');
-      }
-      return;
-    }
-  }
-
-  if (!navigator?.clipboard || typeof navigator.clipboard.read !== 'function') {
-    _showPhotoPasteInstruction('ready');
-    return;
-  }
+  // One read at a time, native or web: a second tap during a slow read added the same photo twice.
   if (_photoClipboardReadInProgress) return;
   _photoClipboardReadInProgress = true;
   try {
+    if (isPackagedMobileApp() && typeof readNativeClipboardImage === 'function') {
+      const nativeImage = await readNativeClipboardImage();
+      if (nativeImage) {
+        if (pasteContext === capturePhotoPasteContext(target)) {
+          _routePastedPhotoFiles(target, [nativeImage]);
+          if (typeof nativeHaptic === 'function') nativeHaptic('success');
+        }
+        return;
+      }
+    }
+
+    if (!navigator?.clipboard || typeof navigator.clipboard.read !== 'function') {
+      _showPhotoPasteInstruction('ready');
+      return;
+    }
     const clipboardItems = await navigator.clipboard.read();
     const images = [];
     for (const item of Array.from(clipboardItems || [])) {

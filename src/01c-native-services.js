@@ -710,7 +710,8 @@ async function _setNativeRemindersEnabledOnce(enabled, context) {
   if (!saved) {
     showNotification(
       state.language === 'ar' ? 'تعذّر حفظ إعداد التذكيرات' : 'Could not save reminder setting',
-      _nativeReminderSchedulingSuppressed
+      // By what was asked: after a saved turn-off the flag is still set, but a failed turn-on is no session pause.
+      !next
         ? (state.language === 'ar' ? 'التذكيرات متوقفة لهذه الجلسة فقط. حاول إيقافها مرة أخرى لحفظ اختيارك.' : 'Reminders are paused for this session only. Try turning them off again to save your choice.')
         : (state.language === 'ar' ? 'لم يتغير الإعداد المحفوظ. حاول مرة أخرى.' : 'The saved setting has not changed. Please try again.'),
       'warning'

@@ -568,7 +568,8 @@ async function chargeWalletCreateRequest() {
     _chargeWallet.created = created && created.data ? created.data : created;
     showNotification(hubText('Request created', 'تم إنشاء الطلب'), chargeWalletInstructions(_chargeWallet.created), 'success');
   } catch (e) {
-    const detail = (e?.payload && e.payload.detail) ? e.payload.detail : (e?.message || 'Request failed');
+    // A 422's detail is a list (String() gave "[object Object]"): apiJson already made it readable in e.message.
+    const detail = (typeof e?.payload?.detail === 'string' && e.payload.detail) || e?.message || 'Request failed';
     showNotification(hubText('Could not create the request', 'تعذر إنشاء الطلب'), String(detail), 'error');
   } finally {
     _chargeWallet.busy = false;
