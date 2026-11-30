@@ -53,16 +53,28 @@ async function main() {
 
   const urls = [...new Set([...css.matchAll(/url\((https:[^)]+\.woff2)\)/g)].map(m => m[1]))];
   console.log(`Found ${urls.length} font files`);
+  // Download and check every file before writing any of them. fetch only rejects on a network error:
+  // an HTTP 404/429/5xx resolves with its HTML error page, which used to be saved as a .woff2 with
+  // fonts.css pointing at it (the app then quietly fell back to a system font). A proxy or captive
+  // portal can also answer 200 with HTML, so the body must start with the woff2 signature "wOF2".
+  // One bad file stops the run with the old fonts.css and font files untouched.
+  const downloads = [];
   let i = 0;
   for (const url of urls) {
     const name = `inter-${String(++i).padStart(2, '0')}-${url.split('/').pop()}`;
-    const buf = Buffer.from(await (await fetch(url, { headers: { 'User-Agent': UA } })).arrayBuffer());
-    fs.writeFileSync(path.join(FONTS_DIR, name), buf);
-    css = css.split(url).join(`fonts/${name}`);
-    console.log(`  ${name} (${buf.length} bytes)`);
+    const fontRes = await fetch(url, { headers: { 'User-Agent': UA } });
+    if (!fontRes.ok) throw new Error(`${url} returned ${fontRes.status}; nothing was written`);
+    const buf = Buffer.from(await fontRes.arrayBuffer());
+    if (buf.length < 4 || buf.toString('latin1', 0, 4) !== 'wOF2') throw new Error(`${url} did not return a woff2 font; nothing was written`);
+    downloads.push({ url, name, buf });
   }
   for (const file of Object.values(ARABIC_FONT_FILES)) {
     if (!fs.existsSync(path.join(FONTS_DIR, file))) throw new Error(`Missing committed Arabic font file: assets/fonts/${file}`);
+  }
+  for (const { url, name, buf } of downloads) {
+    fs.writeFileSync(path.join(FONTS_DIR, name), buf);
+    css = css.split(url).join(`fonts/${name}`);
+    console.log(`  ${name} (${buf.length} bytes)`);
   }
   fs.writeFileSync(path.join(ROOT, 'assets', 'fonts.css'), css.replace(/\n*$/, '\n') + arabicFontCss());
   console.log('Wrote assets/fonts.css');

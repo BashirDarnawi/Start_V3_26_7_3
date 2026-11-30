@@ -114,10 +114,20 @@ function selfTest() {
 function main() {
   if (process.argv.includes('--self-test')) return selfTest();
   const root = path.join(__dirname, '..');
-  const run = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['audit', '--json'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  // On Windows npm is npm.cmd, and Node (18.20.2+, every 22.x; package.json needs >= 22) refuses to
+  // spawn a .cmd file without a shell: spawnSync returned EINVAL with no output, so the gate failed on
+  // every Windows release run whatever the audit said. The command is a fixed string with no outside
+  // input, so handing it to cmd.exe is safe; one string (not file + args) also avoids Node's DEP0190
+  // warning for args passed together with a shell. Everywhere else npm is spawned directly, no shell.
+  const options = { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 };
+  const run = process.platform === 'win32'
+    ? spawnSync('npm audit --json', { ...options, shell: true })
+    : spawnSync('npm', ['audit', '--json'], options);
   let report;
   try { report = JSON.parse(run.stdout || ''); } catch (_) {
     console.error('npm audit did not return a report; refusing to continue.');
+    // A spawn failure (npm missing, EINVAL) has no output at all: name it so the cause is visible.
+    if (run.error) console.error(`could not run npm audit: ${run.error.message}`);
     console.error((run.stderr || run.stdout || '').slice(0, 2000));
     process.exit(1);
   }

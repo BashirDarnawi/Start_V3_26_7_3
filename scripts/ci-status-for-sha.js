@@ -111,6 +111,12 @@ function evaluate(runs, jobsByRunId, repo) {
   const ordered = [...counted].sort((a, b) => String(b.updated_at || b.created_at).localeCompare(String(a.updated_at || a.created_at)));
   const verdicts = ordered.map(run => {
     if (run.status === 'completed' && (run.conclusion === 'cancelled' || run.conclusion === 'skipped')) {
+      // A newer push to the branch cancels the run (ci.yml: cancel-in-progress), often while only the
+      // slow phone-app builds are still going. Those builds never gate a server release, so a run
+      // whose required jobs all succeeded before the cancel proved the commit, the same as a run whose
+      // iOS job failed. Anything less (a required job cut short, no jobs) stays "cancelled".
+      const judged = judgeRun(jobsByRunId[run.id] || [], 'completed');
+      if (judged.state === 'passed') return { ...judged, runId: run.id, url: run.html_url };
       return { state: 'cancelled', reason: `the CI run for this commit was ${run.conclusion}`, runId: run.id, url: run.html_url };
     }
     const verdict = judgeRun(jobsByRunId[run.id] || [], run.status);
