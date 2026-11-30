@@ -2583,6 +2583,7 @@ function setCollectionStorageScope(scope) {
   if (next === _collectionStorageScope) return next;
   _collectionStorageScope = next;
   _corruptedCollections.clear();
+  _inlinePartialCollections.clear();
   // A debounced write created for user A must not run after user B's scope is
   // activated. In-flight IDB writes capture their keys below and remain safe.
   try {
@@ -2663,12 +2664,18 @@ function initIndexedDB(onLateOpen) {
     } catch (e) {
       // Chrome throws a synchronous SecurityError when site data is blocked.
       console.warn('IndexedDB unavailable:', e);
+      if (bootOpen) window.__albayanIdbOpenInconclusive = true;
       done(null);
       return;
     }
 
+    // An error is inconclusive too: Safari's "internal error in the Indexed Database server" or
+    // Chrome's "Internal error opening backing store" leave the stored workspace intact, only
+    // unreadable now. (Taken as a fresh install, its setup's new admin was saved as the newest copy
+    // and replaced the stored users and customers at the next launch.)
     request.onerror = (event) => {
       console.error('IndexedDB error:', event.target.error);
+      if (bootOpen) window.__albayanIdbOpenInconclusive = true;
       done(null);
     };
 
@@ -2944,9 +2951,16 @@ async function saveCollectionToIndexedDB(collectionName, data, { force = false }
 // re-saved, or the truncated in-memory array would overwrite the intact-but-
 // unread chunks and permanently destroy the missing records.
 let _corruptedCollections = new Set();
+// Collections a marked snapshot names incomplete (_collectionsInlinePartial), loaded by a boot
+// without IndexedDB: its own saves name them too, so that copy never wins over the stored one.
+// Import and Clear All Data make a collection whole again (clearCollectionCorruption).
+let _inlinePartialCollections = new Set();
 function isCollectionCorrupted(name) { return _corruptedCollections.has(String(name || '')); }
 function markCollectionCorrupted(name) { _corruptedCollections.add(String(name || '')); }
-function clearCollectionCorruption(name) { _corruptedCollections.delete(String(name || '')); }
+function clearCollectionCorruption(name) {
+  _corruptedCollections.delete(String(name || ''));
+  _inlinePartialCollections.delete(String(name || ''));
+}
 
 function readCollectionSnapshot(name, capturedScope) {
   return new Promise((resolve, reject) => {
@@ -5485,6 +5499,9 @@ const idbSync = {
 };
 // Set when a boot without IndexedDB took a marked (newest) snapshot: saveState keeps it marked.
 let _inlineSnapshotAdopted = false;
+// Collections start-up took from the snapshot that no IndexedDB write has saved yet: until a flush
+// writes them the snapshot is their only copy, so saveState keeps the collections in it, marked.
+const _inlineUnsavedCollections = new Set();
 
 function resetDirtyCollectionQueueForScopeChange() {
   if (idbSync.timer) clearTimeout(idbSync.timer);
@@ -5493,6 +5510,7 @@ function resetDirtyCollectionQueueForScopeChange() {
   idbSync.retryDelayMs = 2000;
   idbSync.scopeGeneration += 1;
   _inlineSnapshotAdopted = false;
+  _inlineUnsavedCollections.clear();
 }
 
 // SINGLE-WRITER TAB LOCK: two tabs rewriting whole collections is last-writer-wins, so the
@@ -5639,9 +5657,36 @@ function getCollectionNameFromArray(array) {
   return null;
 }
 
+// Local mode: a collection this session could not read in full (protected, or named incomplete by
+// its snapshot) is never saved over its stored copy, so a change to it is gone after a reload.
+function _collectionChangesUnsaved(name) {
+  if (typeof getCollectionStorageScope === 'function' && getCollectionStorageScope() !== 'local') return false;
+  if (typeof _inlinePartialCollections !== 'undefined' && _inlinePartialCollections.has(name)) return true;
+  // An inconclusive boot froze every collection unread: its notice already says so.
+  return window.__albayanIdbOpenInconclusive !== true &&
+    typeof isCollectionCorrupted === 'function' && isCollectionCorrupted(name);
+}
+
+// Once per collection, at its first change after start-up: a success message never stands alone.
+const _unsavedChangeWarned = new Set();
+function _warnCollectionChangesUnsaved(name) {
+  if (window.__albayanInitSettled !== true || _unsavedChangeWarned.has(name)) return;
+  _unsavedChangeWarned.add(name);
+  try {
+    showNotification(
+      state.language === 'ar' ? 'لم تُحفظ التغييرات' : 'Changes Not Saved',
+      state.language === 'ar'
+        ? `لا يمكن حفظ التغييرات على (${name}) في هذا الجهاز الآن، لأن جزءاً من بياناتها المحفوظة تعذّرت قراءته. أعد تحميل التطبيق قبل إجراء تغييرات أخرى.`
+        : `Changes to "${name}" cannot be saved on this device right now: part of its saved data could not be read. Reload the app before making more changes.`,
+      'warning'
+    );
+  } catch (_) {}
+}
+
 function markCollectionDirty(collectionName) {
-  if (!db) return;
   if (!collectionName || !PERSISTED_COLLECTIONS.includes(collectionName)) return;
+  if (_collectionChangesUnsaved(collectionName)) _warnCollectionChangesUnsaved(collectionName);
+  if (!db) return;
   // DATA SAFETY: never re-save a collection whose IndexedDB copy loaded
   // incomplete — rewriting it would overwrite the intact (unread) chunks with
   // the truncated in-memory array and destroy the missing records for good.
@@ -5658,7 +5703,22 @@ function markCollectionDirty(collectionName) {
 }
 
 function markAllCollectionsDirty() {
-  for (const name of PERSISTED_COLLECTIONS) markCollectionDirty(name);
+  // A bulk re-save (a reopened connection, an import) is no one's change: skip, without the warning,
+  // what markCollectionDirty would refuse anyway.
+  for (const name of PERSISTED_COLLECTIONS) {
+    if (!_collectionChangesUnsaved(name)) markCollectionDirty(name);
+  }
+}
+
+// Rows the sanitize pass hid (an id today's rule refuses) are written back beside the visible ones,
+// as read, so the collection keeps saving (protecting it dropped every later change). Only a list
+// this page load built carries the rows as read; a snapshot's list went back into the arrays.
+const _quarantinedOriginalRows = new WeakMap();
+function _withQuarantinedRows(name, rows) {
+  if (!Array.isArray(rows) || (typeof getCollectionStorageScope === 'function' && getCollectionStorageScope() !== 'local')) return rows;
+  const hidden = state._quarantinedUnsafeRecords && state._quarantinedUnsafeRecords[name];
+  const originals = Array.isArray(hidden) ? _quarantinedOriginalRows.get(hidden) : null;
+  return originals && originals.length > 0 ? rows.concat(originals) : rows;
 }
 
 async function flushDirtyCollections() {
@@ -5673,6 +5733,7 @@ async function flushDirtyCollections() {
   const toFlush = Array.from(idbSync.dirty);
   idbSync.dirty.clear();
   const failed = [];
+  const written = [];
   _idbQuotaHit = false;
 
   try {
@@ -5684,10 +5745,11 @@ async function flushDirtyCollections() {
       idbSync.dirty.delete(name);
       try {
         _idbConnectionLost = false;
-        const saved = await saveCollectionToIndexedDB(name, state[name]);
+        const saved = await saveCollectionToIndexedDB(name, _withQuarantinedRows(name, state[name]));
         // The save reports a dead connection as a refusal: hand it to the recovery below.
         if (saved === false && _idbConnectionLost) throw Object.assign(new Error('IndexedDB connection lost'), { name: 'InvalidStateError' });
         if (saved === false) failed.push(name);
+        else written.push(name);
       } catch (e) {
         // iOS force-closed the connection (dead but truthy handle): null it so
         // saveState() keeps collections in the snapshot, then reopen below.
@@ -5714,6 +5776,13 @@ async function flushDirtyCollections() {
   // The completed write captured its old scope; do not continue this batch or
   // requeue its names into the new user's namespace.
   if (flushGeneration !== idbSync.scopeGeneration) return;
+
+  // While the snapshot keeps unwritten start-up collections, save it after each write: once all are
+  // written it drops them (a copy left marked would win over later stored changes at the next start).
+  if (_inlineUnsavedCollections.size > 0 && written.length > 0) {
+    for (const name of written) _inlineUnsavedCollections.delete(name);
+    saveState();
+  }
 
   // Never lose the dirty marker when IndexedDB rejects a write (quota,
   // transaction abort, temporary WebView failure). Requeue it with bounded
@@ -5808,6 +5877,8 @@ function saveState() {
   // Another tab is the single writer now (see the tab lock above) — this
   // tab's snapshot may be stale and must not clobber the winner's.
   if (isAnotherTabWriter()) return;
+  // Kept outside the try: the quota fallback below saves this same snapshot with fewer logs.
+  let sanitizedToSave = null;
   try {
     // Create a copy of state with optimized log storage
     // Keep only recent logs in localStorage, all logs are in IndexedDB
@@ -5819,17 +5890,26 @@ function saveState() {
     delete toSave.currentUser;
     // Collections persist in IndexedDB only. CRITICAL: without it (db === null: some private modes,
     // older WebViews) they stay in this snapshot, or business data would vanish on the next reload.
+    // So do they while a collection start-up took from this snapshot is unwritten.
     const serverBacked = (typeof isServerModeEnabled === 'function') && isServerModeEnabled();
+    const keepCollections = !serverBacked && (!db || _inlineUnsavedCollections.size > 0);
     delete toSave._collectionsInline;  // never re-emit a marker loaded from an older snapshot
-    if (db || serverBacked) {
+    delete toSave._collectionsInlinePartial;
+    if (!keepCollections) {
       for (const key of PERSISTED_COLLECTIONS) {
         delete toSave[key];
       }
-    } else if (window.__albayanIdbOpenInconclusive !== true || _inlineSnapshotAdopted) {
+    } else if (db || window.__albayanIdbOpenInconclusive !== true || _inlineSnapshotAdopted) {
       // This snapshot is the newest copy: the next startup must prefer it over IndexedDB.
       // (An inconclusive boot loaded nothing, so its empty arrays must never win, unless it
       // adopted a marked snapshot: that one is still the newest copy.)
-      toSave._collectionsInline = Date.now();
+      const stamp = Date.now();
+      toSave._collectionsInline = stamp;
+      // Except a collection this session never read in full: it must not win over the intact stored
+      // copy. The list carries this stamp: an older build saves the key again beside its own marker,
+      // and loadState honors it only under the marker it was saved with.
+      const partial = PERSISTED_COLLECTIONS.filter(_collectionChangesUnsaved);
+      if (partial.length > 0) toSave._collectionsInlinePartial = { at: stamp, names: partial };
     }
     // The studio shell must never rewrite the manager's remembered page.
     if (typeof IS_STUDIO_SHELL !== 'undefined' && IS_STUDIO_SHELL) {
@@ -5859,7 +5939,7 @@ function saveState() {
 
     delete toSave.serverLogs;  // server-owned, refetched (04-permissions); 14 ms + 360 KB per save otherwise
     // Sanitize before persistence (defense-in-depth)
-    const sanitizedToSave = Security.sanitizeObject(toSave);
+    sanitizedToSave = Security.sanitizeObject(toSave);
     // PERFORMANCE: serialize ONCE for both the size check and the write (hot
     // path; no-IDB snapshots carry photos). length ≈ bytes: the data is ASCII.
     let dataString = JSON.stringify(sanitizedToSave);
@@ -5898,20 +5978,18 @@ function saveState() {
         } catch (_) {}
         return;
       }
-      try {
-        const reducedSave = Security.sanitizeObject({
-          language: state.language,
-          theme: state.theme,
-          currentView: state.currentView,
-          logs: state.logs.slice(0, 50),
-          defaultExchangeRate: state.defaultExchangeRate,
-          cloudConfig: state.cloudConfig,
-          _storageVersion: 2,
-          _persistedAt: new Date().toISOString()
-        });
-        localStorage.setItem('albayan_complete_state', JSON.stringify(reducedSave));
-      } catch (e) {
-        // Suppress notification: quota exceeded is not critical (data is in IndexedDB + server)
+      // IndexedDB holds every audit log: retry the same snapshot with fewer, never a short list of keys
+      // (it lost the local recovery key, mode override and server markers only this snapshot holds).
+      for (const keepLogs of [50, 0]) {
+        if (!sanitizedToSave) break;
+        try {
+          sanitizedToSave.logs = Security.sanitizeObject(state.logs.slice(0, keepLogs));
+          localStorage.setItem('albayan_complete_state', JSON.stringify(sanitizedToSave));
+          _maybeSetHadDataSentinel();
+          return;
+        } catch (e) {
+          // Still over the quota: the previous snapshot stays (IndexedDB keeps the collections).
+        }
       }
     } else {
       // Only show error for non-quota issues
@@ -5951,7 +6029,14 @@ function loadState() {
       }
       // Stamped only by a save that ran while IndexedDB was unavailable: that snapshot is the newest copy.
       legacyCollections._collectionsInline = !!sanitizedData._collectionsInline;
+      // ...but for the collections it names incomplete, when saved under this marker (saveState).
+      const partialMark = sanitizedData._collectionsInlinePartial;
+      legacyCollections._collectionsInlinePartial = partialMark && typeof partialMark === 'object' &&
+        Array.isArray(partialMark.names) && sanitizedData._collectionsInline &&
+        partialMark.at === sanitizedData._collectionsInline
+        ? partialMark.names.map(String) : [];
       delete sanitizedData._collectionsInline;
+      delete sanitizedData._collectionsInlinePartial;
       // Do not merge large collections from localStorage into runtime state (they belong in IndexedDB)
       for (const key of PERSISTED_COLLECTIONS) delete sanitizedData[key];
       
@@ -6060,16 +6145,16 @@ function normalizeReceiptsFromAds() {
   return true;
 }
 
-// Warn the user (once per collection) that a stored collection loaded incomplete
-// and is protected from being overwritten, so they can restore a backup.
+// Warn (once per collection) that a stored collection loaded incomplete and is protected. Reload
+// first: a lost connection leaves it intact, and an older backup over it would replace newer data.
 function _notifyCollectionCorruption(name) {
   try {
     if (!Array.isArray(state._corruptedCollections)) state._corruptedCollections = [];
     if (!state._corruptedCollections.includes(name)) state._corruptedCollections.push(name);
-    console.error(`[albayan] IndexedDB copy of "${name}" is incomplete — protected from overwrite; restore a backup.`);
+    console.error(`[albayan] IndexedDB copy of "${name}" is incomplete — protected from overwrite; changes to it are not saved this session.`);
     if (typeof showNotification === 'function') {
-      const ar = `تعذّر تحميل بعض بيانات (${name}) كاملة من هذا الجهاز، وتم منع الكتابة فوقها لحمايتها. الرجاء الاستعادة من نسخة احتياطية حديثة من الإعدادات.`;
-      const en = `Some saved "${name}" data could not be fully loaded from this device and has been protected from being overwritten. Please restore from a recent backup in Settings.`;
+      const ar = `تعذّرت قراءة بعض بيانات (${name}) المحفوظة كاملة على هذا الجهاز، وهي محمية من الكتابة فوقها، لذلك لا تُحفظ التغييرات عليها الآن. أعد تحميل التطبيق، وإذا ظهرت هذه الرسالة مرة أخرى فاستعد نسخة احتياطية حديثة من الإعدادات.`;
+      const en = `Some saved "${name}" data could not be read in full on this device. It is protected from being overwritten, so changes to it are not saved now. Reload the app; if this message comes back, restore a recent backup in Settings.`;
       showNotification(
         state.language === 'ar' ? 'تحذير سلامة البيانات' : 'Data Safety Warning',
         state.language === 'ar' ? ar : en,
@@ -6079,16 +6164,72 @@ function _notifyCollectionCorruption(name) {
   } catch (_) {}
 }
 
+// Hidden (quarantined) rows: everything else in the collection works and saves normally.
+function _notifyQuarantinedRecords(name, count) {
+  try {
+    console.warn(`[albayan] ${count} stored "${name}" record(s) have an unsafe id — hidden, kept in storage and exports.`);
+    if (typeof showNotification === 'function') {
+      showNotification(
+        state.language === 'ar' ? 'تحذير سلامة البيانات' : 'Data Safety Warning',
+        state.language === 'ar'
+          ? `${count} من سجلات (${name}) المحفوظة تستخدم معرّفاً لم يعد التطبيق يقبله، لذلك أُخفيت. تبقى محفوظة على هذا الجهاز وفي النسخ الاحتياطية المُصدَّرة، وبقية البيانات تعمل وتُحفظ بشكل طبيعي.`
+          : `${count} saved "${name}" record(s) use an id this app no longer accepts, so they are hidden. They stay saved on this device and in exported backups; everything else works and saves normally.`,
+        'warning'
+      );
+    }
+  } catch (_) {}
+}
+
 async function loadCollectionsFromStorage(legacyCollections = null) {
   const legacy = legacyCollections || {};
   const hadConnection = !!db;
+  // The snapshot's newest copy: marked, not named incomplete, and its own array not empty before the
+  // hidden rows below go back (the previous build marked unread arrays empty beside an older list
+  // after an open error or a connection loss, and those rows alone won over the stored collection).
+  const partial = new Set(Array.isArray(legacy._collectionsInlinePartial) ? legacy._collectionsInlinePartial : []);
+  const inlineNonEmpty = new Set(PERSISTED_COLLECTIONS.filter(name => Array.isArray(legacy[name]) && legacy[name].length > 0));
+  const newestInline = name => !!legacy._collectionsInline && !partial.has(name) && inlineNonEmpty.has(name);
+  // Hidden (quarantined) rows live in the snapshot's own list: put them back so a write keeps them and
+  // the sanitize pass lists them again (same id: already there). Never into an empty array: the list
+  // keeps them, and an unread collection must not look non-empty in a marked snapshot.
+  const hidden = getCollectionStorageScope() === 'local' && state._quarantinedUnsafeRecords &&
+    typeof state._quarantinedUnsafeRecords === 'object' ? state._quarantinedUnsafeRecords : null;
+  const idOf = row => String(Security.sanitizeObject(row && row.id !== undefined && row.id !== null ? row.id : ''));
+  const withHidden = (name, rows) => {
+    if (!hidden || !Array.isArray(rows) || rows.length === 0 || !Array.isArray(hidden[name])) return rows;
+    const present = new Set(rows.map(idOf));
+    const missing = hidden[name].map(entry => entry && entry.record)
+      .filter(row => row && typeof row === 'object' && !present.has(idOf(row)));
+    return missing.length > 0 ? rows.concat(missing) : rows;
+  };
+  if (hidden) for (const name of PERSISTED_COLLECTIONS) legacy[name] = withHidden(name, legacy[name]);
+  // Without IndexedDB nothing can complete what the snapshot calls incomplete: it stays so.
+  if (!hadConnection && legacy._collectionsInline && getCollectionStorageScope() === 'local') {
+    partial.forEach(name => _inlinePartialCollections.add(name));
+  }
+  let connectionLost = false;
+  // A refused write (quota, an aborted transaction, a dead handle) keeps the snapshot's copy, marked,
+  // until a flush writes it (it was dropped at once, leaving memory the only copy); the flush retries
+  // and warns. Another tab holding the writer lock is no refusal: that tab saves.
+  const resave = async (name) => {
+    _idbConnectionLost = false;
+    if (await saveCollectionToIndexedDB(name, state[name]) !== false || isAnotherTabWriter()) return true;
+    _inlineUnsavedCollections.add(name);
+    if (_idbConnectionLost) {
+      // iOS closed the connection without an onclose: continue without it, as a flush does.
+      db = null;
+      connectionLost = true;
+    } else {
+      markCollectionDirty(name);
+    }
+    return false;
+  };
 
   for (const name of PERSISTED_COLLECTIONS) {
     let loaded = null;
 
     // Connection lost mid-load: what was not read yet is NOT empty (kept out of every save).
-    if (hadConnection && !db && getCollectionStorageScope() === 'local'
-        && !(legacy._collectionsInline && Array.isArray(legacy[name]) && legacy[name].length)) {
+    if (hadConnection && !db && getCollectionStorageScope() === 'local' && !newestInline(name)) {
       markCollectionCorrupted(name);
       if (Array.isArray(legacy[name])) state[name] = legacy[name];
       else if (!Array.isArray(state[name])) state[name] = [];
@@ -6117,11 +6258,16 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
       }
     }
 
-    if (legacy._collectionsInline && Array.isArray(legacy[name]) && legacy[name].length) {
+    if (newestInline(name)) {
       // Edits made while IndexedDB was unavailable live only in the snapshot: a non-empty copy wins and is re-persisted.
       state[name] = legacy[name];
-      if (db) await saveCollectionToIndexedDB(name, state[name]);
-      else _inlineSnapshotAdopted = true;
+      if (db) await resave(name);
+      else {
+        _inlineSnapshotAdopted = true;
+        // The connection died before its turn: unwritten, so the snapshot keeps it until a flush on
+        // the new connection does (else another collection's write let saveState drop it).
+        if (hadConnection) _inlineUnsavedCollections.add(name);
+      }
     } else if (loaded !== null && loaded !== undefined) {
       // A server cache saved before lean saves may hold photo bytes: drop them and rewrite it once.
       state[name] = getCollectionStorageScope() === 'local' ? loaded : leanServerMediaRows(name, loaded);
@@ -6129,20 +6275,28 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
     } else if (Array.isArray(legacy[name])) {
       // Legacy migration path: seed IndexedDB from localStorage snapshot
       state[name] = legacy[name];
-      if (db) {
-        await saveCollectionToIndexedDB(name, state[name]);
-      }
+      if (db) await resave(name);
     } else {
       if (!Array.isArray(state[name])) state[name] = [];
     }
   }
+  // ...and into what IndexedDB held: a stored copy that lost them gets them back at its next write.
+  if (hidden) for (const name of PERSISTED_COLLECTIONS) state[name] = withHidden(name, state[name]);
 
   // Backwards compatibility: receipts used to be stored in ads[]
   const normalized = normalizeReceiptsFromAds();
   if (normalized && db) {
-    // Never re-save a corrupted collection (would overwrite intact chunks).
-    if (!isCollectionCorrupted('ads')) await saveCollectionToIndexedDB('ads', state.ads);
-    if (!isCollectionCorrupted('receipts')) await saveCollectionToIndexedDB('receipts', state.receipts);
+    // Never re-save a corrupted collection (would overwrite intact chunks). Receipts first: ads[]
+    // is rewritten without them only once receipts holds them, or they were in neither stored copy.
+    if (!isCollectionCorrupted('receipts') && await resave('receipts') && db && !isCollectionCorrupted('ads')) {
+      await resave('ads');
+    }
+  }
+
+  // As a flush does after a dead handle: open a new connection; one that opens re-saves everything.
+  if (connectionLost && typeof initIndexedDB === 'function') {
+    const recover = () => { markAllCollectionsDirty(); saveState(); };
+    initIndexedDB(recover).then((reopened) => { if (reopened) recover(); }).catch(() => {});
   }
 
   // Persist the refreshed localStorage snapshot. With IndexedDB available
@@ -6154,6 +6308,7 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
 async function sanitizeCollectionInPlace(collectionName) {
   const arr = state[collectionName];
   if (!Array.isArray(arr) || arr.length === 0) return;
+  const asRead = arr.slice();  // a hidden row is saved back as read, never as its sanitized copy
 
   const chunk = 500;
   for (let i = 0; i < arr.length; i += chunk) {
@@ -6171,23 +6326,28 @@ async function sanitizeCollectionInPlace(collectionName) {
   }
 
   // Old caches predate strict id validation: unsafe records are quarantined, never rendered (stored
-  // XSS) nor silently dropped. The rows stay exportable for recovery; an IndexedDB source is marked
-  // protected so the filtered array cannot overwrite it.
+  // XSS) nor silently dropped. They stay exportable, and every save writes them back beside the
+  // visible rows (_withQuarantinedRows), so the collection itself keeps saving.
   const safe = [];
   const quarantined = [];
+  const quarantinedAsRead = [];
+  const sameRows = asRead.length === arr.length;  // else the sanitized copy is all there is to save
   for (let i = 0; i < arr.length; i++) {
     const result = Security.validateRecordIdentifiers(arr[i], `${collectionName}[${i}]`);
     if (result.valid) safe.push(arr[i]);
-    else quarantined.push({ record: arr[i], reason: result.error || 'Invalid identifier' });
+    else {
+      quarantined.push({ record: arr[i], reason: result.error || 'Invalid identifier' });
+      quarantinedAsRead.push(sameRows ? asRead[i] : arr[i]);
+    }
   }
   if (quarantined.length > 0) {
     if (!state._quarantinedUnsafeRecords || typeof state._quarantinedUnsafeRecords !== 'object') {
       state._quarantinedUnsafeRecords = {};
     }
     state._quarantinedUnsafeRecords[collectionName] = quarantined;
+    _quarantinedOriginalRows.set(quarantined, quarantinedAsRead);
     state[collectionName] = safe;
-    if (db) markCollectionCorrupted(collectionName);
-    _notifyCollectionCorruption(collectionName);
+    _notifyQuarantinedRecords(collectionName, quarantined.length);
   }
 }
 
@@ -15564,9 +15724,9 @@ function render() {
       // evicted its storage (iOS ITP 7-day wipe, Android pressure); offer backup restore, not setup.
       const storageLoss = localFirstRun && !state._storageLossAcknowledged &&
         typeof albayanDetectStorageLoss === 'function' && albayanDetectStorageLoss();
-      // IndexedDB never answered this boot (watchdog / onblocked) though the cookie proves a local
-      // workspace: the data is still stored, just unreadable now (init froze the collections), so
-      // offer a reload, never a fresh install.
+      // IndexedDB could not be opened this boot (no answer, blocked, or an error) though the cookie
+      // proves a local workspace: the data is still stored, just unreadable now (init froze the
+      // collections), so offer a reload, never a fresh install.
       const storageUnavailable = !storageLoss && localFirstRun &&
         !state._storageLossAcknowledged &&
         window.__albayanIdbOpenInconclusive === true &&
@@ -15744,10 +15904,10 @@ function renderStorageUnavailableNotice() {
           <div class="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
             <i data-lucide="database" class="h-8 w-8" aria-hidden="true"></i>
           </div>
-          <h1 class="text-2xl font-bold text-slate-800 dark:text-white">${isAr ? 'لم تستجب ذاكرة التخزين' : 'Device storage did not respond'}</h1>
+          <h1 class="text-2xl font-bold text-slate-800 dark:text-white">${isAr ? 'تعذّر فتح ذاكرة التخزين' : 'Device storage could not be opened'}</h1>
           <p class="text-sm text-slate-500 mt-2 leading-6">${isAr
-            ? 'بياناتك ما تزال محفوظة على هذا الجهاز، لكن المتصفح لم يستجب لطلب قراءتها هذه المرة. لم يُحذف أي شيء — أعد تحميل الصفحة للمحاولة مرة أخرى.'
-            : 'Your data is still on this device, but the browser did not respond when reading it this time. Nothing was deleted — reload the page to try again.'}</p>
+            ? 'بياناتك ما تزال محفوظة على هذا الجهاز، لكن المتصفح لم يتمكن من فتحها هذه المرة. لم يُحذف أي شيء — أعد تحميل الصفحة للمحاولة مرة أخرى.'
+            : 'Your data is still on this device, but the browser could not open it this time. Nothing was deleted — reload the page to try again.'}</p>
         </div>
         <div class="space-y-3">
           <button type="button" onclick="window.location.reload()" class="btn-shine w-full min-h-12 rounded-xl bg-indigo-600 px-5 py-3 font-extrabold text-white hover:bg-indigo-700 flex items-center justify-center gap-2">
@@ -45191,9 +45351,9 @@ async function init() {
     // Load huge data collections (IndexedDB-first), migrate legacy localStorage if needed
     await loadCollectionsFromStorage(legacyCollections);
 
-    // The IndexedDB open never settled (watchdog / onblocked): the store may
-    // still hold the full workspace. Freeze the collections so a late connection
-    // can never flush these empty arrays over the intact stored copies.
+    // The IndexedDB open was inconclusive (no answer, blocked, or an error): the
+    // store may still hold the full workspace. Freeze the collections so a late
+    // connection can never flush these empty arrays over the intact stored copies.
     if (!db && window.__albayanIdbOpenInconclusive === true &&
         typeof markCollectionCorrupted === 'function') {
       for (const name of PERSISTED_COLLECTIONS) markCollectionCorrupted(name);

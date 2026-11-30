@@ -155,9 +155,9 @@ function render() {
       // evicted its storage (iOS ITP 7-day wipe, Android pressure); offer backup restore, not setup.
       const storageLoss = localFirstRun && !state._storageLossAcknowledged &&
         typeof albayanDetectStorageLoss === 'function' && albayanDetectStorageLoss();
-      // IndexedDB never answered this boot (watchdog / onblocked) though the cookie proves a local
-      // workspace: the data is still stored, just unreadable now (init froze the collections), so
-      // offer a reload, never a fresh install.
+      // IndexedDB could not be opened this boot (no answer, blocked, or an error) though the cookie
+      // proves a local workspace: the data is still stored, just unreadable now (init froze the
+      // collections), so offer a reload, never a fresh install.
       const storageUnavailable = !storageLoss && localFirstRun &&
         !state._storageLossAcknowledged &&
         window.__albayanIdbOpenInconclusive === true &&
@@ -335,10 +335,10 @@ function renderStorageUnavailableNotice() {
           <div class="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
             <i data-lucide="database" class="h-8 w-8" aria-hidden="true"></i>
           </div>
-          <h1 class="text-2xl font-bold text-slate-800 dark:text-white">${isAr ? 'لم تستجب ذاكرة التخزين' : 'Device storage did not respond'}</h1>
+          <h1 class="text-2xl font-bold text-slate-800 dark:text-white">${isAr ? 'تعذّر فتح ذاكرة التخزين' : 'Device storage could not be opened'}</h1>
           <p class="text-sm text-slate-500 mt-2 leading-6">${isAr
-            ? 'بياناتك ما تزال محفوظة على هذا الجهاز، لكن المتصفح لم يستجب لطلب قراءتها هذه المرة. لم يُحذف أي شيء — أعد تحميل الصفحة للمحاولة مرة أخرى.'
-            : 'Your data is still on this device, but the browser did not respond when reading it this time. Nothing was deleted — reload the page to try again.'}</p>
+            ? 'بياناتك ما تزال محفوظة على هذا الجهاز، لكن المتصفح لم يتمكن من فتحها هذه المرة. لم يُحذف أي شيء — أعد تحميل الصفحة للمحاولة مرة أخرى.'
+            : 'Your data is still on this device, but the browser could not open it this time. Nothing was deleted — reload the page to try again.'}</p>
         </div>
         <div class="space-y-3">
           <button type="button" onclick="window.location.reload()" class="btn-shine w-full min-h-12 rounded-xl bg-indigo-600 px-5 py-3 font-extrabold text-white hover:bg-indigo-700 flex items-center justify-center gap-2">

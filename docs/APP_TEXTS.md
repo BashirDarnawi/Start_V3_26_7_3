@@ -10,9 +10,9 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 | | |
 |---|---|
 | Source files read | 49 |
-| Places where a text with an Arabic side is written | 8124 |
-| …of which have their English beside them | 7964 |
-| Different English/Arabic pairs | 6048 |
+| Places where a text with an Arabic side is written | 8128 |
+| …of which have their English beside them | 7968 |
+| Different English/Arabic pairs | 6051 |
 | Arabic texts with no English beside them in the code | 119 (in 160 places) |
 | English texts written with more than one Arabic | 243 |
 
@@ -319,7 +319,7 @@ Arabic that the code writes on its own: counted words ("يومان"), parts join
 | تعديل | 3 | 13-filters-helpers.js 15-modals.js |
 | تعذرت مزامنة Meta لهذا الإعلان. | 1 | 13-filters-helpers.js |
 | تعذّر استيراد إعلان Meta واحد.${retry} | 1 | 15d-meta-ads.js |
-| تعذّر تحميل بعض بيانات (${name}) كاملة من هذا الجهاز، وتم منع الكتابة فوقها لحمايتها. الرجاء الاستعادة من نسخة احتياطية حديثة من الإعدادات. | 1 | 06-persistence.js |
+| تعذّرت قراءة بعض بيانات (${name}) المحفوظة كاملة على هذا الجهاز، وهي محمية من الكتابة فوقها، لذلك لا تُحفظ التغييرات عليها الآن. أعد تحميل التطبيق، وإذا ظهرت هذه الرسالة مرة أخرى فاستعد نسخة احتياطية حديثة من الإعدادات. | 1 | 06-persistence.js |
 | تغيّر الحساب. سجّل الدخول مرة أخرى قبل تغيير كلمة المرور. | 1 | 15-modals.js |
 | تم إيقاف الإعلان | 1 | 16-actions-io.js |
 | تم إيقاف الإعلان بنجاح | 1 | 16-actions-io.js |

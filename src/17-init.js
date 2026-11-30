@@ -323,9 +323,9 @@ async function init() {
     // Load huge data collections (IndexedDB-first), migrate legacy localStorage if needed
     await loadCollectionsFromStorage(legacyCollections);
 
-    // The IndexedDB open never settled (watchdog / onblocked): the store may
-    // still hold the full workspace. Freeze the collections so a late connection
-    // can never flush these empty arrays over the intact stored copies.
+    // The IndexedDB open was inconclusive (no answer, blocked, or an error): the
+    // store may still hold the full workspace. Freeze the collections so a late
+    // connection can never flush these empty arrays over the intact stored copies.
     if (!db && window.__albayanIdbOpenInconclusive === true &&
         typeof markCollectionCorrupted === 'function') {
       for (const name of PERSISTED_COLLECTIONS) markCollectionCorrupted(name);

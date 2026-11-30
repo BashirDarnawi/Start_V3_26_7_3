@@ -75,6 +75,7 @@ function setCollectionStorageScope(scope) {
   if (next === _collectionStorageScope) return next;
   _collectionStorageScope = next;
   _corruptedCollections.clear();
+  _inlinePartialCollections.clear();
   // A debounced write created for user A must not run after user B's scope is
   // activated. In-flight IDB writes capture their keys below and remain safe.
   try {
@@ -155,12 +156,18 @@ function initIndexedDB(onLateOpen) {
     } catch (e) {
       // Chrome throws a synchronous SecurityError when site data is blocked.
       console.warn('IndexedDB unavailable:', e);
+      if (bootOpen) window.__albayanIdbOpenInconclusive = true;
       done(null);
       return;
     }
 
+    // An error is inconclusive too: Safari's "internal error in the Indexed Database server" or
+    // Chrome's "Internal error opening backing store" leave the stored workspace intact, only
+    // unreadable now. (Taken as a fresh install, its setup's new admin was saved as the newest copy
+    // and replaced the stored users and customers at the next launch.)
     request.onerror = (event) => {
       console.error('IndexedDB error:', event.target.error);
+      if (bootOpen) window.__albayanIdbOpenInconclusive = true;
       done(null);
     };
 
@@ -436,9 +443,16 @@ async function saveCollectionToIndexedDB(collectionName, data, { force = false }
 // re-saved, or the truncated in-memory array would overwrite the intact-but-
 // unread chunks and permanently destroy the missing records.
 let _corruptedCollections = new Set();
+// Collections a marked snapshot names incomplete (_collectionsInlinePartial), loaded by a boot
+// without IndexedDB: its own saves name them too, so that copy never wins over the stored one.
+// Import and Clear All Data make a collection whole again (clearCollectionCorruption).
+let _inlinePartialCollections = new Set();
 function isCollectionCorrupted(name) { return _corruptedCollections.has(String(name || '')); }
 function markCollectionCorrupted(name) { _corruptedCollections.add(String(name || '')); }
-function clearCollectionCorruption(name) { _corruptedCollections.delete(String(name || '')); }
+function clearCollectionCorruption(name) {
+  _corruptedCollections.delete(String(name || ''));
+  _inlinePartialCollections.delete(String(name || ''));
+}
 
 function readCollectionSnapshot(name, capturedScope) {
   return new Promise((resolve, reject) => {
