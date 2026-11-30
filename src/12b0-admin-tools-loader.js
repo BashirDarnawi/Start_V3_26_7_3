@@ -41,19 +41,15 @@ function ensureAdminToolsLoaded() {
   if (_adminToolsBundlePromise) return _adminToolsBundlePromise;
   // Cooldown after a failure: every render calls this, and re-requesting looped offline.
   if (_adminToolsBundleState === 'failed' && Date.now() - _adminToolsLastFailureAt < _ADMIN_TOOLS_RETRY_COOLDOWN_MS) return Promise.resolve();
+  // A stale tab got the reload notice: each warm-up would pop it up again. Retry still asks.
+  if (_adminToolsBundleState === 'failed' && window.__albayanStaleBuild === true) return Promise.resolve();
   _adminToolsBundleState = 'loading';
   _adminToolsBundlePromise = new Promise((resolve) => {
     const tag = document.createElement('script');
     tag.src = _adminToolsBundleUrl();
-    tag.onload = () => {
-      _adminToolsBundleState = adminToolsBundleReady() ? 'ready' : 'failed';
-      if (_adminToolsBundleState === 'ready' && window.__albayanInitSettled === true && _ADMIN_TOOLS_VIEWS.has(String(state.currentView || ''))) {
-        try { render(); } catch (_) {}
-      }
-      resolve();
-    };
-    tag.onerror = () => {
-      // A failed classic script created no bindings: retry is safe.
+    // A failed classic script created no bindings: retry is safe. A 200 that defined nothing (the
+    // stale-build notice, a truncated copy) is the same failure: Retry card now, cooldown, ask again.
+    const fail = () => {
       try { tag.remove(); } catch (_) {}
       _adminToolsBundleState = 'failed';
       _adminToolsBundlePromise = null;
@@ -61,6 +57,15 @@ function ensureAdminToolsLoaded() {
       try { if (window.__albayanInitSettled === true && state.currentView === 'control-center') render(); } catch (_) {}
       resolve();
     };
+    tag.onload = () => {
+      if (!adminToolsBundleReady()) { fail(); return; }
+      _adminToolsBundleState = 'ready';
+      if (window.__albayanInitSettled === true && _ADMIN_TOOLS_VIEWS.has(String(state.currentView || ''))) {
+        try { render(); } catch (_) {}
+      }
+      resolve();
+    };
+    tag.onerror = fail;
     document.head.appendChild(tag);
   });
   return _adminToolsBundlePromise;

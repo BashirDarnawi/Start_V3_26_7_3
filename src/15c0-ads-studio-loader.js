@@ -39,21 +39,15 @@ function ensureAdsStudioLoaded() {
   if (_studioBundlePromise) return _studioBundlePromise;
   // Cooldown after a failure: every render calls this, and re-requesting looped offline.
   if (_studioBundleState === 'failed' && Date.now() - _studioLastFailureAt < _STUDIO_RETRY_COOLDOWN_MS) return Promise.resolve();
+  // A stale tab got the reload notice: re-asking by itself would only pop it up again. Retry still asks.
+  if (_studioBundleState === 'failed' && window.__albayanStaleBuild === true) return Promise.resolve();
   _studioBundleState = 'loading';
   _studioBundlePromise = new Promise((resolve) => {
     const tag = document.createElement('script');
     tag.src = _studioBundleUrl();
-    tag.onload = () => {
-      _studioBundleState = adsStudioBundleReady() ? 'ready' : 'failed';
-      if (_studioBundleState === 'ready' && state.currentView === 'ads-studio') {
-        // A deep-linked ?tab= was skipped before the bundle existed.
-        try { if (typeof restoreAdsStudioTabFromUrl === 'function') restoreAdsStudioTabFromUrl(); } catch (_) {}
-        try { if (window.__albayanInitSettled === true) render(); } catch (_) {}
-      }
-      resolve();
-    };
-    tag.onerror = () => {
-      // A failed classic script created no bindings: retry is safe.
+    // A failed classic script created no bindings: retry is safe. A 200 that defined nothing (the
+    // stale-build notice, a truncated copy) is the same failure: Retry card now, cooldown, ask again.
+    const fail = () => {
       try { tag.remove(); } catch (_) {}
       _studioBundleState = 'failed';
       _studioBundlePromise = null;
@@ -61,6 +55,17 @@ function ensureAdsStudioLoaded() {
       try { if (window.__albayanInitSettled === true && state.currentView === 'ads-studio') render(); } catch (_) {}
       resolve();
     };
+    tag.onload = () => {
+      if (!adsStudioBundleReady()) { fail(); return; }
+      _studioBundleState = 'ready';
+      if (state.currentView === 'ads-studio') {
+        // A deep-linked ?tab= was skipped before the bundle existed.
+        try { if (typeof restoreAdsStudioTabFromUrl === 'function') restoreAdsStudioTabFromUrl(); } catch (_) {}
+        try { if (window.__albayanInitSettled === true) render(); } catch (_) {}
+      }
+      resolve();
+    };
+    tag.onerror = fail;
     document.head.appendChild(tag);
   });
   return _studioBundlePromise;

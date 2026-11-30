@@ -39,21 +39,15 @@ function ensureClothesSystemLoaded() {
   if (_clothesBundlePromise) return _clothesBundlePromise;
   // Cooldown after a failure: every render calls this, and re-requesting looped offline.
   if (_clothesBundleState === 'failed' && Date.now() - _clothesLastFailureAt < _CLOTHES_RETRY_COOLDOWN_MS) return Promise.resolve();
+  // A stale tab got the reload notice: re-asking by itself would only pop it up again. Retry still asks.
+  if (_clothesBundleState === 'failed' && window.__albayanStaleBuild === true) return Promise.resolve();
   _clothesBundleState = 'loading';
   _clothesBundlePromise = new Promise((resolve) => {
     const tag = document.createElement('script');
     tag.src = _clothesBundleUrl();
-    tag.onload = () => {
-      _clothesBundleState = clothesBundleReady() ? 'ready' : 'failed';
-      if (_clothesBundleState === 'ready' && state.currentView === 'clothes-system') {
-        // A deep-linked ?tab= was skipped before the bundle existed.
-        try { if (typeof restoreClothesTabFromUrl === 'function') restoreClothesTabFromUrl(); } catch (_) {}
-        try { if (window.__albayanInitSettled === true) render(); } catch (_) {}
-      }
-      resolve();
-    };
-    tag.onerror = () => {
-      // A failed classic script created no bindings: retry is safe.
+    // A failed classic script created no bindings: retry is safe. A 200 that defined nothing (the
+    // stale-build notice, a truncated copy) is the same failure: Retry card now, cooldown, ask again.
+    const fail = () => {
       try { tag.remove(); } catch (_) {}
       _clothesBundleState = 'failed';
       _clothesBundlePromise = null;
@@ -61,6 +55,17 @@ function ensureClothesSystemLoaded() {
       try { if (window.__albayanInitSettled === true && state.currentView === 'clothes-system') render(); } catch (_) {}
       resolve();
     };
+    tag.onload = () => {
+      if (!clothesBundleReady()) { fail(); return; }
+      _clothesBundleState = 'ready';
+      if (state.currentView === 'clothes-system') {
+        // A deep-linked ?tab= was skipped before the bundle existed.
+        try { if (typeof restoreClothesTabFromUrl === 'function') restoreClothesTabFromUrl(); } catch (_) {}
+        try { if (window.__albayanInitSettled === true) render(); } catch (_) {}
+      }
+      resolve();
+    };
+    tag.onerror = fail;
     document.head.appendChild(tag);
   });
   return _clothesBundlePromise;
