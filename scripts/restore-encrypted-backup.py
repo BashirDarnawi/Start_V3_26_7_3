@@ -14,13 +14,16 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from sqlalchemy.engine import make_url  # noqa: E402
+
 from server.operations import decrypt_backup_file  # noqa: E402
+
+DISCRETE_DB_SETTINGS = ("ALBAYAN_DB_HOST", "ALBAYAN_DB_PORT", "ALBAYAN_DB_NAME", "ALBAYAN_DB_USER", "ALBAYAN_DB_PASSWORD")
 
 
 def decode_key(value: str) -> bytes:
@@ -34,17 +37,31 @@ def decode_key(value: str) -> bytes:
 
 
 def live_database_paths() -> set[Path]:
+    """Every SQLite file the server could open, in server/db.get_database_url's order (no mkdir)."""
     paths: set[Path] = set()
     configured = (os.getenv("ALBAYAN_DB_PATH") or "").strip()
     if configured:
         paths.add(Path(configured).expanduser().resolve())
-    database_url = (os.getenv("DATABASE_URL") or "").strip()
+    database_url = (os.getenv("DATABASE_URL") or os.getenv("ALBAYAN_DATABASE_URL") or "").strip()
     if database_url.startswith("sqlite"):
-        parsed = urlsplit(database_url)
-        raw = unquote(parsed.path or "")
-        if raw:
+        # make_url keeps a relative file relative (sqlite:///live.db is ./live.db, not /live.db).
+        try:
+            raw = make_url(database_url).database or ""
+        except Exception:
+            raw = ""  # a URL the server cannot open either
+        if raw and raw != ":memory:":
             paths.add(Path(raw).expanduser().resolve())
+    elif not database_url and not any(os.getenv(name) is not None for name in DISCRETE_DB_SETTINGS):
+        paths.add((ROOT / "server" / "data" / "albayan.db").resolve())  # the server's default file
     return paths
+
+
+def same_file(path: Path, other: Path) -> bool:
+    """Also true for a hard link or a case-only spelling of the same file."""
+    try:
+        return path.resolve() == other.resolve() or (path.exists() and other.exists() and os.path.samefile(path, other))
+    except OSError:
+        return False
 
 
 def main() -> int:
@@ -59,7 +76,7 @@ def main() -> int:
     target = Path(os.path.abspath(args.output.expanduser()))
     if not source.is_file():
         parser.error(f"Backup file does not exist: {source}")
-    if source == target:
+    if same_file(source, target):  # target stays unresolved for the symlink check below
         parser.error("Input and output must be different files")
     if target.is_symlink():
         parser.error("Output cannot be a symbolic link")
@@ -67,7 +84,7 @@ def main() -> int:
         parser.error("Output must be a regular file")
     if target.exists() and not args.force:
         parser.error("Output already exists; choose another path or add --force")
-    if target.resolve() in live_database_paths():
+    if any(same_file(target, live) for live in live_database_paths()):
         parser.error("Output cannot be the configured live database")
     raw_key = (os.getenv(args.key_env) or "").strip()
     if not raw_key:

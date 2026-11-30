@@ -113,6 +113,11 @@ def main(argv: list[str] | None = None) -> int:
 
     name, description = _target()
     print(f"Database: {description}", file=sys.stderr)  # stderr, so --report output stays plain JSON
+    if (args.apply or args.reverse is not None) and not name:
+        # libpq would pick PGDATABASE or the user's database, and "" would match the empty flag.
+        print("The database URL names no database; put its name in DATABASE_URL (or use the ALBAYAN_DB_* "
+              "settings); nothing was done.", file=sys.stderr)
+        return 2
     if (args.apply or args.reverse is not None) and args.confirm_database != name:
         print(f"Changing data needs --confirm-database {name} (the database above); nothing was done.", file=sys.stderr)
         return 2
