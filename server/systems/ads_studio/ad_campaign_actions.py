@@ -1602,7 +1602,7 @@ def create_ad_campaign_actions_router(
         # The picked post (T13, and its Meta read) is checked BEFORE main's process-wide media slot
         # (2 places) is taken: an Instagram read inside it would give other users' saves, submits
         # and approvals a 503. Inside the slot the strict validation then reads no Meta.
-        with source_post_checked_first(current), ctx["media_validation_slot"](user):
+        with source_post_checked_first(current) as post_account, ctx["media_validation_slot"](user):
             prepared = ctx["prepare_ad_campaign_fields"](
                 {k: v for k, v in current.items() if k != "durationDays"} if legacy else current, strict=True
             )
@@ -1684,6 +1684,9 @@ def create_ad_campaign_actions_router(
                             "reviewDecision": "",
                             "reviewReasonCode": "",
                             "lastSubmitOperationId": operation_id,
+                            # The Instagram account the picked post matched: approval re-checks
+                            # that it is still linked (server-only, never customer-written).
+                            "sourcePostAccountId": post_account or None,
                             "schemaVersion": BUDGET_SCHEMA_VERSION,
                             "totalBudgetMinorUSD": total,
                             "legacyRules": legacy,

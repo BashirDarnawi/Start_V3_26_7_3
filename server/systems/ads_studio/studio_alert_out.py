@@ -17,7 +17,9 @@ message text (§7.5). Its ``text`` field (the one line a chat webhook shows, P0-
   cooldown never hides the second stop request of the day, while the same key is sent once per
   process within ``DEDUPE_HOURS``. The POST runs on its own thread: a request never waits for the
   webhook. ``wait=`` lets a caller that is itself on a background thread wait (bounded) for the
-  webhook's answer; it returns True only when the endpoint accepted the alert.
+  webhook's answer; it returns True only when the endpoint accepted the alert. ``on_done`` runs on
+  the send's thread with the webhook's answer, also when it comes after the wait ended (slow DNS
+  or endpoint: urllib's 10 s timeout bounds each socket step, not the whole POST).
 * ``send_pending(now)``: the pass the background threads run: the operations worker calls it every
   300 s through ``operations_watch`` (the studio jobs loop may call it too: it is idempotent). One
   notification per open stop request, deduplicated on the ``studioStopRequests`` row: it is stamped
@@ -26,17 +28,19 @@ message text (§7.5). Its ``text`` field (the one line a chat webhook shows, P0-
   (``studioAlerts.channelSentAt``, the same way): stop_request_overdue, meta_connection_down,
   meta_token_expiring, integrity_violation, studio_funds_low, studio_account_inactive and
   studio_funds_unreadable (§7.4). At most ``SENDS_PER_PASS`` sends per pass; a send the webhook
-  refused is tried again on a later pass (a refused send starts no cooldown in the sender).
+  refused is tried again on a later pass (a refused send starts no cooldown in the sender). The send
+  itself stamps the row once accepted, so a late acceptance is stamped too; a row whose send is
+  still in flight is passed over without using one of the sends.
 * ``report_heartbeat(beat)``: the operations worker's watch of the studio jobs loop, which cannot
   report its own death (§7.4). ``beat`` is studio_jobs.jobs_heartbeat(): while the loop is switched
   on and late (no tick for 5 minutes) one notification goes out per stale episode (keyed by the last
   tick time; a loop that never ticked is reported once that lasted 5 minutes; a reminder every
   ``HEARTBEAT_REMIND_HOURS``), and a ``jobs_heartbeat_late`` studio alert is raised for the admin
   list (best effort: the database may be the very problem). The watch waits for the webhook's
-  answer (it runs on the worker's own thread) and stamps the episode as reported only once the
-  webhook accepted it: a refused or timed-out POST is tried again at the next watch (300 s), never
-  six hours later. While the channel is not configured the episode is stamped all the same, so the
-  admin-list alert is raised once per reminder period, not every watch.
+  answer (it runs on the worker's own thread); a POST the webhook refused (even after the wait)
+  forgets the episode, so it is tried again at the next watch (300 s), never six hours later. While
+  the channel is not configured the episode is stamped all the same, so the admin-list alert is
+  raised once per reminder period, not every watch.
 * ``POST /api/studio/admin/alert-channel/test`` (admin, from the Albayan site itself, one press per
   10 minutes for the whole channel, audited ``alert_channel_test``): sends one test notification
   and waits up to ``TEST_WAIT_SECONDS`` for the webhook's answer (the one place a request waits:
@@ -73,7 +77,7 @@ CHANNEL_ALERT_KINDS = frozenset({
 })
 HEARTBEAT_ALERT = "jobs_heartbeat_late"
 SENDS_PER_PASS = 5
-SEND_WAIT_SECONDS = 15.0  # above the sender's own 10-second timeout: the answer is known when the wait ends
+SEND_WAIT_SECONDS = 15.0  # the sender's 10 s timeout is per socket step: an answer may still come later (on_done)
 TEST_WAIT_SECONDS = 15.0
 DEDUPE_HOURS = 24
 HEARTBEAT_REMIND_HOURS = 6
@@ -141,13 +145,15 @@ def notify_staff(
     *,
     severity: str = "high",
     wait: float | None = None,
+    on_done: Callable[[bool], Any] | None = None,
 ) -> bool:
     """Send one staff notification through operations._send_alert (see the module docstring).
 
     Returns False at once when the channel is not configured or this process already sent this
     kind and key within ``DEDUPE_HOURS``; otherwise True once the send is queued, or, with ``wait``
-    (seconds), True only when the webhook accepted it within that time. The texts are cut to one
-    line each; the caller passes references, never personal data.
+    (seconds), True only when the webhook accepted it within that time. ``on_done(accepted)`` runs
+    on the send's thread once the webhook answered, before a waiting caller is told. The texts are
+    cut to one line each; the caller passes references, never personal data.
     """
     if not _KIND_RE.fullmatch(str(kind or "")):
         raise ValueError(f"bad staff alert kind {kind!r}")
@@ -168,13 +174,19 @@ def notify_staff(
 
     def deliver() -> None:
         try:
-            box["sent"] = bool(operations._send_alert(payload_kind, severity, title_en, details, line=line))
+            sent = bool(operations._send_alert(payload_kind, severity, title_en, details, line=line))
         except Exception as error:  # the sender never raises, but a queued send must never kill its thread
             print(f"[albayan] Studio staff alert failed ({type(error).__name__}).")
-            box["sent"] = False
-        if box["sent"] is False:
+            sent = False
+        if not sent:
             with _LOCK:
                 _SENT.pop(payload_kind, None)  # a refused send may be tried again (the sender forgot it too)
+        if on_done is not None:
+            try:
+                on_done(sent)
+            except Exception as error:
+                print(f"[albayan] Studio staff alert follow-up failed ({type(error).__name__}).")
+        box["sent"] = sent
 
     thread = threading.Thread(target=deliver, name="albayan-studio-alert", daemon=True)
     thread.start()
@@ -185,6 +197,17 @@ def notify_staff(
 
 
 # ------------------------------------------------------------------ pending notifications
+
+def _in_flight(kind: str, dedupe_key: str) -> bool:
+    """This process is sending (or already sent) this kind and key: notify_staff would refuse it."""
+    key = _line(dedupe_key, KEY_MAX_CHARS)
+    with _LOCK:
+        return (f"{kind}:{key}" if key else kind) in _SENT
+
+
+def _stamp_when_accepted(row_type: str, row_id: str, at: str) -> Callable[[bool], Any]:
+    return lambda accepted: accepted and _stamp_sent(row_type, row_id, at)
+
 
 def _studio_ref(conn: Any, campaign_id: str) -> str:
     if not campaign_id:
@@ -270,22 +293,26 @@ def send_pending(now: datetime | None = None) -> dict[str, Any]:
     budget = SENDS_PER_PASS
     at = _iso(now)
     for row_id, data in stops:
+        note = stop_request_notification(data, "")
+        if _in_flight(note["kind"], note["dedupeKey"]):
+            continue  # its send stamps the row once the webhook accepts it
         if budget <= 0:
             out["skipped"] += 1
             continue
         budget -= 1
         with db_conn() as conn:
-            ref = _studio_ref(conn, str(data.get("campaignId") or ""))
-        note = stop_request_notification(data, ref)
-        if notify_staff(note["kind"], note["titleEn"], note["titleAr"], note["body"], note["dedupeKey"], wait=SEND_WAIT_SECONDS):
-            _stamp_sent(STOP_TYPE, row_id, at)
+            note = stop_request_notification(data, _studio_ref(conn, str(data.get("campaignId") or "")))
+        if notify_staff(note["kind"], note["titleEn"], note["titleAr"], note["body"], note["dedupeKey"],
+                        wait=SEND_WAIT_SECONDS, on_done=_stamp_when_accepted(STOP_TYPE, row_id, at)):
             out["stopRequests"].append(note["dedupeKey"])
     for row_id, data in alerts:
+        kind = str(data.get("kind") or "")
+        if _in_flight(kind, row_id):
+            continue
         if budget <= 0:
             out["skipped"] += 1
             continue
         budget -= 1
-        kind = str(data.get("kind") or "")
         labels = ALERT_LABELS.get(kind) or {"en": kind, "ar": kind}
         ref = ""
         if str(data.get("relatedType") or "") == AD_CAMPAIGN_COLLECTION:
@@ -295,9 +322,8 @@ def send_pending(now: datetime | None = None) -> dict[str, Any]:
             ref = _line(data.get("relatedId"), 40)
         parts = [f"count {int(data.get('count') or 0)}", ref, f"day {_line(data.get('day'), 10)}"]
         sent = notify_staff(kind, labels["en"], labels["ar"], " · ".join(part for part in parts if part), row_id,
-                            wait=SEND_WAIT_SECONDS)
+                            wait=SEND_WAIT_SECONDS, on_done=_stamp_when_accepted(ALERTS_TYPE, row_id, at))
         if sent:
-            _stamp_sent(ALERTS_TYPE, row_id, at)
             out["alerts"].append(row_id)
     return out
 
@@ -337,17 +363,20 @@ def report_heartbeat(beat: Any, now: datetime | None = None) -> bool:
     except Exception as error:  # the database may be the very problem: the channel still hears about it
         print(f"[albayan] Studio heartbeat alert row not written ({type(error).__name__}).")
     bucket = int(clock // (HEARTBEAT_REMIND_HOURS * 3600))
-    sent = notify_staff(
+
+    def forget_if_refused(accepted: bool) -> None:
+        # Refused (the sender forgot the key too), within the wait or after it: forget the episode, so the
+        # next watch sends again. A late acceptance keeps it reported. ``neverSince`` stays: the
+        # never-ticked grace does not start over.
+        if not accepted:
+            with _LOCK:
+                if _HEARTBEAT["key"] == key:
+                    _HEARTBEAT.update({"key": None, "at": 0.0})
+
+    return notify_staff(
         HEARTBEAT_ALERT, "Albayan Studio jobs loop is late", "حلقة مهام استوديو البيان متأخرة", body,
-        f"{key}:{bucket}", severity="critical", wait=SEND_WAIT_SECONDS,
+        f"{key}:{bucket}", severity="critical", wait=SEND_WAIT_SECONDS, on_done=forget_if_refused,
     )
-    if not sent and channel_configured():
-        # The webhook refused or timed out (the sender forgot the key too): forget the episode, so the
-        # next watch sends again. ``neverSince`` stays: the never-ticked grace does not start over.
-        with _LOCK:
-            if _HEARTBEAT["key"] == key:
-                _HEARTBEAT.update({"key": None, "at": 0.0})
-    return sent
 
 
 def operations_watch(beat: Any, now: datetime | None = None) -> dict[str, Any]:

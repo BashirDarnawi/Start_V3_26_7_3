@@ -45,7 +45,8 @@ in strict mode, i.e. at submit and again at approval):
   linked Instagram account (Meta busy or paused: 503 with Retry-After; another page's token is
   tried only when this one cannot see the media, at most MAX_IG_ACCOUNTS_CHECKED). At approval
   (the request is Submitted) Meta is not asked again: the post was checked at submit, so only the
-  link to the account is re-checked.
+  link to the account is re-checked (the Instagram account it matched, kept by the submit as
+  ``sourcePostAccountId``; a row sent before that field: any linked Instagram account).
 * Submit checks the post FIRST (source_post_checked_first), before it takes one of main's two
   process-wide media validation places, and runs its strict validation inside that place with Meta
   reads off: an Instagram read never holds a place, so no other user's save, submit or approval
@@ -364,21 +365,29 @@ def _meta_busy(retry_after: int) -> NoReturn:
     )
 
 
-def verify_source_post(owner_id: str, platform: str, post_id: str, *, may_read_meta: bool) -> None:
-    """Raise T13 unless the post is from one of the owner's linked pages (see the module docstring)."""
+def verify_source_post(owner_id: str, platform: str, post_id: str, *, may_read_meta: bool,
+                       submitted_account: str = "") -> str:
+    """Raise T13 unless the post is from one of the owner's linked pages (see the module docstring).
+    Returns the Instagram account the post matched ("" for Facebook, or when not known).
+    ``submitted_account`` (approval): the account it matched at submit, which must still be linked."""
     groups = owner_page_groups(owner_id)
     if platform == "fb":
         page_id = post_id.split("_", 1)[0]
         if any(group["fbRowId"] and group["metaPageId"] == page_id for group in groups):
-            return
+            return ""
         _not_from_linked_page()
     accounts = [group for group in groups if group["igRowId"] and group["igUserId"]]
     if not accounts:
         _not_from_linked_page()
-    if any(_kept_list_has(("ig", group["igUserId"]), post_id) for group in accounts):
-        return
+    if submitted_account:
+        if any(group["igUserId"] == submitted_account for group in accounts):
+            return submitted_account
+        _not_from_linked_page()  # the post's own account was unlinked since submit
+    for group in accounts:
+        if _kept_list_has(("ig", group["igUserId"]), post_id):
+            return group["igUserId"]
     if not may_read_meta or not _META_READS_ALLOWED.get():
-        return  # approval: checked at submit; inside submit's media slot: checked just before it
+        return ""  # approval of a row sent before sourcePostAccountId; inside submit's media slot: checked just before it
     if not _meta.load_meta_ads_config().configured:
         _not_from_linked_page(" (Albayan's Meta connection is not set up, so the post cannot be checked; paste the post link instead)")
     checked = accounts[:MAX_IG_ACCOUNTS_CHECKED]
@@ -397,24 +406,26 @@ def verify_source_post(owner_id: str, platform: str, post_id: str, *, may_read_m
             continue  # this page's token cannot see the media (another account's, or deleted)
         if media["ownerId"]:
             if media["ownerId"] in linked:
-                return
+                return str(media["ownerId"])
             break  # Meta named its owner: an account the customer has not linked
     _not_from_linked_page()
 
 
 @contextmanager
-def source_post_checked_first(stored: dict[str, Any]) -> Iterator[None]:
+def source_post_checked_first(stored: dict[str, Any]) -> Iterator[str]:
     """Submit: check the stored request's picked post (T13, with its one Meta read when needed)
     NOW, before the caller takes main's process-wide media validation slot, then run the block
     (the strict validation, inside the slot) with Meta reads off. A post id or platform of the
-    wrong shape is left to that validation, which refuses it with its own message."""
+    wrong shape is left to that validation, which refuses it with its own message. Yields the
+    Instagram account the post matched (the submit stores it as ``sourcePostAccountId``)."""
     post_id = str(stored.get("sourcePostId") or "")
     platform = str(stored.get("sourcePostPlatform") or "")
+    account = ""
     if post_id and platform in SOURCE_POST_PLATFORMS and is_source_post_id(post_id, platform):
-        verify_source_post(str(stored.get("createdBy") or ""), platform, post_id, may_read_meta=True)
+        account = verify_source_post(str(stored.get("createdBy") or ""), platform, post_id, may_read_meta=True)
     token = _META_READS_ALLOWED.set(False)
     try:
-        yield
+        yield account
     finally:
         _META_READS_ALLOWED.reset(token)
 
@@ -432,7 +443,8 @@ def enforce_source_post_rules(clean: dict[str, Any], raw_data: dict[str, Any]) -
         if platform not in SOURCE_POST_PLATFORMS or not is_source_post_id(post_id, platform):
             raise HTTPException(status_code=400, detail="sourcePostPlatform (fb or ig) must match sourcePostId before submission")
         at_submit = str(raw_data.get("status") or "Draft") != "Submitted"
-        verify_source_post(str(raw_data.get("createdBy") or ""), platform, post_id, may_read_meta=at_submit)
+        verify_source_post(str(raw_data.get("createdBy") or ""), platform, post_id, may_read_meta=at_submit,
+                           submitted_account="" if at_submit else str(raw_data.get("sourcePostAccountId") or ""))
     boost = str(clean.get("boostType") or "")
     if boost == "boost_post":
         if not (post_id or str(clean.get("sourcePostRef") or "").strip()):
