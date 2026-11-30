@@ -536,7 +536,34 @@ async function refreshServerAuditLogs({ force = false, older = false } = {}) {
   }
 }
 
-// Get permission summary for display
+// A name the Permissions Manager offers (= the server's PERMISSION_ALLOWLIST). Maps saved before July 2026
+// can still hold retired ones (settings.backup/restore/clearData, auditLogs.backup): /api/users returns them
+// raw, the server ignores them when it checks access and refuses them in a save ("Unknown permission").
+function isKnownPermission(module, action) {
+  const has = Object.prototype.hasOwnProperty;
+  return has.call(PERMISSION_MODULES, module) && has.call(PERMISSION_MODULES[module].permissions, action);
+}
+
+// A copy of a stored map with only the offered names: what a save sends, so a retired name kept on an
+// old row no longer gets the whole map refused. The expected (base) map stays the stored one.
+function knownPermissionsOnly(permissions) {
+  const out = {};
+  for (const [module, list] of Object.entries(permissions && typeof permissions === 'object' ? permissions : {})) {
+    if (Array.isArray(list) && Object.prototype.hasOwnProperty.call(PERMISSION_MODULES, module)) {
+      out[module] = list.filter(action => isKnownPermission(module, action));
+    }
+  }
+  return out;
+}
+
+// How many of a module's boxes a stored map ticks: each name once, retired names never.
+function grantedPermissionCount(permissions, module) {
+  const list = permissions && Array.isArray(permissions[module]) ? permissions[module] : [];
+  return new Set(list.filter(action => isKnownPermission(module, action))).size;
+}
+
+// Get permission summary for display: granted/total counts boxes that can be ticked (a stored retired
+// name made it read 11/98 with 7 boxes ticked).
 function getPermissionSummary(permissions) {
   let total = 0;
   let granted = 0;
@@ -544,9 +571,7 @@ function getPermissionSummary(permissions) {
   Object.entries(PERMISSION_MODULES).forEach(([module, config]) => {
     const modulePerms = Object.keys(config.permissions).length;
     total += modulePerms;
-    if (permissions[module]) {
-      granted += permissions[module].length;
-    }
+    granted += grantedPermissionCount(permissions, module);
   });
   
   return { total, granted, percentage: Math.round((granted / total) * 100) };

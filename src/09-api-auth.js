@@ -978,6 +978,7 @@ const _serverUserUpdate = {
   timers: new Map(),
   pending: new Map(),
   waiters: new Map(),
+  sent: new Map(),  // uid -> number of the newest batch sent: an older batch's reply never repaints the row
   debounceMs: 700
 };
 
@@ -1002,15 +1003,22 @@ function scheduleServerUserUpdate(userId, updates, { quiet = false, base } = {})
     _serverUserUpdate.timers.delete(uid);
     const payload = _serverUserUpdate.pending.get(uid);
     _serverUserUpdate.pending.delete(uid);
-    const settle = (ok) => {
-      (_serverUserUpdate.waiters.get(uid) || []).forEach(resolve => resolve(ok));
-      _serverUserUpdate.waiters.delete(uid);
-    };
+    // This batch answers its own callers only: a batch queued while this PATCH is in flight waits for its
+    // own (Clear All said "Cleared" when an earlier toggle landed, before the clear was even sent).
+    const waiters = _serverUserUpdate.waiters.get(uid) || [];
+    _serverUserUpdate.waiters.delete(uid);
+    const settle = (ok) => waiters.forEach(resolve => resolve(ok));
     if (!payload || Object.keys(payload).length === 0) { settle(true); return; }
+    const batch = (_serverUserUpdate.sent.get(uid) || 0) + 1;
+    _serverUserUpdate.sent.set(uid, batch);
 
     try {
       const updatedUser = await apiUpdateUser(uid, payload);
-      const idx = Array.isArray(state.users) ? state.users.findIndex(u => u && String(u.id) === uid) : -1;
+      // A newer batch for this user is queued or already sent: the row holds edits this reply predates.
+      // Painting it reverted them, the next toggle rebuilt the map without them and the server took it
+      // (its base matched), so a grant or revoke was lost unseen. The newest batch's reply repaints.
+      const newer = _serverUserUpdate.pending.has(uid) || _serverUserUpdate.sent.get(uid) !== batch;
+      const idx = !newer && Array.isArray(state.users) ? state.users.findIndex(u => u && String(u.id) === uid) : -1;
       if (idx !== -1 && updatedUser) {
         state.users[idx] = { ...state.users[idx], ...updatedUser, _lastModified: Date.now(), _deleted: false };
         if (String(state.currentUser?.id || '') === uid) state.currentUser = state.users[idx];
@@ -1022,10 +1030,12 @@ function scheduleServerUserUpdate(userId, updates, { quiet = false, base } = {})
       // Reload users on the next tick: the grid shows a refused grant.
       try { if (typeof _serverLiveSync !== 'undefined') _serverLiveSync.lastUsersSyncAt = 0; } catch (_) {}
       if (isVersionConflict409(e)) {
-        // Show the server's copy; a change queued on the same stale screen goes too.
+        // Show the server's copy; a change queued on the same stale screen goes too (its callers hear false).
         clearTimeout(_serverUserUpdate.timers.get(uid));
         _serverUserUpdate.timers.delete(uid);
         _serverUserUpdate.pending.delete(uid);
+        (_serverUserUpdate.waiters.get(uid) || []).forEach(resolve => resolve(false));
+        _serverUserUpdate.waiters.delete(uid);
         invalidateUsersListCache();
         try {
           const fresh = (await apiListUsersForUi()).find(u => u && String(u.id) === uid);

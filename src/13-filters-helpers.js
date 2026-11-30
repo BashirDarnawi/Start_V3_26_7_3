@@ -2114,7 +2114,7 @@ function showPermissionsModal(userId) {
           ${Object.entries(PERMISSION_MODULES).map(([moduleKey, moduleConfig]) => {
             const modulePerms = userPermissions[moduleKey] || [];
             const modulePermCount = Object.keys(moduleConfig.permissions).length;
-            const moduleGranted = modulePerms.length;
+            const moduleGranted = grantedPermissionCount(userPermissions, moduleKey);  // ticks, never a retired name
             const allSelected = moduleGranted === modulePermCount;
             
             return `
@@ -2212,9 +2212,8 @@ function refreshPermissionsModalUi(userId, moduleKey = null) {
   const updateModule = (mk) => {
     const cfg = PERMISSION_MODULES[mk];
     if (!cfg) return;
-    const modulePerms = perms[mk] || [];
     const modulePermCount = Object.keys(cfg.permissions).length;
-    const moduleGranted = modulePerms.length;
+    const moduleGranted = grantedPermissionCount(perms, mk);
     const allSelected = moduleGranted === modulePermCount;
 
     const countEl = modal.querySelector(`#perm-module-count-${mk}`);
@@ -2257,6 +2256,7 @@ function _targetOutranksEditor(user, reset) {
   const driver = isDeliveryRole(user?.role);
   for (const [mk, list] of Object.entries(user?.permissions || {})) {
     for (const pk of (Array.isArray(list) ? list : [])) {
+      if (!isKnownPermission(mk, pk)) continue;  // a retired name is no power (the server's _load_permissions drops it)
       if (driver && mk === 'deliveries' && (pk === 'viewOwn' || pk === 'complete')) continue;
       if (driver && reset && (_DRIVER_TEMPLATE_GRANTS[mk] || []).includes(pk)) continue;
       const base = String(pk).endsWith('Own') ? String(pk).slice(0, -3) : String(pk);
@@ -2294,9 +2294,11 @@ function togglePermission(userId, moduleKey, permKey, enabled) {
   const user = state.users.find(u => u.id === userId);
   if (!user) return;
 
-  const list = (Array.isArray(user.permissions?.[moduleKey]) ? user.permissions[moduleKey] : []).filter(p => p !== permKey);
+  // The whole map is sent: a retired name on an old row (settings.backup...) got every toggle refused.
+  const current = knownPermissionsOnly(user.permissions);
+  const list = (current[moduleKey] || []).filter(p => p !== permKey);
   if (enabled) list.push(permKey);
-  const next = { ...(user.permissions || {}), [moduleKey]: list };
+  const next = { ...current, [moduleKey]: list };
   const unheld = _unheldGrant(next);
   if (unheld) { _denyUnheldGrant(unheld, userId); return; }
   const base = user.permissions || {};  // what this screen showed: a stale one gets 409, not a silent re-grant
@@ -2330,7 +2332,7 @@ function toggleModulePermissions(userId, moduleKey, enableAll) {
   const moduleConfig = PERMISSION_MODULES[moduleKey];
   if (!moduleConfig) return;
 
-  const next = { ...(user.permissions || {}), [moduleKey]: enableAll ? Object.keys(moduleConfig.permissions) : [] };
+  const next = { ...knownPermissionsOnly(user.permissions), [moduleKey]: enableAll ? Object.keys(moduleConfig.permissions) : [] };
   const unheld = _unheldGrant(next);
   if (unheld) { _denyUnheldGrant(unheld, userId); return; }
   const base = user.permissions || {};

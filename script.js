@@ -3805,7 +3805,34 @@ async function refreshServerAuditLogs({ force = false, older = false } = {}) {
   }
 }
 
-// Get permission summary for display
+// A name the Permissions Manager offers (= the server's PERMISSION_ALLOWLIST). Maps saved before July 2026
+// can still hold retired ones (settings.backup/restore/clearData, auditLogs.backup): /api/users returns them
+// raw, the server ignores them when it checks access and refuses them in a save ("Unknown permission").
+function isKnownPermission(module, action) {
+  const has = Object.prototype.hasOwnProperty;
+  return has.call(PERMISSION_MODULES, module) && has.call(PERMISSION_MODULES[module].permissions, action);
+}
+
+// A copy of a stored map with only the offered names: what a save sends, so a retired name kept on an
+// old row no longer gets the whole map refused. The expected (base) map stays the stored one.
+function knownPermissionsOnly(permissions) {
+  const out = {};
+  for (const [module, list] of Object.entries(permissions && typeof permissions === 'object' ? permissions : {})) {
+    if (Array.isArray(list) && Object.prototype.hasOwnProperty.call(PERMISSION_MODULES, module)) {
+      out[module] = list.filter(action => isKnownPermission(module, action));
+    }
+  }
+  return out;
+}
+
+// How many of a module's boxes a stored map ticks: each name once, retired names never.
+function grantedPermissionCount(permissions, module) {
+  const list = permissions && Array.isArray(permissions[module]) ? permissions[module] : [];
+  return new Set(list.filter(action => isKnownPermission(module, action))).size;
+}
+
+// Get permission summary for display: granted/total counts boxes that can be ticked (a stored retired
+// name made it read 11/98 with 7 boxes ticked).
 function getPermissionSummary(permissions) {
   let total = 0;
   let granted = 0;
@@ -3813,9 +3840,7 @@ function getPermissionSummary(permissions) {
   Object.entries(PERMISSION_MODULES).forEach(([module, config]) => {
     const modulePerms = Object.keys(config.permissions).length;
     total += modulePerms;
-    if (permissions[module]) {
-      granted += permissions[module].length;
-    }
+    granted += grantedPermissionCount(permissions, module);
   });
   
   return { total, granted, percentage: Math.round((granted / total) * 100) };
@@ -10216,6 +10241,7 @@ const _serverUserUpdate = {
   timers: new Map(),
   pending: new Map(),
   waiters: new Map(),
+  sent: new Map(),  // uid -> number of the newest batch sent: an older batch's reply never repaints the row
   debounceMs: 700
 };
 
@@ -10240,15 +10266,22 @@ function scheduleServerUserUpdate(userId, updates, { quiet = false, base } = {})
     _serverUserUpdate.timers.delete(uid);
     const payload = _serverUserUpdate.pending.get(uid);
     _serverUserUpdate.pending.delete(uid);
-    const settle = (ok) => {
-      (_serverUserUpdate.waiters.get(uid) || []).forEach(resolve => resolve(ok));
-      _serverUserUpdate.waiters.delete(uid);
-    };
+    // This batch answers its own callers only: a batch queued while this PATCH is in flight waits for its
+    // own (Clear All said "Cleared" when an earlier toggle landed, before the clear was even sent).
+    const waiters = _serverUserUpdate.waiters.get(uid) || [];
+    _serverUserUpdate.waiters.delete(uid);
+    const settle = (ok) => waiters.forEach(resolve => resolve(ok));
     if (!payload || Object.keys(payload).length === 0) { settle(true); return; }
+    const batch = (_serverUserUpdate.sent.get(uid) || 0) + 1;
+    _serverUserUpdate.sent.set(uid, batch);
 
     try {
       const updatedUser = await apiUpdateUser(uid, payload);
-      const idx = Array.isArray(state.users) ? state.users.findIndex(u => u && String(u.id) === uid) : -1;
+      // A newer batch for this user is queued or already sent: the row holds edits this reply predates.
+      // Painting it reverted them, the next toggle rebuilt the map without them and the server took it
+      // (its base matched), so a grant or revoke was lost unseen. The newest batch's reply repaints.
+      const newer = _serverUserUpdate.pending.has(uid) || _serverUserUpdate.sent.get(uid) !== batch;
+      const idx = !newer && Array.isArray(state.users) ? state.users.findIndex(u => u && String(u.id) === uid) : -1;
       if (idx !== -1 && updatedUser) {
         state.users[idx] = { ...state.users[idx], ...updatedUser, _lastModified: Date.now(), _deleted: false };
         if (String(state.currentUser?.id || '') === uid) state.currentUser = state.users[idx];
@@ -10260,10 +10293,12 @@ function scheduleServerUserUpdate(userId, updates, { quiet = false, base } = {})
       // Reload users on the next tick: the grid shows a refused grant.
       try { if (typeof _serverLiveSync !== 'undefined') _serverLiveSync.lastUsersSyncAt = 0; } catch (_) {}
       if (isVersionConflict409(e)) {
-        // Show the server's copy; a change queued on the same stale screen goes too.
+        // Show the server's copy; a change queued on the same stale screen goes too (its callers hear false).
         clearTimeout(_serverUserUpdate.timers.get(uid));
         _serverUserUpdate.timers.delete(uid);
         _serverUserUpdate.pending.delete(uid);
+        (_serverUserUpdate.waiters.get(uid) || []).forEach(resolve => resolve(false));
+        _serverUserUpdate.waiters.delete(uid);
         invalidateUsersListCache();
         try {
           const fresh = (await apiListUsersForUi()).find(u => u && String(u.id) === uid);
@@ -26445,7 +26480,7 @@ function showPermissionsModal(userId) {
           ${Object.entries(PERMISSION_MODULES).map(([moduleKey, moduleConfig]) => {
             const modulePerms = userPermissions[moduleKey] || [];
             const modulePermCount = Object.keys(moduleConfig.permissions).length;
-            const moduleGranted = modulePerms.length;
+            const moduleGranted = grantedPermissionCount(userPermissions, moduleKey);  // ticks, never a retired name
             const allSelected = moduleGranted === modulePermCount;
             
             return `
@@ -26543,9 +26578,8 @@ function refreshPermissionsModalUi(userId, moduleKey = null) {
   const updateModule = (mk) => {
     const cfg = PERMISSION_MODULES[mk];
     if (!cfg) return;
-    const modulePerms = perms[mk] || [];
     const modulePermCount = Object.keys(cfg.permissions).length;
-    const moduleGranted = modulePerms.length;
+    const moduleGranted = grantedPermissionCount(perms, mk);
     const allSelected = moduleGranted === modulePermCount;
 
     const countEl = modal.querySelector(`#perm-module-count-${mk}`);
@@ -26588,6 +26622,7 @@ function _targetOutranksEditor(user, reset) {
   const driver = isDeliveryRole(user?.role);
   for (const [mk, list] of Object.entries(user?.permissions || {})) {
     for (const pk of (Array.isArray(list) ? list : [])) {
+      if (!isKnownPermission(mk, pk)) continue;  // a retired name is no power (the server's _load_permissions drops it)
       if (driver && mk === 'deliveries' && (pk === 'viewOwn' || pk === 'complete')) continue;
       if (driver && reset && (_DRIVER_TEMPLATE_GRANTS[mk] || []).includes(pk)) continue;
       const base = String(pk).endsWith('Own') ? String(pk).slice(0, -3) : String(pk);
@@ -26625,9 +26660,11 @@ function togglePermission(userId, moduleKey, permKey, enabled) {
   const user = state.users.find(u => u.id === userId);
   if (!user) return;
 
-  const list = (Array.isArray(user.permissions?.[moduleKey]) ? user.permissions[moduleKey] : []).filter(p => p !== permKey);
+  // The whole map is sent: a retired name on an old row (settings.backup...) got every toggle refused.
+  const current = knownPermissionsOnly(user.permissions);
+  const list = (current[moduleKey] || []).filter(p => p !== permKey);
   if (enabled) list.push(permKey);
-  const next = { ...(user.permissions || {}), [moduleKey]: list };
+  const next = { ...current, [moduleKey]: list };
   const unheld = _unheldGrant(next);
   if (unheld) { _denyUnheldGrant(unheld, userId); return; }
   const base = user.permissions || {};  // what this screen showed: a stale one gets 409, not a silent re-grant
@@ -26661,7 +26698,7 @@ function toggleModulePermissions(userId, moduleKey, enableAll) {
   const moduleConfig = PERMISSION_MODULES[moduleKey];
   if (!moduleConfig) return;
 
-  const next = { ...(user.permissions || {}), [moduleKey]: enableAll ? Object.keys(moduleConfig.permissions) : [] };
+  const next = { ...knownPermissionsOnly(user.permissions), [moduleKey]: enableAll ? Object.keys(moduleConfig.permissions) : [] };
   const unheld = _unheldGrant(next);
   if (unheld) { _denyUnheldGrant(unheld, userId); return; }
   const base = user.permissions || {};
