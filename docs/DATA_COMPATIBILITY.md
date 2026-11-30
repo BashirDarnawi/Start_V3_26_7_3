@@ -29,6 +29,11 @@ No production records were accessed or changed to develop these improvements.
   supported legacy page-name placeholders. Saved uploads, real names and
   customer ownership are preserved; network access and permissions are still
   required to retrieve missing media.
+- An ad's next Meta sync clears a Meta end time stored as Meta's zero time
+  (1 Jan 1970, which means "no end date"). An imported draft still waiting for
+  completion that took 1 Jan 1970 as its end date gets end = start again, as
+  an import of an ad with no end stores it. Its start date and a completed
+  ad's dates are never changed.
 - Frontend normalization runs on supported older records before rendering,
   using the existing persistence compatibility rules rather than a second
   independent financial migration system.

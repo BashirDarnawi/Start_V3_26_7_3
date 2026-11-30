@@ -1993,8 +1993,10 @@ class MetaAdsClient:
             start_time = _clean_time(
                 adset.get("start_time") or campaign.get("start_time")
             )
-            end_time = _clean_time(
-                adset.get("end_time") or campaign.get("stop_time")
+            # Meta's zero time (1970) means "no end date" (_real_end_time). Each field is read on its
+            # own, so a zero ad set end never hides a real campaign stop time.
+            end_time = _real_end_time(adset.get("end_time")) or _real_end_time(
+                campaign.get("stop_time")
             )
             duration_days = _duration_days(start_time, end_time)
             total_budget, total_budget_kind = _planned_budget(
@@ -2988,7 +2990,8 @@ class MetaAdsClient:
         budget_remaining = _minor_units(adset.get("budget_remaining") or campaign.get("budget_remaining"))
         budget_source = "adset" if any(adset.get(key) not in (None, "") for key in ("daily_budget", "lifetime_budget")) else "campaign"
         start_time = _clean_time(adset.get("start_time") or campaign.get("start_time"))
-        end_time = _clean_time(adset.get("end_time") or campaign.get("stop_time"))
+        # As in list_ads: Meta's zero time is no end, and it never hides a real campaign stop time.
+        end_time = _real_end_time(adset.get("end_time")) or _real_end_time(campaign.get("stop_time"))
         duration_days = _duration_days(start_time, end_time)
         total_budget, total_budget_kind = _planned_budget(
             daily_budget, lifetime_budget, duration_days
@@ -3769,7 +3772,7 @@ def _imported_ad_dates(snapshot: dict[str, Any]) -> tuple[str, str, int]:
     # run before it was created.
     starts = [t for t in (_clean_time(snapshot.get("metaStartTime")), _clean_time(snapshot.get("metaAdCreatedTime"))) if t]
     start = max(starts) if starts else _iso_now()
-    end = _clean_time(snapshot.get("metaEndTime")) or start
+    end = _real_end_time(snapshot.get("metaEndTime")) or start  # Meta's zero time: no end, so end = start
     days = _duration_days(start, end)
     return start, end, days
 
@@ -5102,7 +5105,7 @@ def core_spend_drift_facts() -> dict[str, Any]:
         if confirmed_at is None:
             continue
         confirmed += 1
-        end = _drift_time(row.get("f_metaendtime"))
+        end = _drift_time(_real_end_time(row.get("f_metaendtime")))  # an older sync's zero time is no end
         if end is not None:
             gap = (confirmed_at - end).total_seconds() / 3600
             if gap < 0:
@@ -5649,7 +5652,7 @@ def _pending_meta_snapshot(
             row.get("totalBudgetMinor"), 0
         ),
         "metaStartTime": _clean_time(row.get("startTime")),
-        "metaEndTime": _clean_time(row.get("endTime")),
+        "metaEndTime": _real_end_time(row.get("endTime")),
         "metaDurationDays": _metric_int(row.get("durationDays")),
         "metaAdCreatedTime": _clean_time(row.get("createdTime")),
         "metaAdUpdatedTime": _clean_time(row.get("updatedTime")),
@@ -6079,6 +6082,9 @@ def apply_meta_snapshot(
             for schedule_key in ("metaStartTime", "metaEndTime"):
                 if schedule_unavailable and not merged.get(schedule_key) and data.get(schedule_key):
                     merged[schedule_key] = data[schedule_key]
+            if schedule_unavailable and merged.get("metaEndTime"):
+                # An older sync stored Meta's zero time (1970) as the end: it is no end, never put back as one.
+                merged["metaEndTime"] = _real_end_time(merged["metaEndTime"])
             # A degraded pass that could not read the ad set/campaign must not
             # wipe the known budget picture. The budget block is preserved as
             # a unit, and the remaining money is recomputed against the
@@ -6105,10 +6111,17 @@ def apply_meta_snapshot(
             # A draft imported before Meta's schedule was readable stored end = start (the slim list: the
             # import time). Until staff complete it, a healthy pass gives it Meta's real end; startDate
             # stays, since it fixes the ad's month (moving it could land in a closed one).
-            meta_end = _clean_time(snapshot.get("metaEndTime"))
-            if not schedule_unavailable and meta_end and str(data.get("metaImportState") or "") == "needs_completion":
-                data["endDate"] = meta_end
-                data["days"] = _duration_days(data.get("startDate"), meta_end)
+            meta_end = _real_end_time(snapshot.get("metaEndTime"))
+            if not schedule_unavailable and str(data.get("metaImportState") or "") == "needs_completion":
+                stored_end = data.get("endDate")
+                if meta_end:
+                    data["endDate"] = meta_end
+                    data["days"] = _duration_days(data.get("startDate"), meta_end)
+                elif _clean_time(stored_end) and not _real_end_time(stored_end) and _clean_time(data.get("startDate")):
+                    # Before Meta's zero time was read as no end, a draft took 1 Jan 1970 as its end date.
+                    # Meta still gives no end: back to what an import stores then (end = start, 0 days).
+                    data["endDate"] = data["startDate"]
+                    data["days"] = 0
             snapshot = merged
         if (
             data.get("metaImportSource") == "meta_ads"
