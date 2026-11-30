@@ -82,14 +82,15 @@ button.management-metric:hover { border-color: var(--ui-accent); background: var
 .management-plan-workspace details summary::before { content: '+'; margin-inline-end: 10px; font-size: 20px; }
 .management-plan-workspace details[open] summary::before { content: '−'; }
 .management-settings-layout { display: grid; grid-template-columns: 215px minmax(0, 1fr); gap: 25px; align-items: start; }
-.management-settings-nav { position: sticky; top: 24px; display: grid; gap: 7px; padding: 18px 10px; }
+/* Sticky and "Jump to" targets clear the sticky top bar (~69px from 901px), as .shell-panel-close does. */
+.management-settings-nav { position: sticky; top: 85px; display: grid; gap: 7px; padding: 18px 10px; }
 .management-settings-nav > .management-eyebrow { padding: 0 10px 8px; }
 .management-settings-nav button { display: flex; align-items: center; gap: 10px; padding: 12px; border: 1px solid transparent; border-radius: 12px; color: var(--ui-muted); font-size: 12px; font-weight: 650; text-align: start; }
 .management-settings-nav button:hover { color: var(--ui-accent); border-color: var(--ui-line); background: var(--ui-surface); }
 .management-settings-nav button span { flex: 1; }
 .management-settings-nav > p { margin: 12px 10px 0; color: var(--ui-muted); font-size: 11px; line-height: 1.7; }
 .management-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
-.management-settings-card { scroll-margin-block-start: 25px; }
+.management-settings-card { scroll-margin-block-start: 85px; }
 .management-settings-card:focus { outline: 2px solid var(--ui-accent); outline-offset: 4px; }
 .management-settings-card.settings-wide { grid-column: 1 / -1; }
 .management-settings-card h2 { gap: 9px; font-size: 16px; }
@@ -151,6 +152,12 @@ button.management-metric:hover { border-color: var(--ui-accent); background: var
    86 px for an amount ("10,150.00 LYD" needs 104). */
 @media (max-width: 767px) {
   .management-protection-stack { grid-template-columns: minmax(0, 1fr); }
+}
+/* 900px and below: the sticky phone header (68px, 52px landscape) sits under the safe area; at
+   exactly 900px the top bar is already gone, so the nav stops sticking there too. */
+@media (max-width: 900px) {
+  .management-settings-nav { position: static; }
+  .management-settings-card { scroll-margin-block-start: calc(84px + var(--app-safe-top, 0px)); }
 }
 @media (max-width: 899px) {
   .management-hero { flex-direction: column; gap: 18px; }
