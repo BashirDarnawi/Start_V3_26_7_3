@@ -478,6 +478,14 @@ function saveState() {
     delete toSave.tempReceiptPhotosDirty;
     // Runtime-only connectivity flag (first-visit health-probe result)
     delete toSave.serverProbeFailed;
+    // Session-only server caches (loadState() ignores them in older snapshots too). The audit trail's
+    // load time and completeness go with its rows, dropped below: a restored load time told a page
+    // reloaded within 15 s that its empty trail was fresh, and Audit Logs fetched nothing. The plan
+    // catalog is cached for one session (refreshSubscriptionPlans): saved here, later sessions never
+    // asked again, and the hub price pills and the Studio "Plan price" top-up kept an old price.
+    delete toSave.serverLogsLoadedAt;
+    delete toSave.serverLogsComplete;
+    delete toSave.subscriptionPlans;
 
     delete toSave.serverLogs;  // server-owned, refetched (04-permissions); 14 ms + 360 KB per save otherwise
     // Sanitize before persistence (defense-in-depth)
@@ -582,6 +590,11 @@ function loadState() {
       // Do not merge large collections from localStorage into runtime state (they belong in IndexedDB)
       for (const key of PERSISTED_COLLECTIONS) delete sanitizedData[key];
       
+      // Session-only server caches saveState() leaves out; snapshots older builds saved still hold them.
+      delete sanitizedData.serverLogsLoadedAt;
+      delete sanitizedData.serverLogsComplete;
+      delete sanitizedData.subscriptionPlans;
+
       // Merge saved state but keep runtime-only properties
       Object.assign(state, sanitizedData, {
         isMobileMenuOpen: false,
@@ -1045,8 +1058,11 @@ function migrateOldDataFormats({ records = state, collections = ['receipts', 'ad
           if (usd > 0) return usd;
           const lyd = positiveSavedNumber(ad.dueAmountToUseLYD);
           const rate = positiveSavedNumber(ad.exchangeRate);
-          // Today's workspace rate cannot establish an old ad's USD debt.
-          return lyd > 0 && rate > 0 ? lyd / rate : 0;
+          // Today's workspace rate cannot establish an old ad's USD debt. Nor can the 0.001 the server
+          // stores for a rate of 0, or the "1" old builds saved for an unknown rate: 500 LYD became a
+          // $500,000 row, and once a row exists no reader looks at the guarded mirror again. Same rule
+          // as _localLegacyDueMinor and the server's _financial_ad_due_usage; the ad stays rowless.
+          return lyd > 0 && rate > 0.001 && rate !== 1 ? lyd / rate : 0;
         })();
         if (ad.linkedDeliveryReceiptId && getAdPaymentState(ad) !== 'paid' && legacyDueUSD > 0) {
           ad.dueAllocations.push({

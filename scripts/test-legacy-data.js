@@ -91,7 +91,8 @@ async function main() {
     assert.equal(f.sandbox.normalizeLegacyCollectionRecords('ads', [{ id: 'a1', receiptAllocations: [] }]), true);
   });
 
-  for (const rate of [undefined, null, '', ' ', 'unknown', '9.7bad', 0, -5, Infinity, true, {}]) {
+  // 0.001 is how the server stores a rate of 0; 1 is what old builds saved for an unknown rate.
+  for (const rate of [undefined, null, '', ' ', 'unknown', '9.7bad', 0, -5, Infinity, true, {}, 0.001, 1]) {
     await test(`unknown legacy rate ${String(rate)} never becomes today's rate or invented USD debt`, () => {
       const f = fixture();
       f.state.defaultExchangeRate = 99;
