@@ -97,7 +97,11 @@
 .studio-v2-nav-icon { width: 22px; height: 22px; flex-shrink: 0; }
 .studio-v2-nav-item[aria-current="page"] { background: var(--ui-accent-soft); color: var(--ui-accent); }
 .studio-v2-nav.is-staff .studio-v2-nav-item { font-size: 10.5px; }
-body.keyboard-open .studio-v2-nav { display: none !important; }
+/* The bar makes way for a phone's keyboard, and only the bar (<= 900px): body.keyboard-open comes with any focused field
+   on every device (src/17-init.js). From 901px the nav is the first column of .studio-v2-body's grid. Hidden there, it
+   let the page fall into that 220px column (64px on the open Team desk) while a computer user typed, and the page sprang
+   back on blur, before the mouse button came up, so the click on the button beside the field ("Send back") was lost. */
+@media (max-width: 900px) { body.keyboard-open .studio-v2-nav { display: none !important; } }
 .studio-v2-soon { display: flex; flex-direction: column; align-items: center; gap: 10px; min-width: 0; padding: 32px 20px; text-align: center; background: var(--ui-surface); border: 1px dashed var(--ui-line); border-radius: var(--ui-radius); }
 .studio-v2-soon-icon { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 18px; background: var(--ui-accent-soft); color: var(--ui-accent); }
 .studio-v2-soon-title { margin: 0; font-size: 18px; font-weight: 800; color: var(--ui-ink); overflow-wrap: anywhere; }
@@ -444,8 +448,13 @@ textarea.studio-b-input { resize: vertical; }
 .studio-b-save[data-state="offline"] { color: var(--studio-b-warn); }
 .studio-b-footer > .studio-v2-action { gap: 8px; }
 .studio-b .studio-v2-action:disabled { opacity: .55; cursor: not-allowed; }
-body.keyboard-open .studio-b-save { display: none; }
-body.keyboard-open .studio-b-footer { padding-top: 6px; padding-bottom: 6px; }
+/* While a phone's keyboard is up the footer is one line, the button alone (<= 900px, like the section bars). On a
+   computer the save line ("Saving…", "Not saved") stays in sight while the person types, and Next or Send does not
+   jump to the other end of the row between the press and the release of the mouse button. */
+@media (max-width: 900px) {
+  body.keyboard-open .studio-b-save { display: none; }
+  body.keyboard-open .studio-b-footer { padding-top: 6px; padding-bottom: 6px; }
+}
 .studio-b-sent { display: flex; flex-direction: column; align-items: center; gap: 12px; min-width: 0; padding: 28px 18px; border: 1px solid var(--ui-line); border-radius: var(--ui-radius); background: var(--ui-surface); text-align: center; }
 .studio-b-sent-icon { display: grid; place-items: center; width: 60px; height: 60px; border-radius: 20px; background: var(--ui-accent-soft); color: var(--studio-b-ok); }
 .studio-b-sent-money { margin: 0; font-size: 17px; font-weight: 800; line-height: 1.5; color: var(--ui-ink); overflow-wrap: anywhere; }
@@ -1044,7 +1053,9 @@ html.dark .studio-classic { --studio-slate-fg: #cbd5e1; --studio-amber-fg: #fcd3
 .sc-tab > span { display: block; max-width: 100%; overflow-wrap: normal; word-break: normal; hyphens: none; }
 .sc-tab > :is(i, svg) { flex: none; width: 22px; height: 22px; }
 .sc-tab > b { position: absolute; top: 2px; inset-inline-end: calc(50% - 24px); min-width: 18px; height: 18px; padding: 0 5px; border-radius: 99px; background: var(--ui-accent); color: var(--ui-surface); font-size: 11px; font-weight: 800; line-height: 18px; text-align: center; }
-body.keyboard-open .sc-nav { display: none !important; }
+/* Away while a phone's keyboard is up, the bar only (<= 900px). From 901px the list is the first column of .sc-body's
+   grid: hidden, it let the page fall into that 220px column while a computer user typed (see the Studio v2 bar). */
+@media (max-width: 900px) { body.keyboard-open .sc-nav { display: none !important; } }
 /* Six sections (staff with Help on) on the narrowest phones: the longest name, «المنشورات», needs smaller letters. */
 @media (max-width: 359px) { .ui-workspace .studio-classic .sc-tab:first-child:nth-last-child(n+6), .ui-workspace .studio-classic .sc-tab:first-child:nth-last-child(n+6) ~ .sc-tab { font-size: 9.5px; } }
 /* Tablets (600 to 900 px): the three bottom bars have room for the same 12 px labels as the main app's bar. On
