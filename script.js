@@ -38503,7 +38503,8 @@ function renderModal() {
       const custData = state.modalData || {};
       const phones = getCustomerPhoneEntries(custData).map(entry => entry.value);
       if (phones.length === 0) phones.push('');
-      const profileLinks = custData.profileLinks || [];
+      // Legacy customers can store one link as a plain string (the server reads that shape too).
+      const profileLinks = Array.isArray(custData.profileLinks) ? custData.profileLinks : (custData.profileLinks ? [String(custData.profileLinks)] : []);
       // No customers.viewContacts: the stored phones/links never reached this
       // device, so the edit form leaves them out (a typed number replaced them all).
       const hideContacts = isEdit && !can('customers', 'viewContacts');
@@ -38712,7 +38713,9 @@ function renderModal() {
       state.tempAdPrimaryPhotoIndex = getAdPrimaryPhotoIndex(adData, state.tempAdPhotos.length);
       state.tempAdPrimaryPhotoDirty = false;
       const durationDaysDefault = (adData.days !== undefined ? adData.days : (adData.startDate && adData.endDate ? Math.max(0, Math.round((new Date(adData.endDate) - new Date(adData.startDate)) / (1000 * 60 * 60 * 24))) : ''));
-      const adCreator = isEdit && adData.creatorId ? state.users.find(u => u.id === adData.creatorId) : state.currentUser;
+      // createdBy first, like the server and the Ads table; a creatorless legacy ad stays unknown.
+      const adCreatorUid = String(adData.createdBy || adData.creatorId || '').trim();
+      const adCreator = !isEdit ? state.currentUser : (adCreatorUid ? state.users.find(u => String(u.id) === adCreatorUid) : null);
       // The badge describes the ad's CREATOR, not the viewer (an Admin's ad showed "USER" to staff);
       // an unknown creator falls back to "USER".
       const creatorIsAdmin = isAdminRole(adCreator?.role);
@@ -38734,7 +38737,7 @@ function renderModal() {
         : null;
       const metaLockedPage = adLinkedPage || metaResolvedPage || null;
       const metaPageLocked = isEdit && adIsMetaLinked && (!!metaLockedPage || adMetaPageId !== '');
-      const adCreatorDisplayName = adCreator?.name || adData.createdByName || (isImportedMetaDraft ? (isArAd ? 'استيراد Meta التلقائي' : 'Meta automatic import') : (isArAd ? 'غير معروف' : 'Unknown'));
+      const adCreatorDisplayName = adCreator?.name || adData.createdByName || (isImportedMetaDraft ? (isArAd ? 'استيراد Meta التلقائي' : 'Meta automatic import') : (isEdit ? resolveCreatorDisplayName(adData, isArAd) : (isArAd ? 'غير معروف' : 'Unknown')));
       const adHistoryCount = getAdEditHistoryCount(adData);
       const adPaymentState = getAdPaymentState(adData);
       const hasLinkedShopReceipt = adPaymentState === 'not_paid'
