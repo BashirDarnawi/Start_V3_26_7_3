@@ -40,7 +40,7 @@ from sqlalchemy.exc import IntegrityError
 from . import meta_connection
 from .db import db_conn, get_engine, json_dumps, json_field_sql, json_fields_select_sql, json_loads, now_ms
 from .entity_projection import _without_inline_media
-from .operations import assert_financial_period_open
+from .operations import assert_financial_period_open, financial_period_is_closed
 from .rate_limiter import check_rate_limit
 from .security import constant_time_equal, new_id
 
@@ -1043,8 +1043,11 @@ def _preview_image_score(url: str) -> int:
     return max(dimensions)
 
 
+# Whole host labels only: fbcdn.net itself or a real subdomain of it. The old
+# "[A-Za-z0-9.-]*fbcdn" prefix also matched registrable look-alikes such as
+# evilfbcdn.net, which anyone can own.
 _PREVIEW_MEDIA_URL_RE = re.compile(
-    r"https://[A-Za-z0-9.-]*fbcdn\.net/[^\s\"'<>\\)\]}]+"
+    r"https://(?:[A-Za-z0-9-]+\.)*fbcdn\.net/[^\s\"'<>\\)\]}]+"
 )
 
 
@@ -1053,7 +1056,8 @@ def _preview_image_candidates(html_text: str) -> list[str]:
 
     The preview is usually a JavaScript-rendered shell: the creative URLs sit
     JSON-escaped inside <script> blocks rather than in plain <img> tags, so
-    the document is unescaped first and scanned for ANY fbcdn image URL.
+    the document is unescaped first and scanned for ANY image URL on Meta's
+    own CDN (fbcdn.net or one of its subdomains, never a look-alike domain).
     """
     normalized = (
         str(html_text or "")
@@ -1077,6 +1081,13 @@ def _preview_image_candidates(html_text: str) -> list[str]:
             continue
         host = str(parts.hostname or "").lower()
         path = str(parts.path or "").lower()
+        # The preview renders the ad copy, and for a boosted client post the
+        # customer writes it. A link there must never become the ad's photo,
+        # which every staff browser then loads as an <img>. Same boundary rule
+        # as _meta_media_destination, kept here even though the pattern above
+        # already enforces it.
+        if host != "fbcdn.net" and not host.endswith(".fbcdn.net"):
+            continue
         if host.startswith("static") or "/rsrc.php" in path or "/emoji" in path:
             continue
         if (
@@ -6680,14 +6691,19 @@ def _sync_due_meta_ads_unlocked(limit: int | None = None) -> list[dict[str, Any]
 
 def _record_meta_sync_failure_or_park(ad_id: str, error: MetaAdsError, version: int) -> dict[str, Any] | None:
     """Recording a failure is itself a write; on a closed month it raised 423
-    out of the loop and aborted the rest of the batch."""
+    out of the loop and aborted the rest of the batch.
+
+    404 is the same trap: staff can delete the ad after _due_meta_ads picked
+    it, typically while its Meta read is still in flight. There is nothing
+    left to record on, so skip it like the success path skips a vanished ad,
+    instead of leaving the rest of the batch untried."""
     try:
         return record_meta_sync_failure(ad_id, error, expected_last_modified=version)
     except HTTPException as write_error:
         if write_error.status_code == 423:
             _defer_meta_sync_quietly(ad_id, version, days=30)
             return None
-        if write_error.status_code == 409:
+        if write_error.status_code in (404, 409):
             return None
         raise
 
@@ -6782,6 +6798,17 @@ _META_MEDIA_CDN_ROOTS = ("fbcdn.net", "fbsbx.com", "cdninstagram.com")
 _META_MEDIA_REQUEST_SECONDS = 15.0
 _META_MEDIA_BATCH_SECONDS = 30.0
 _META_MEDIA_FAILURES: dict[str, tuple[int, float]] = {}
+# Rows whose copy could be downloaded but never saved: an ad in a CLOSED
+# accounting month, which the write path refuses (423). Nothing ever bumps
+# such a row's last_modified, so it stays first in the oldest-first scan; it
+# used to be downloaded again on every pass, and twenty of them took every
+# target slot so no other picture was archived. Keyed by the row, not the
+# URL, so an open ad sharing the same signed link is not held back. Values
+# are the monotonic time the row may be looked at again, so a month that is
+# unlocked becomes archivable within one park period. Capped like the
+# failure map.
+_META_MEDIA_PARKED: dict[tuple[str, str], float] = {}
+_META_MEDIA_PARK_SECONDS = 3600.0
 
 
 def _meta_media_destination(url: str) -> tuple[str, str] | None:
@@ -6882,19 +6909,33 @@ def _archive_meta_media_batch(limit: int, *, stop_event: threading.Event | None 
     re-archived only when its fbcdn URL changes or the saved bytes are missing.
     Older builds marked failed downloads as archived; checking both the URL
     and the actual copy lets those records heal without recreating the ad.
+    An ad of a closed accounting month is parked, not downloaded: its copy
+    could never be saved (see _META_MEDIA_PARKED).
     """
     if limit <= 0:
         return 0
     deadline = time.monotonic() + _META_MEDIA_BATCH_SECONDS
-    # Look past temporarily failed URLs so one expired link does not starve
-    # later rows. Both memory and each database candidate scan remain bounded.
-    scan_limit = limit + min(len(_META_MEDIA_FAILURES), 200)
+    # Look past temporarily failed URLs and parked rows so they do not starve
+    # later rows. Both maps are capped, so memory and each database candidate
+    # scan remain bounded.
+    scan_limit = limit + min(len(_META_MEDIA_FAILURES), 200) + len(_META_MEDIA_PARKED)
 
     def attemptable(url: str) -> bool:
         state = _META_MEDIA_FAILURES.get(hashlib.sha256(url.encode()).hexdigest())
         return not state or state[1] <= time.monotonic()
 
+    def parked(entity_type: str, entity_id: str) -> bool:
+        return _META_MEDIA_PARKED.get((entity_type, entity_id), 0.0) > time.monotonic()
+
+    def park(entity_type: str, entity_id: str) -> None:
+        key = (entity_type, entity_id)
+        _META_MEDIA_PARKED.pop(key, None)
+        if len(_META_MEDIA_PARKED) >= 1000:
+            _META_MEDIA_PARKED.pop(next(iter(_META_MEDIA_PARKED)))
+        _META_MEDIA_PARKED[key] = time.monotonic() + _META_MEDIA_PARK_SECONDS
+
     stored = 0
+    newly_parked = 0
     targets: list[tuple[str, str, str, str, str]] = []  # (type, id, url, data_key, from_key)
     with db_conn() as conn:
         # parsed=True: every 60 s over every ad, so each row's JSON is parsed
@@ -6906,7 +6947,7 @@ def _archive_meta_media_batch(limit: int, *, stop_event: threading.Event | None 
         ad_rows = _scalar_entity_rows(
             conn,
             "ads",
-            (("metaThumbnailUrl", "media_url"),),
+            (("metaThumbnailUrl", "media_url"), ("startDate", "start_date")),
             where_sql=(
                 f"COALESCE({ad_id_expr}, '')<>'' "
                 f"AND LOWER(COALESCE({ad_url_expr}, '')) LIKE 'https://%' "
@@ -6919,9 +6960,24 @@ def _archive_meta_media_batch(limit: int, *, stop_event: threading.Event | None 
         )
         for row in ad_rows:
             url = _clean_https_url(row.get("media_url"))
-            if not url or not attemptable(url):
+            entity_id = str(row["id"])
+            if not url or not attemptable(url) or parked("ads", entity_id):
                 continue
-            targets.append(("ads", str(row["id"]), url, "metaThumbnailData", "metaThumbnailArchivedFrom"))
+            # Ask about the accounting month BEFORE fetching any bytes: a copy
+            # for a closed month can never be saved. startDate is the first
+            # key operations._record_date dates an ad by, so "closed" here is
+            # exactly what the write would answer. A row dated only by a later
+            # key reads as open here and is parked when its write is refused.
+            try:
+                closed = financial_period_is_closed("ads", {"startDate": row.get("start_date")}, conn=conn)
+            except HTTPException:
+                continue  # that month is being closed or unlocked right now
+            if closed:
+                park("ads", entity_id)
+                newly_parked += 1
+                continue
+            _META_MEDIA_PARKED.pop(("ads", entity_id), None)  # a park whose month was unlocked
+            targets.append(("ads", entity_id, url, "metaThumbnailData", "metaThumbnailArchivedFrom"))
             if len(targets) >= limit:
                 break
         remaining = max(0, limit - len(targets))
@@ -6970,13 +7026,26 @@ def _archive_meta_media_batch(limit: int, *, stop_event: threading.Event | None 
             _store_archived_image(entity_type, entity_id, url, data_key, from_key, encoded)
             if encoded:
                 stored += 1
+        except HTTPException as error:
+            # A 423 means the ad's month is CLOSED: it was closed while the
+            # image downloaded, or the row is dated by a key the scan does not
+            # read. Retrying next pass cannot help, so park it exactly as the
+            # scan would have. A lost optimistic-lock race against a
+            # concurrent sync (409) is normal and retries next pass.
+            if error.status_code == 423:
+                park(entity_type, entity_id)
+                newly_parked += 1
+            else:
+                skipped += 1
         except Exception:
-            # One row must never kill the pass. _write_entity_data legitimately
-            # raises for an ad in a CLOSED accounting period, and for a lost
-            # optimistic-lock race against a concurrent sync — both are normal,
-            # and letting either abort the loop meant nothing was ever archived.
+            # One row must never kill the pass: letting any error abort the
+            # loop meant nothing behind that row was ever archived.
             skipped += 1
-            continue
+    if newly_parked:
+        print(
+            f"[albayan] Meta media archive parked {newly_parked} ad(s) of closed accounting months; "
+            "they are checked again in an hour."
+        )
     if skipped:
         print(f"[albayan] Meta media archive skipped {skipped} row(s); they retry next pass.")
     return stored
@@ -6985,8 +7054,8 @@ def _archive_meta_media_batch(limit: int, *, stop_event: threading.Event | None 
 def _store_archived_image(
     entity_type: str, entity_id: str, url: str, data_key: str, from_key: str, encoded: str
 ) -> None:
-    """Write one archived image. Raises on a closed period or a lock race, and
-    the caller treats that as a skip."""
+    """Write one archived image. Raises on a closed period (423, the caller
+    parks the row) or a lock race (409, the caller retries next pass)."""
     with db_conn() as conn:
         row = conn.execute(
             text(
