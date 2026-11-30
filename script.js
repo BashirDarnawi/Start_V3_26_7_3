@@ -30200,6 +30200,17 @@ function _blockDeliveredUnpaidMoneyEdit(receipt) {
     : 'This receipt was delivered but is not fully paid yet. Its collected money cannot be edited here: when the customer pays the rest, open Edit Receipt and mark it Paid.', 'warning');
   return true;
 }
+// The split editor edits COLLECTED payment rows. A receipt that holds no money has none: a Not Paid
+// one keeps its rows as plannedPayments, so the editor opened empty and its Save zeroed the amounts
+// (the customer's debt vanished). Those rows change only in Edit Receipt.
+function _blockUnpaidSplitEdit(receipt) {
+  if (!receipt || receipt.status === 'Paid' || receipt.isPaid === true) return false;
+  const isAr = state.language === 'ar';
+  showNotification(isAr ? 'غير ممكن هنا' : 'Not here', isAr
+    ? 'هذا الوصل غير مدفوع، لذلك لا توجد دفعات مُحصَّلة لتقسيمها. عدِّل دفعاته من «تعديل الوصل».'
+    : 'This receipt is not paid, so it has no collected payments to split. Change its payments from Edit Receipt.', 'warning');
+  return true;
+}
 
 function manageSplitPayments(receiptId) {
   const receipt = state.receipts.find(a => a.id === receiptId);
@@ -30209,8 +30220,10 @@ function manageSplitPayments(receiptId) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لتعديل الوصولات' : 'You do not have permission to edit this receipt', 'error');
     return;
   }
+  if (_blockDestroyedReceiptEdit(receipt)) return;
   if (_blockTransferInEdit(receipt)) return;
   if (_blockDeliveredUnpaidMoneyEdit(receipt)) return;
+  if (_blockUnpaidSplitEdit(receipt)) return;
 
   state.activeModal = 'split-payments';
   state.modalData = receipt;
@@ -31038,6 +31051,7 @@ async function saveSplitPayments() {
     return;
   }
   if (_blockDeliveredUnpaidMoneyEdit(_permReceipt)) return;
+  if (_blockDestroyedReceiptEdit(_permReceipt) || _blockUnpaidSplitEdit(_permReceipt)) return;
   // Double-tap guard: a second Save in flight would commit a duplicate PATCH.
   const actionKey = String(receiptId);
   if (_deliveryActionInFlight.has(actionKey)) return;
@@ -31053,8 +31067,11 @@ async function saveSplitPayments() {
     // `|| defaultExchangeRate` squared exchangeRate for zero-rate methods on a no-op Save.
     const rate = parseFloat(item.querySelector('.split-rate').value) || 0;
     // 0/blank Rate 2 = "no USD ads credit" (as saveReceiptFromModal), never the LYD rate: that
-    // fallback fabricated ads credit out of a zero-rate receipt on a no-op Save.
-    const rate2 = parseFloat(item.querySelector('.split-rate2')?.value) || 0;
+    // fallback fabricated ads credit out of a zero-rate receipt on a no-op Save. A blank stays ''
+    // (it still credits nothing): an unedited row stored with no Rate 2 is saved back with none,
+    // and an edited Save asks for the rate below.
+    const rate2Text = String(item.querySelector('.split-rate2')?.value ?? '').trim();
+    const rate2 = rate2Text === '' ? '' : (parseFloat(rate2Text) || 0);
     const collectionType = item.querySelector('.split-collection').value;
     const deliveryPersonId = item.querySelector('.split-delivery-person')?.value || '';
 
@@ -31069,6 +31086,16 @@ async function saveSplitPayments() {
       });
     }
   });
+  // A receipt records money RECEIVED (as the receipt form refuses): with every row removed or
+  // emptied, the Save stored a Paid receipt at $0 with no payments.
+  if (payments.length === 0) {
+    showNotification(
+      state.language === 'ar' ? 'تحقق' : 'Validation',
+      state.language === 'ar' ? 'أدخل مبلغ الدفع (لا يمكن حفظ وصل بدون مبلغ).' : 'Enter a payment amount (a receipt cannot be saved with no money).',
+      'error'
+    );
+    return;
+  }
 
   // Recompute the totals from the edited payments with saveReceipt's logic (src/14-forms.js):
   // saving only the payments left amountUSD/amountLocal/exchangeRate stale.
@@ -31088,10 +31115,30 @@ async function saveSplitPayments() {
   // Snap to 2 decimals first so binary float residue doesn't trip the rule.
   totalR2 = Math.round(totalR2 * 100) / 100;
   if (totalR2 % 1 !== 0) totalR2 = Math.round((totalR2 + 0.01) * 100) / 100;
+  const _keep = _keepsStoredMoney(_permReceipt, payments) && _permReceipt;
+  if (_keep) {
+    totalR1 = +_keep.amountLocal || 0; totalR2 = +_keep.amountUSD || 0;
+    // Unedited rows go back as stored: a row with no Rate 2 keeps none (a written 0 reads as "no
+    // credit", so the next edited Save would drop that row's money).
+    const storedRows = _keep.payments.filter(p => p.amount > 0);
+    payments.forEach((p, i) => {
+      if (p.rate2 !== '') return;
+      if ('rate2' in storedRows[i]) p.rate2 = storedRows[i].rate2; else delete p.rate2;
+    });
+  } else if (payments.some(p => p.rate2 === '')) {
+    // Changed rows are re-derived from their rates, and a row with no Rate 2 (one saved before this
+    // editor had the field) would credit $0: staff type the rate, it is never guessed.
+    showNotification(
+      state.language === 'ar' ? 'تحقق' : 'Validation',
+      state.language === 'ar'
+        ? 'أدخل سعر الدولار (سعر 2) في كل دفعة. اكتب 0 للدفعة التي لا تضيف رصيد إعلانات.'
+        : 'Enter the USD Rate (Rate 2) on every payment row. Type 0 for a row that adds no ads credit.',
+      'error'
+    );
+    return;
+  }
   // Same rule as the receipt form: a single payment stores the rate the user
   // typed; a split stores the effective average.
-  const _keep = _keepsStoredMoney(_permReceipt, payments) && _permReceipt;
-  if (_keep) { totalR1 = +_keep.amountLocal || 0; totalR2 = +_keep.amountUSD || 0; }
   const avgRate = _keep ? +_keep.exchangeRate : receiptExchangeRate(payments, totalR1, totalR2);
 
   // Committed money is the floor: ads funded from this receipt plus transfers out (below it,
@@ -32008,13 +32055,13 @@ function getReceiptPaymentData() {
   const payments = [];
   
   items.forEach(item => {
-    const rate2Value = item.querySelector('.payment-rate2').value;
     payments.push({
       method: item.querySelector('.payment-method').value,
       amount: parseFloat(item.querySelector('.payment-amount').value) || 0,
-      // Rate 1 reads as the preview (`|| 0`): see saveReceiptFromModal.
+      // Both rates read as the preview and the save (`|| 0`, see saveReceiptFromModal): a blank Rate 2 is
+      // "no ads credit", and re-rendering the rows (adding/removing a split) refilled it with the market rate.
       rate: parseFloat(item.querySelector('.payment-rate1').value) || 0,
-      rate2: rate2Value !== '' && rate2Value !== null ? parseFloat(rate2Value) : state.defaultExchangeRate,
+      rate2: parseFloat(item.querySelector('.payment-rate2').value) || 0,
       collectionType: item.querySelector('.collection-type').value,
       deliveryPersonId: item.querySelector('.delivery-person')?.value || ''
     });
@@ -33006,12 +33053,23 @@ function receiptExchangeRate(payments, totalLYD, totalUSD) {
   return state.defaultExchangeRate;
 }
 
+// Rate 2 the Manage Split Payments editor shows for a stored row. A row saved before that editor had a
+// Rate 2 field (or with a blank one) has none and shows blank: never Rate 1, an LYD multiplier (1 for
+// Cash (LYD) turned 300 LYD into $300 of ads credit on a no-op Save), and never a guessed exchange rate.
+function splitRowRate2Value(payment) {
+  const r = payment ? payment.rate2 : undefined;
+  return r === undefined || r === null || String(r).trim() === '' ? '' : r;
+}
+
 // A delivered receipt with unedited rows keeps its stored money (old driver rows may carry another Rate 2).
-// Rows read as the form template fills them: a missing rate (or, in the form, method) is not an edit.
+// Rows read as their editor fills them: a missing rate (or method) is not an edit. The receipt form fills a
+// missing Rate 2 with the market rate; the split editor leaves it blank ('').
 function _shownRows(rows, inForm) {
   const n = v => parseFloat(v) || 0;
   const method = m => { const o = paymentMethodOptions(m); return o.includes(m) ? m : o[0]; };
-  return (rows || []).filter(p => p.amount > 0).map(p => [inForm ? method(p.method) : p.method, +p.amount, n(paymentRate1Value(p)), n(p.rate2 !== undefined ? p.rate2 : state.defaultExchangeRate)]) + '';
+  const rate2 = p => (inForm ? n(p.rate2 !== undefined ? p.rate2 : state.defaultExchangeRate)
+    : splitRowRate2Value(p) === '' ? '' : n(p.rate2));
+  return (rows || []).filter(p => p.amount > 0).map(p => [method(p.method), +p.amount, n(paymentRate1Value(p)), rate2(p)]) + '';
 }
 // What the open receipt form's rows were filled with: live sync may move the default rate before the save.
 let _receiptFormRows = null;
@@ -33022,11 +33080,19 @@ function _fillReceiptFormRows(receiptData) {
 }
 // `inForm`: the receipt form compares with what it was filled with; the split editor with the stored rows.
 function _rowsAsStored(r, payments, inForm) {
-  const filled = inForm && _receiptFormRows?.id === String(r?.id) ? _receiptFormRows.rows : _shownRows(r?.payments);
+  const filled = inForm && _receiptFormRows?.id === String(r?.id) ? _receiptFormRows.rows : _shownRows(r?.payments, inForm);
   return payments.map(p => [p.method, p.amount, p.rate, p.rate2]) + '' === filled;
 }
+// The pre-July-2026 split editor saved rows with no Rate 2 and never touched the totals, so such rows
+// cannot reproduce the receipt's money either: in the split editor, unedited ones keep it too.
+function _rowLacksRate2(p) {
+  return !!p && p.amount > 0 && splitRowRate2Value(p) === '';
+}
 function _keepsStoredMoney(r, payments, inForm) {
-  return r?.status === 'Paid' && r.deliveryStatus === 'Delivered' && r.exchangeRate > 0 && _rowsAsStored(r, payments, inForm);
+  const delivered = r?.status === 'Paid' && r.deliveryStatus === 'Delivered';
+  const legacyRows = !inForm && (r?.status === 'Paid' || r?.isPaid === true)
+    && Array.isArray(r.payments) && r.payments.some(_rowLacksRate2);
+  return (delivered || legacyRows) && r.exchangeRate > 0 && _rowsAsStored(r, payments, inForm);
 }
 
 // A Not Paid receipt may intentionally have no money rows yet. Keep payments[]
@@ -39201,6 +39267,9 @@ function renderModal() {
       const splitDeliveryUsers = getVisibleRecords(state.users).filter(u => isDeliveryRole(u.role));
       const isArS = state.language === 'ar';
 
+      // Each row shows what it stores, as in the receipt form: its own legacy method stays an option
+      // (paymentMethodOptions: with no match the browser picked Cash (LYD), and an untouched Save rewrote
+      // a 'Bank Transfer' row), and a row with no Rate 2 shows it blank (splitRowRate2Value), never Rate 1.
       modalContent = `
         <h2 class="text-2xl font-bold mb-4 flex items-center">
           <i data-lucide="credit-card" class="w-6 h-6 mr-2 text-purple-600"></i>
@@ -39223,7 +39292,7 @@ function renderModal() {
                   <div>
                     <label class="block text-xs font-medium mb-1">${isArS ? 'طريقة الدفع' : 'Payment Method'}</label>
                     <select class="split-method w-full glass-input px-3 py-2 rounded-lg text-sm" onchange="onSplitMethodChange(this)">
-                      ${PAYMENT_METHODS.map(m => `<option value="${m}" ${payment.method === m ? 'selected' : ''}>${trMethod(m)}</option>`).join('')}
+                      ${paymentMethodOptions(payment.method).map(m => `<option value="${Security.escapeHtml(m)}" ${payment.method === m ? 'selected' : ''}>${Security.escapeHtml(trMethod(m))}</option>`).join('')}
                     </select>
                   </div>
                   <div>
@@ -39236,7 +39305,7 @@ function renderModal() {
                   </div>
                   <div>
                     <label class="block text-xs font-medium mb-1">${isArS ? 'سعر الدولار (سعر 2)' : 'USD Rate (Rate 2)'}</label>
-                    <input type="text" inputmode="decimal" class="split-rate2 w-full glass-input px-3 py-2 rounded-lg text-sm" value="${Security.escapeHtml(String(payment.rate2 !== undefined && payment.rate2 !== null && payment.rate2 !== '' ? payment.rate2 : paymentRate1Value(payment)))}" oninput="sanitizeMoneyInput(this, 4)" />
+                    <input type="text" inputmode="decimal" class="split-rate2 w-full glass-input px-3 py-2 rounded-lg text-sm" value="${Security.escapeHtml(String(splitRowRate2Value(payment)))}" oninput="sanitizeMoneyInput(this, 4)" />
                   </div>
                   <div>
                     <label class="block text-xs font-medium mb-1">${isArS ? 'نوع التحصيل' : 'Collection Type'}</label>

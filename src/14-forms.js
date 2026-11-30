@@ -322,13 +322,13 @@ function getReceiptPaymentData() {
   const payments = [];
   
   items.forEach(item => {
-    const rate2Value = item.querySelector('.payment-rate2').value;
     payments.push({
       method: item.querySelector('.payment-method').value,
       amount: parseFloat(item.querySelector('.payment-amount').value) || 0,
-      // Rate 1 reads as the preview (`|| 0`): see saveReceiptFromModal.
+      // Both rates read as the preview and the save (`|| 0`, see saveReceiptFromModal): a blank Rate 2 is
+      // "no ads credit", and re-rendering the rows (adding/removing a split) refilled it with the market rate.
       rate: parseFloat(item.querySelector('.payment-rate1').value) || 0,
-      rate2: rate2Value !== '' && rate2Value !== null ? parseFloat(rate2Value) : state.defaultExchangeRate,
+      rate2: parseFloat(item.querySelector('.payment-rate2').value) || 0,
       collectionType: item.querySelector('.collection-type').value,
       deliveryPersonId: item.querySelector('.delivery-person')?.value || ''
     });
@@ -1320,12 +1320,23 @@ function receiptExchangeRate(payments, totalLYD, totalUSD) {
   return state.defaultExchangeRate;
 }
 
+// Rate 2 the Manage Split Payments editor shows for a stored row. A row saved before that editor had a
+// Rate 2 field (or with a blank one) has none and shows blank: never Rate 1, an LYD multiplier (1 for
+// Cash (LYD) turned 300 LYD into $300 of ads credit on a no-op Save), and never a guessed exchange rate.
+function splitRowRate2Value(payment) {
+  const r = payment ? payment.rate2 : undefined;
+  return r === undefined || r === null || String(r).trim() === '' ? '' : r;
+}
+
 // A delivered receipt with unedited rows keeps its stored money (old driver rows may carry another Rate 2).
-// Rows read as the form template fills them: a missing rate (or, in the form, method) is not an edit.
+// Rows read as their editor fills them: a missing rate (or method) is not an edit. The receipt form fills a
+// missing Rate 2 with the market rate; the split editor leaves it blank ('').
 function _shownRows(rows, inForm) {
   const n = v => parseFloat(v) || 0;
   const method = m => { const o = paymentMethodOptions(m); return o.includes(m) ? m : o[0]; };
-  return (rows || []).filter(p => p.amount > 0).map(p => [inForm ? method(p.method) : p.method, +p.amount, n(paymentRate1Value(p)), n(p.rate2 !== undefined ? p.rate2 : state.defaultExchangeRate)]) + '';
+  const rate2 = p => (inForm ? n(p.rate2 !== undefined ? p.rate2 : state.defaultExchangeRate)
+    : splitRowRate2Value(p) === '' ? '' : n(p.rate2));
+  return (rows || []).filter(p => p.amount > 0).map(p => [method(p.method), +p.amount, n(paymentRate1Value(p)), rate2(p)]) + '';
 }
 // What the open receipt form's rows were filled with: live sync may move the default rate before the save.
 let _receiptFormRows = null;
@@ -1336,11 +1347,19 @@ function _fillReceiptFormRows(receiptData) {
 }
 // `inForm`: the receipt form compares with what it was filled with; the split editor with the stored rows.
 function _rowsAsStored(r, payments, inForm) {
-  const filled = inForm && _receiptFormRows?.id === String(r?.id) ? _receiptFormRows.rows : _shownRows(r?.payments);
+  const filled = inForm && _receiptFormRows?.id === String(r?.id) ? _receiptFormRows.rows : _shownRows(r?.payments, inForm);
   return payments.map(p => [p.method, p.amount, p.rate, p.rate2]) + '' === filled;
 }
+// The pre-July-2026 split editor saved rows with no Rate 2 and never touched the totals, so such rows
+// cannot reproduce the receipt's money either: in the split editor, unedited ones keep it too.
+function _rowLacksRate2(p) {
+  return !!p && p.amount > 0 && splitRowRate2Value(p) === '';
+}
 function _keepsStoredMoney(r, payments, inForm) {
-  return r?.status === 'Paid' && r.deliveryStatus === 'Delivered' && r.exchangeRate > 0 && _rowsAsStored(r, payments, inForm);
+  const delivered = r?.status === 'Paid' && r.deliveryStatus === 'Delivered';
+  const legacyRows = !inForm && (r?.status === 'Paid' || r?.isPaid === true)
+    && Array.isArray(r.payments) && r.payments.some(_rowLacksRate2);
+  return (delivered || legacyRows) && r.exchangeRate > 0 && _rowsAsStored(r, payments, inForm);
 }
 
 // A Not Paid receipt may intentionally have no money rows yet. Keep payments[]

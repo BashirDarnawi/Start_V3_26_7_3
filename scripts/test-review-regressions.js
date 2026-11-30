@@ -9810,8 +9810,13 @@ async function main() {
     p.state.activeModal = null;
     p.sandbox.renderModal = () => {};
     p.sandbox.updateUrlParams = () => {};
+    p.notes.length = 0;
     p.run("manageSplitPayments('r3')");
-    assert.equal(p.state.activeModal, 'split-payments', 'the split editor still opens for it');
+    // f01 (src-main-69#1): its rows are a plan (plannedPayments, payments []), so the split editor opened with no
+    // rows and its Save zeroed the amounts. It is refused with the not-paid text, not the delivered-unpaid one.
+    assert.equal(p.state.activeModal, null, 'before: the split editor opened with no rows');
+    assert.deepEqual(p.notes.map(n => [n.title, n.type]), [['Not here', 'warning']], JSON.stringify(p.notes));
+    assert.ok(p.notes[0].message.includes('Edit Receipt') && !p.notes[0].message.includes('delivered'), p.notes[0].message);
     // A Delivered + Paid receipt still follows _keepsStoredMoney: unedited rows keep the stored money, edited rows are recomputed.
     const paidDelivered = { ...delivered, id: 'r4', status: 'Paid', isPaid: true, amountLocal: 300, amountUSD: 30, exchangeRate: 10, debtAmountLocal: 300, debtAmountUSD: 30,
       paymentResult: 'PAID_EXACT', remainingDue: 0, collectionDate: '2026-09-02T10:00:00.000Z', plannedPayments: [],

@@ -1722,6 +1722,9 @@ function renderModal() {
       const splitDeliveryUsers = getVisibleRecords(state.users).filter(u => isDeliveryRole(u.role));
       const isArS = state.language === 'ar';
 
+      // Each row shows what it stores, as in the receipt form: its own legacy method stays an option
+      // (paymentMethodOptions: with no match the browser picked Cash (LYD), and an untouched Save rewrote
+      // a 'Bank Transfer' row), and a row with no Rate 2 shows it blank (splitRowRate2Value), never Rate 1.
       modalContent = `
         <h2 class="text-2xl font-bold mb-4 flex items-center">
           <i data-lucide="credit-card" class="w-6 h-6 mr-2 text-purple-600"></i>
@@ -1744,7 +1747,7 @@ function renderModal() {
                   <div>
                     <label class="block text-xs font-medium mb-1">${isArS ? 'طريقة الدفع' : 'Payment Method'}</label>
                     <select class="split-method w-full glass-input px-3 py-2 rounded-lg text-sm" onchange="onSplitMethodChange(this)">
-                      ${PAYMENT_METHODS.map(m => `<option value="${m}" ${payment.method === m ? 'selected' : ''}>${trMethod(m)}</option>`).join('')}
+                      ${paymentMethodOptions(payment.method).map(m => `<option value="${Security.escapeHtml(m)}" ${payment.method === m ? 'selected' : ''}>${Security.escapeHtml(trMethod(m))}</option>`).join('')}
                     </select>
                   </div>
                   <div>
@@ -1757,7 +1760,7 @@ function renderModal() {
                   </div>
                   <div>
                     <label class="block text-xs font-medium mb-1">${isArS ? 'سعر الدولار (سعر 2)' : 'USD Rate (Rate 2)'}</label>
-                    <input type="text" inputmode="decimal" class="split-rate2 w-full glass-input px-3 py-2 rounded-lg text-sm" value="${Security.escapeHtml(String(payment.rate2 !== undefined && payment.rate2 !== null && payment.rate2 !== '' ? payment.rate2 : paymentRate1Value(payment)))}" oninput="sanitizeMoneyInput(this, 4)" />
+                    <input type="text" inputmode="decimal" class="split-rate2 w-full glass-input px-3 py-2 rounded-lg text-sm" value="${Security.escapeHtml(String(splitRowRate2Value(payment)))}" oninput="sanitizeMoneyInput(this, 4)" />
                   </div>
                   <div>
                     <label class="block text-xs font-medium mb-1">${isArS ? 'نوع التحصيل' : 'Collection Type'}</label>

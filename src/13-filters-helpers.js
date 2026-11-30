@@ -6029,6 +6029,17 @@ function _blockDeliveredUnpaidMoneyEdit(receipt) {
     : 'This receipt was delivered but is not fully paid yet. Its collected money cannot be edited here: when the customer pays the rest, open Edit Receipt and mark it Paid.', 'warning');
   return true;
 }
+// The split editor edits COLLECTED payment rows. A receipt that holds no money has none: a Not Paid
+// one keeps its rows as plannedPayments, so the editor opened empty and its Save zeroed the amounts
+// (the customer's debt vanished). Those rows change only in Edit Receipt.
+function _blockUnpaidSplitEdit(receipt) {
+  if (!receipt || receipt.status === 'Paid' || receipt.isPaid === true) return false;
+  const isAr = state.language === 'ar';
+  showNotification(isAr ? 'غير ممكن هنا' : 'Not here', isAr
+    ? 'هذا الوصل غير مدفوع، لذلك لا توجد دفعات مُحصَّلة لتقسيمها. عدِّل دفعاته من «تعديل الوصل».'
+    : 'This receipt is not paid, so it has no collected payments to split. Change its payments from Edit Receipt.', 'warning');
+  return true;
+}
 
 function manageSplitPayments(receiptId) {
   const receipt = state.receipts.find(a => a.id === receiptId);
@@ -6038,8 +6049,10 @@ function manageSplitPayments(receiptId) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لتعديل الوصولات' : 'You do not have permission to edit this receipt', 'error');
     return;
   }
+  if (_blockDestroyedReceiptEdit(receipt)) return;
   if (_blockTransferInEdit(receipt)) return;
   if (_blockDeliveredUnpaidMoneyEdit(receipt)) return;
+  if (_blockUnpaidSplitEdit(receipt)) return;
 
   state.activeModal = 'split-payments';
   state.modalData = receipt;
@@ -6867,6 +6880,7 @@ async function saveSplitPayments() {
     return;
   }
   if (_blockDeliveredUnpaidMoneyEdit(_permReceipt)) return;
+  if (_blockDestroyedReceiptEdit(_permReceipt) || _blockUnpaidSplitEdit(_permReceipt)) return;
   // Double-tap guard: a second Save in flight would commit a duplicate PATCH.
   const actionKey = String(receiptId);
   if (_deliveryActionInFlight.has(actionKey)) return;
@@ -6882,8 +6896,11 @@ async function saveSplitPayments() {
     // `|| defaultExchangeRate` squared exchangeRate for zero-rate methods on a no-op Save.
     const rate = parseFloat(item.querySelector('.split-rate').value) || 0;
     // 0/blank Rate 2 = "no USD ads credit" (as saveReceiptFromModal), never the LYD rate: that
-    // fallback fabricated ads credit out of a zero-rate receipt on a no-op Save.
-    const rate2 = parseFloat(item.querySelector('.split-rate2')?.value) || 0;
+    // fallback fabricated ads credit out of a zero-rate receipt on a no-op Save. A blank stays ''
+    // (it still credits nothing): an unedited row stored with no Rate 2 is saved back with none,
+    // and an edited Save asks for the rate below.
+    const rate2Text = String(item.querySelector('.split-rate2')?.value ?? '').trim();
+    const rate2 = rate2Text === '' ? '' : (parseFloat(rate2Text) || 0);
     const collectionType = item.querySelector('.split-collection').value;
     const deliveryPersonId = item.querySelector('.split-delivery-person')?.value || '';
 
@@ -6898,6 +6915,16 @@ async function saveSplitPayments() {
       });
     }
   });
+  // A receipt records money RECEIVED (as the receipt form refuses): with every row removed or
+  // emptied, the Save stored a Paid receipt at $0 with no payments.
+  if (payments.length === 0) {
+    showNotification(
+      state.language === 'ar' ? 'تحقق' : 'Validation',
+      state.language === 'ar' ? 'أدخل مبلغ الدفع (لا يمكن حفظ وصل بدون مبلغ).' : 'Enter a payment amount (a receipt cannot be saved with no money).',
+      'error'
+    );
+    return;
+  }
 
   // Recompute the totals from the edited payments with saveReceipt's logic (src/14-forms.js):
   // saving only the payments left amountUSD/amountLocal/exchangeRate stale.
@@ -6917,10 +6944,30 @@ async function saveSplitPayments() {
   // Snap to 2 decimals first so binary float residue doesn't trip the rule.
   totalR2 = Math.round(totalR2 * 100) / 100;
   if (totalR2 % 1 !== 0) totalR2 = Math.round((totalR2 + 0.01) * 100) / 100;
+  const _keep = _keepsStoredMoney(_permReceipt, payments) && _permReceipt;
+  if (_keep) {
+    totalR1 = +_keep.amountLocal || 0; totalR2 = +_keep.amountUSD || 0;
+    // Unedited rows go back as stored: a row with no Rate 2 keeps none (a written 0 reads as "no
+    // credit", so the next edited Save would drop that row's money).
+    const storedRows = _keep.payments.filter(p => p.amount > 0);
+    payments.forEach((p, i) => {
+      if (p.rate2 !== '') return;
+      if ('rate2' in storedRows[i]) p.rate2 = storedRows[i].rate2; else delete p.rate2;
+    });
+  } else if (payments.some(p => p.rate2 === '')) {
+    // Changed rows are re-derived from their rates, and a row with no Rate 2 (one saved before this
+    // editor had the field) would credit $0: staff type the rate, it is never guessed.
+    showNotification(
+      state.language === 'ar' ? 'تحقق' : 'Validation',
+      state.language === 'ar'
+        ? 'أدخل سعر الدولار (سعر 2) في كل دفعة. اكتب 0 للدفعة التي لا تضيف رصيد إعلانات.'
+        : 'Enter the USD Rate (Rate 2) on every payment row. Type 0 for a row that adds no ads credit.',
+      'error'
+    );
+    return;
+  }
   // Same rule as the receipt form: a single payment stores the rate the user
   // typed; a split stores the effective average.
-  const _keep = _keepsStoredMoney(_permReceipt, payments) && _permReceipt;
-  if (_keep) { totalR1 = +_keep.amountLocal || 0; totalR2 = +_keep.amountUSD || 0; }
   const avgRate = _keep ? +_keep.exchangeRate : receiptExchangeRate(payments, totalR1, totalR2);
 
   // Committed money is the floor: ads funded from this receipt plus transfers out (below it,
