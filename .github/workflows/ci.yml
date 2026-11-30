@@ -40,6 +40,8 @@ jobs:
       - run: npm run test:render-performance
       - name: Existing data must also receive current behavior
         run: npm run test:legacy-data
+      - name: Bugs fixed in the November 2026 bug hunt stay fixed
+        run: npm run test:bug-hunt
       - name: Run permission and browser-state tests
         run: npm run test:js
       - name: Run phone and responsive UI tests
