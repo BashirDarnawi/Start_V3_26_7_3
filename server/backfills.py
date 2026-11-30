@@ -212,6 +212,34 @@ def backfill_covered_settled_receipts(sqlite_financial_lock=None) -> int:
     return fixed
 
 
+def _baseline_receipt_ids(data: dict[str, Any]) -> set[str]:
+    """Every receipt the stop/refund baselines name, read as the retarget reads them."""
+    named: set[str] = set()
+
+    def collect(rows_value: Any) -> None:
+        if isinstance(rows_value, list):
+            named.update(
+                str(entry["receiptId"])
+                for entry in rows_value
+                if isinstance(entry, dict) and entry.get("receiptId")
+            )
+
+    for baseline_name in ("refundAllocationBaseline", "refundDueBaseline"):
+        baseline = data.get(baseline_name)
+        if isinstance(baseline, list):
+            collect(baseline)
+        elif isinstance(baseline, dict):
+            for value in baseline.values():
+                collect(value)
+    stop_baseline = data.get("stopAllocationBaseline")
+    if isinstance(stop_baseline, dict):
+        for value in stop_baseline.values():
+            collect(value)
+        if stop_baseline.get("dueLegacyReceiptId"):
+            named.add(str(stop_baseline["dueLegacyReceiptId"]))
+    return named
+
+
 def _retarget_relink_data(data: dict[str, Any]) -> bool:
     refund_type = str(data.get("refundType") or "")
     if refund_type and refund_type != "None":
@@ -226,6 +254,19 @@ def _retarget_relink_data(data: dict[str, Any]) -> bool:
     if len(live_ids) != 1:
         return False
     replacement = next(iter(live_ids))
+    # _financial_apply_relink retargets baselines only onto the one receipt a
+    # relink newly brings in. A receipt the baselines already name funded the
+    # ad when they were written, so this is a normal stop whose own plan left
+    # the other receipts at zero, not a stale relink. A mixed In-Shop stop
+    # spends the paid receipts first, in id order, so P1 30 + P2 20 stopped at
+    # $25 lives on P1 alone; a tiny stop can give one receipt every cent. Those
+    # baselines rightly keep P2. Moving it onto P1 lost P2 for good: the next
+    # spend correction was a 409 on P1 (or charged P1 for P2's share) and P2
+    # lost its "linked to ad funding" guard. An old relink onto a receipt the
+    # baseline already names looks the same, so it keeps its baseline too:
+    # its old receipt stays delete-protected, and no money id is guessed.
+    if replacement in _baseline_receipt_ids(data):
+        return False
     # A receipt the ad still links to was never vacated. A mixed paid+debt
     # In-Shop stop that spent only the paid slice has live rows on P alone
     # while its baseline rightly keeps the debt on U (still its receiptId);
@@ -292,13 +333,15 @@ def backfill_relink_baselines(sqlite_financial_lock=None) -> int:
       (a) the ad has no active refund (refundType empty/None — refund undo
           restores from baselines, so refunded ads keep theirs untouched), and
       (b) its LIVE allocations reference exactly ONE receipt R, and
-      (c) a baseline names some other receipt X that the ad no longer links
+      (c) no baseline names R: R came in after the stop, as the one receipt
+          a relink introduces. A baseline that already names R belongs to a
+          normal stop whose plan left the other receipts at zero, and
+      (d) a baseline names some other receipt X that the ad no longer links
           to (not its receiptId/fundingReceiptId/linkedDeliveryReceiptId nor
           a company-covered row)  ->  rewrite X to R.
     Amounts are never changed; modification cursors advance so open clients
-    receive repaired linkage metadata. Idempotent: after
-    the first pass no baseline names a non-live receipt, so it is a no-op on
-    every later startup.
+    receive repaired linkage metadata. Idempotent: after the first pass the
+    repaired baselines name R, so (c) makes it a no-op on every later startup.
 
     Returns the number of ads repaired.
     """
