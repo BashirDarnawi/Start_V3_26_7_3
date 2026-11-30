@@ -609,3 +609,105 @@ def _financial_topup_base_end(ad: dict[str, Any]) -> str | None:
         return (end - timedelta(days=sum(days))).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _financial_confirmed_remaining_minor(ad: dict[str, Any] | None) -> int | None:
+    """Return the exact remainder covered by the saved customer confirmation."""
+    if not ad or ad.get("remainingCustomerInformed") is not True:
+        return None
+    # Older/broken rows may have a confirmation without the spend that it
+    # referred to. Treat that confirmation as unbound rather than silently
+    # applying it to a newly entered amount.
+    if ad.get("spentUSD") in (None, ""):
+        return None
+    amount_minor = _financial_minor(ad.get("amountUSD"), "confirmed ad amount")
+    spent_minor = _financial_minor(ad.get("spentUSD"), "confirmed ad spend")
+    return max(amount_minor - spent_minor, 0)
+
+
+def _financial_clear_changed_remaining_confirmation(
+    existing: dict[str, Any] | None, updated: dict[str, Any]
+) -> None:
+    """Clear a confirmation when an update changes the amount it described."""
+    if not existing or existing.get("remainingCustomerInformed") is not True:
+        return
+    confirmed_remaining = _financial_confirmed_remaining_minor(existing)
+    updated_amount = _financial_minor(updated.get("amountUSD"), "updated ad amount")
+    updated_spent = _financial_minor(updated.get("spentUSD"), "updated ad spend")
+    updated_remaining = max(updated_amount - updated_spent, 0)
+    if (
+        confirmed_remaining is None
+        or updated_remaining <= 0
+        or updated_remaining != confirmed_remaining
+    ):
+        updated["remainingCustomerInformed"] = False
+        updated.pop("remainingCustomerInformedAt", None)
+        updated.pop("remainingCustomerInformedBy", None)
+
+
+def _financial_valid_rate(value: Any) -> Decimal | None:
+    """Return a real LYD/USD rate without inventing the usual ``1`` fallback."""
+    try:
+        rate = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if (
+        not rate.is_finite()
+        or rate <= Decimal(str(MIN_EXCHANGE_RATE))
+        or rate > Decimal(str(MAX_EXCHANGE_RATE))
+    ):
+        return None
+    return rate
+
+
+def _financial_status_aware_ad_spend(ad: dict[str, Any]) -> int:
+    """Mirror the frontend's canonical current-spend calculation in cents."""
+    status = str(ad.get("status") or "").strip().lower()
+    if status in {"pending", "paused"}:
+        return 0
+    if status == "stopped" and "spentUSD" in ad:
+        return _financial_minor(ad.get("spentUSD"), "stored stopped ad spend")
+    if status in {"completed", "canceled", "cancelled", "lost"} and "spentUSD" in ad:
+        return _financial_minor(ad.get("spentUSD"), "stored final ad spend")
+    return _financial_minor(ad.get("amountUSD"), "stored ad amount")
+
+
+def _financial_reduce_allocations(
+    allocations: list[dict[str, Any]], amount_minor: int
+) -> tuple[list[dict[str, Any]], int]:
+    result = [dict(row) for row in allocations]
+    remaining = int(amount_minor)
+    for row in reversed(result):
+        if remaining <= 0:
+            break
+        current = _financial_minor(row.get("amountUSD"), "allocation")
+        returned = min(current, remaining)
+        row["amountUSD"] = _financial_usd(current - returned)
+        remaining -= returned
+    return result, remaining
+
+
+def _financial_proportional_plan(
+    entries: list[tuple[str, str, int]], target_minor: int
+) -> dict[tuple[str, str], int]:
+    """Allocate exact cents by baseline share using deterministic remainders."""
+    positive = [(pool, receipt_id, amount) for pool, receipt_id, amount in entries if amount > 0]
+    total = sum(amount for _, _, amount in positive)
+    if not positive or total <= 0:
+        return {(pool, receipt_id): 0 for pool, receipt_id, _ in entries}
+    target = min(max(int(target_minor), 0), total)
+    plan: dict[tuple[str, str], int] = {}
+    remainders: list[tuple[int, str, str]] = []
+    assigned = 0
+    for pool, receipt_id, amount in positive:
+        quotient, remainder = divmod(amount * target, total)
+        plan[(pool, receipt_id)] = quotient
+        assigned += quotient
+        remainders.append((remainder, pool, receipt_id))
+    for _remainder, pool, receipt_id in sorted(
+        remainders, key=lambda row: (-row[0], row[1], row[2])
+    )[: target - assigned]:
+        plan[(pool, receipt_id)] += 1
+    for pool, receipt_id, _ in entries:
+        plan.setdefault((pool, receipt_id), 0)
+    return plan
