@@ -34,6 +34,12 @@ def _plain_number(value: Any) -> bool:
 
 
 def _plain_label(value: Any) -> bool:
+    # A list or an object is never a label, and it used to pass untested: sanitize_json keeps the
+    # quotes inside list items, and JavaScript turns ['office" onfocus="x'] back into that very
+    # text, so the quote refused in a string came back in the same attribute. A number, true/false
+    # or a missing label holds no quote and passes as before.
+    if isinstance(value, (list, dict)):
+        return False
     return not isinstance(value, str) or not _QUOTES.intersection(value)
 
 

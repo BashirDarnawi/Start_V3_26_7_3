@@ -18312,7 +18312,8 @@ function renderReceiptsView() {
     
     // Payment method filter
     if (state.receiptPaymentFilter !== 'all') {
-      const paymentMethod = (receipt.paymentMethod || '').toLowerCase();
+      // String(): a list saved before the server refused one (["Cash (LYD)"]) threw here, and the whole list stopped drawing.
+      const paymentMethod = String(receipt.paymentMethod || '').toLowerCase();
       if (!paymentMethod.includes(state.receiptPaymentFilter.toLowerCase())) return false;
     }
     
