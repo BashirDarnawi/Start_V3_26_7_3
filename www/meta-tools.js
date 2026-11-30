@@ -17,8 +17,10 @@ function openMetaInsightsModalNow() {
   }
   metaInsightsUi.open = true;
   metaInsightsUi.error = '';
-  metaInsightsRenderModal();
+  // Cleared before the first draw: with fresh caches no load runs, so nothing would draw again and the
+  // last failed Refresh's red box stayed above valid funds data.
   metaInsightsUi.fundsError = '';
+  metaInsightsRenderModal();
   const fundsTtl = (metaInsightsUi.funds?.accounts || []).some(a => a && (a.error || a.stale)) ? 30000 : META_INSIGHTS_CLIENT_CACHE_MS;
   if (!metaInsightsUi.funds || Date.now() - metaInsightsUi.fundsAtMs >= fundsTtl) metaInsightsLoadFunds(false);
   // The server already caches the statistics; do not spend a request (or the
@@ -330,6 +332,16 @@ function metaAdsRenderModal() {
   const sameTarget = modal.dataset.forAd === String(metaAdsUi.targetAdId || '');
   const typedDirectId = sameTarget ? String(modal.querySelector('#meta-direct-ad-id')?.value || '') : '';
   const directHadFocus = document.activeElement?.id === 'meta-direct-ad-id';
+  // The Search box the same way: what is typed is only sent on Enter or Search (metaAdsUi.search is the
+  // committed term the next list load sends), so a redraw in between wiped it and took the focus. Kept
+  // only while the ad, the ad account and the committed term are the ones it was drawn for: choosing
+  // another account clears the search on purpose.
+  const searchKey = `${metaAdsUi.targetAdId || ''}\n${metaAdsUi.selectedAccountId || ''}\n${metaAdsUi.search || ''}`;
+  const oldSearch = modal.dataset.searchFor === searchKey ? modal.querySelector('#meta-ads-search') : null;
+  const typedSearch = oldSearch ? String(oldSearch.value || '') : '';
+  const searchHadFocus = !!oldSearch && document.activeElement === oldSearch;
+  const searchCaret = searchHadFocus ? [oldSearch.selectionStart, oldSearch.selectionEnd] : null;
+  modal.dataset.searchFor = searchKey;
   modal.dataset.forAd = String(metaAdsUi.targetAdId || '');
   modal.innerHTML = `<div class="meta-ads-dialog-panel glass-panel w-full max-w-3xl overflow-y-auto rounded-2xl p-4 shadow-2xl custom-scrollbar sm:p-6" style="max-height:${interactiveHeight - 48}px" dir="${isAr ? 'rtl' : 'ltr'}" onclick="event.stopPropagation()">
     <div class="flex items-start justify-between gap-3">
@@ -379,6 +391,14 @@ function metaAdsRenderModal() {
   if (directInput && typedDirectId) {
     directInput.value = typedDirectId;
     if (directHadFocus) directInput.focus();
+  }
+  const searchInput = oldSearch ? modal.querySelector('#meta-ads-search') : null;
+  if (searchInput) {
+    searchInput.value = typedSearch;
+    if (searchHadFocus) {
+      searchInput.focus();
+      try { searchInput.setSelectionRange(searchCaret[0], searchCaret[1]); } catch (_) {}
+    }
   }
   metaAdsFitModalToViewport();
   window.requestAnimationFrame(() => metaAdsFitModalToViewport());
@@ -843,9 +863,25 @@ function metaFbConnectionCard(isAr, status) {
     if (last.previousKeyUnreadable === true) parts.push(`<div role="alert" data-meta-fb-manual-step class="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">${esc(metaFbReplacedKeyStep[isAr ? 1 : 0])}</div>`);
   }
   if (metaFbUi.error) parts.push(`<div role="alert" class="mt-3 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700 dark:border-rose-800 dark:bg-rose-900/20 dark:text-rose-200">${esc(metaFbUi.error)}</div>`);
+  const pendingChoice = s.choice && Array.isArray(s.choice.candidates) && s.choice.candidates.length ? s.choice.candidates : null;
+  const choiceList = extraButtons => {
+    const rows = pendingChoice.map(c => {
+      const id = String(c.systemUserId || '');
+      return `<label class="flex items-start gap-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700"><input type="radio" name="meta-fb-candidate" data-meta-fb-id="${esc(id)}" ${metaFbUi.pick === id ? 'checked' : ''} onchange="metaFbPick(this.dataset.metaFbId)" class="h-5 w-5 accent-indigo-600"><span><span class="font-bold text-slate-800 dark:text-white">${esc(c.businessName || c.businessId)}</span> · ${esc(c.systemUserName || id)}${c.role ? ` · <span class="text-xs text-slate-500">${esc(c.role)}</span>` : ''}</span></label>`;
+    }).join('');
+    return `<div data-meta-fb-state="choice" class="mt-3 space-y-2 text-sm"><p class="font-bold">${isAr ? 'اختر النشاط التجاري وحساب الروبوت (مستخدم النظام):' : 'Choose the business and robot account (system user):'}</p>${rows}
+      <div class="flex flex-wrap gap-2">${metaFbButton('finish', 'metaFbFinish()', 'check', isAr ? 'استخدم هذا الحساب' : 'Use this account', 'primary')}${extraButtons || ''}</div></div>`;
+  };
 
   if (!s.appReady) {
     parts.push(`<div class="mt-3 text-sm text-slate-500" data-meta-fb-state="app-not-ready"><p>${isAr ? 'هذا الزر غير مفعّل بعد. يحتاج إعداداً لمرة واحدة على الخادم.' : 'This button is not turned on yet. It needs a one-time setup on the server.'}</p>${metaTechSteps(isAr, `<p>${isAr ? 'لتفعيل هذا الزر مرة واحدة: أضف ALBAYAN_META_APP_ID و ALBAYAN_META_APP_SECRET في إعدادات الاستضافة ثم أعد التشغيل.' : 'One-time setup to turn this on: add ALBAYAN_META_APP_ID and ALBAYAN_META_APP_SECRET in the hosting settings, then restart.'}</p>`)}</div>`);
+  } else if (s.reconnectNeeded && pendingChoice) {
+    // A Reconnect over the unreadable key found several system users and waits for this admin's pick
+    // (the server returns the choice only to the admin and session that signed in). The pick is the way
+    // out, so it is shown under the warning; Reconnect is not offered here because POST /start drops the
+    // pending choice and the next sign-in lands on the same question again.
+    parts.push(`<div role="alert" data-meta-fb-state="reconnect" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">${isAr ? 'تعذّرت قراءة المفتاح المحفوظ (تغيّر مفتاح التشفير أو التطبيق). يستخدم Albayan مفتاح الاستضافة الآن. اختر حساب الروبوت أدناه لإكمال إعادة الربط.' : 'The stored key cannot be read (the encryption key or the app changed). Albayan uses the hosting key for now. Choose the robot account below to finish reconnecting.'}</div>
+      ${choiceList(metaFbButton('disconnect', 'metaFbDisconnect()', 'unlink', isAr ? 'فصل' : 'Disconnect', 'danger'))}`);
   } else if (s.reconnectNeeded) {
     parts.push(`<div role="alert" data-meta-fb-state="reconnect" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">${isAr ? 'تعذّرت قراءة المفتاح المحفوظ (تغيّر مفتاح التشفير أو التطبيق). يستخدم Albayan مفتاح الاستضافة الآن. أعد الربط أو افصل.' : 'The stored key cannot be read (the encryption key or the app changed). Albayan uses the hosting key for now. Reconnect, or disconnect.'}</div>
       <div class="mt-3 flex flex-wrap gap-2">${metaFbConnectArea(isAr, isAr ? 'إعادة الربط' : 'Reconnect')}${metaFbButton('disconnect', 'metaFbDisconnect()', 'unlink', isAr ? 'فصل' : 'Disconnect', 'danger')}</div>`);
@@ -856,13 +892,8 @@ function metaFbConnectionCard(isAr, status) {
       ${uri ? `<div><div class="text-xs font-bold text-slate-500">${isAr ? 'عنوان إعادة التوجيه' : 'Redirect URI'}</div><div class="mt-1 grid gap-2 sm:grid-cols-[1fr_auto]"><code class="block select-all whitespace-pre-wrap rounded-lg bg-slate-950 p-3 text-xs text-emerald-300" dir="ltr">${esc(uri)}</code><button type="button" onclick="metaFbCopyRedirect()" class="inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-200 px-4 py-2 font-bold dark:border-slate-700"><i data-lucide="copy" class="h-4 w-4"></i>${isAr ? 'نسخ' : 'Copy'}</button></div></div>` : `<p class="text-amber-600">${esc(metaFbText('base_url_invalid', isAr))}</p>`}
       <div><label for="meta-fb-config-id" class="block text-xs font-bold text-slate-500">${isAr ? 'رقم إعداد تسجيل الدخول (config_id)' : 'Login configuration id (config_id)'}</label><div class="mt-2 grid gap-2 sm:grid-cols-[1fr_auto]"><input id="meta-fb-config-id" inputmode="numeric" pattern="[0-9]*" maxlength="25" value="${esc(metaFbUi.configDraft)}" oninput="metaFbDraft(this.value)" placeholder="123456789012345" class="glass-input min-h-11 w-full rounded-xl px-3" dir="ltr">${metaFbButton('settings', 'metaFbSaveConfig()', 'save', isAr ? 'حفظ' : 'Save', 'primary')}</div></div>
     </div>`);
-  } else if (s.choice && Array.isArray(s.choice.candidates) && s.choice.candidates.length) {
-    const rows = s.choice.candidates.map(c => {
-      const id = String(c.systemUserId || '');
-      return `<label class="flex items-start gap-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700"><input type="radio" name="meta-fb-candidate" data-meta-fb-id="${esc(id)}" ${metaFbUi.pick === id ? 'checked' : ''} onchange="metaFbPick(this.dataset.metaFbId)" class="h-5 w-5 accent-indigo-600"><span><span class="font-bold text-slate-800 dark:text-white">${esc(c.businessName || c.businessId)}</span> · ${esc(c.systemUserName || id)}${c.role ? ` · <span class="text-xs text-slate-500">${esc(c.role)}</span>` : ''}</span></label>`;
-    }).join('');
-    parts.push(`<div data-meta-fb-state="choice" class="mt-3 space-y-2 text-sm"><p class="font-bold">${isAr ? 'اختر النشاط التجاري وحساب الروبوت (مستخدم النظام):' : 'Choose the business and robot account (system user):'}</p>${rows}
-      <div class="flex flex-wrap gap-2">${metaFbButton('finish', 'metaFbFinish()', 'check', isAr ? 'استخدم هذا الحساب' : 'Use this account', 'primary')}</div></div>`);
+  } else if (pendingChoice) {
+    parts.push(choiceList(''));
   } else if (s.connected && typeof s.connected === 'object') {
     const c = s.connected;
     const when = metaAdsFormatDate(c.connectedAt, true);
