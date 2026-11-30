@@ -2424,6 +2424,7 @@
 "Linked","تم الربط",1,"13b-merge-tools.js"
 "linked","سجل مرتبط",1,"15-modals.js"
 "linked","مرتبط",1,"12-views.js"
+"Linked ad debt has no usable exchange rate","دين الإعلان المرتبط بهذا الوصل ليس له سعر صرف صالح، فلا يمكن احتساب المبلغ المحصّل. اطلب من المكتب تحديد سعر صرف الوصل ثم أعد المحاولة.",1,"08-data-audit.js"
 "Linked Ads","الإعلانات المرتبطة",1,"12-views.js"
 "Linked ads","الإعلانات المرتبطة",1,"12d-manager-shell.js"
 "Linked ads checked recently (%)","الإعلانات المربوطة المفحوصة حديثاً (%)",2,"systems/ads_studio/15q-studio-admin.js"

@@ -126,6 +126,7 @@ from .settlement_truth import (
     apply_coverage_settlement_truth as _apply_coverage_settlement_truth,
     apply_delivery_completion_truth as _apply_delivery_completion_truth,
     keep_delivered_collected_money as _keep_delivered_collected_money,
+    receipt_paid_before_completion as _receipt_paid_before_completion,
 )
 from .unpaid_receipt_payment_plan import (
     canonicalize_unpaid_in_shop_payment_plan as _canonicalize_unpaid_in_shop_payment_plan,
@@ -6731,19 +6732,26 @@ def _financial_status_aware_ad_spend(ad: dict[str, Any]) -> int:
 
 def _financial_ad_spend_rate(
     ad: dict[str, Any], receipt: dict[str, Any]
-) -> Decimal:
-    """Resolve the linked debt rate, repairing stale historical ad mirrors."""
-    receipt_rate = _financial_valid_rate(receipt.get("exchangeRate"))
+) -> Decimal | None:
+    """Resolve the linked debt rate, repairing stale historical ad mirrors; None when none is trusted."""
+    def trusted(value: Any) -> Decimal | None:  # never the 1 validate_exchange_rate/_financial_rate invent (_financial_ad_due_usage's rule)
+        return rate if (rate := _financial_valid_rate(value)) is not None and rate != 1 else None
+    receipt_rate = trusted(receipt.get("exchangeRate"))
     if receipt_rate:
         return receipt_rate
+    raw_rate = ad.get("exchangeRate")
+    ad_rate = trusted(raw_rate)
+    if ad_rate is None and raw_rate is not None and str(raw_rate) != "":
+        return None  # its mirror is priced at that rate: a copied 0.001 sentinel made $55 = 0.06 LYD, so 485 LYD paid $444,583
     amount_usd = _financial_minor(ad.get("amountUSD"), "stored ad amount")
     amount_local = _financial_minor(ad.get("amountLocal"), "stored ad local amount")
     if amount_usd > 0 and amount_local > 0:
-        return Decimal(amount_local) / Decimal(amount_usd)
-    return (
-        _financial_valid_rate(ad.get("exchangeRate"))
-        or Decimal(1)
-    )
+        def prices(rate: Any) -> bool:  # the mirror is that rate x its dollars, to the cent (how _financial_derive_ad writes it)
+            return abs(Decimal(amount_usd) * Decimal(str(rate)) - amount_local) <= 1
+        if prices(MIN_EXCHANGE_RATE) or (ad_rate is not None and not prices(ad_rate)):
+            return None  # priced at the sentinel, or its rate was set alone (a generic PATCH put 9.7 beside $55 = 0.06 LYD: 533.5 LYD paid $489,041)
+        return trusted(Decimal(amount_local) / Decimal(amount_usd))
+    return ad_rate
 
 
 def _financial_delivery_collection_target(
@@ -6892,6 +6900,8 @@ def _financial_delivery_collection_target(
             continue
 
         rate = _financial_ad_spend_rate(ad, receipt)
+        if rate is None:  # the company-coverage refusal's rule: the office records the rate, nobody guesses it
+            raise HTTPException(status_code=409, detail="Linked ad debt has no usable exchange rate; the office must set the receipt's exchange rate first")
         total_usd += unpaid_minor
         total_local += int(
             (Decimal(unpaid_minor) * rate).quantize(
@@ -9740,7 +9750,7 @@ def _financial_patch_receipt_atomic(
             # cash target from linked unpaid Driver ads, but that target never
             # enters _financial_due_total before collection.
             _truth_allowed = ("amountCollectedFromCustomer" in clean or bool(completion_recorded_by)) and not (
-                str(old.get("status") or "") == "Paid" and bool(old.get("isPaid")))  # a bare "Delivered" flip zeroed Paid receipts
+                _receipt_paid_before_completion(old))  # the route's money-withholding rule; a bare "Delivered" flip zeroed Paid receipts
             if _truth_allowed:
                 _financial_apply_delivery_completion_truth(receipt_id, old, merged, ad_rows)
             _apply_coverage_settlement_truth(old, merged, due_total=_financial_due_total, delivery_truth_allowed=_truth_allowed,
@@ -12012,9 +12022,7 @@ def update_collection_item(
                 "feeDifferenceStatus",
                 "feeDiff",
                 "ownerCoveredExtraFee",
-                "ownerCoveredNotes",
-                "debtAmountLocal",
-                "debtAmountUSD",
+                "ownerCoveredNotes",  # never debtAmountLocal/USD: a client debt survived on office-paid receipts
                 "amountLocal",
                 "amountUSD",
                 "deliveredAt",
@@ -12189,7 +12197,7 @@ def update_collection_item(
                 if fee_paid_by not in _DELIVERY_FEE_PAYERS:
                     raise HTTPException(status_code=400, detail="deliveryFeePaidBy must be 'customer' or 'shop'")
 
-                # Preserve debt baseline (what customer SHOULD pay)
+                # Preserve debt baseline (what customer SHOULD pay): server-owned, never the client's figure
                 debt_local = _as_float(data.get("debtAmountLocal"))
                 if debt_local is None:
                     debt_local = _as_float(data.get("amountLocal")) or 0.0
@@ -12267,11 +12275,10 @@ def update_collection_item(
                 else:
                     updates["status"] = "Not Paid"
                     updates["isPaid"] = False
-                if str(data.get("status") or "") == "Paid" or data.get("isPaid") is True:
+                if _receipt_paid_before_completion(data):  # the completion truth skips on this same rule (either flag)
                     for _k in ("amountCollectedFromCustomer", "paymentResult", "overpaidAmount", "remainingDue", "amountLocal", "amountUSD", "status", "isPaid", "payments", "paymentMethod"):
                         updates.pop(_k, None)  # paid in the office before the run: proof and fee fields stand, the settled money (and its payment rows) does not move
-                    if str(data.get("status") or "") == "Paid" and data.get("isPaid") is True:
-                        updates["amountCollectedFromCustomer"] = 0.0  # the office holds it, not the driver (screens fell back to amountLocal); completion truth stays skipped
+                    updates["amountCollectedFromCustomer"] = 0.0  # the office holds it, not the driver (screens fell back to amountLocal); completion truth stays skipped
 
             if desired == "Canceled":
                 reason = sanitize_str(str(updates.get("deliveryCancelReason") or ""))[:500]

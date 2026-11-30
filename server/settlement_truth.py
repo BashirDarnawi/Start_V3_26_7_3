@@ -11,6 +11,9 @@ before persistence (main.py's atomic receipt patch):
   receipt outside the delivery flow, keep ``amountUSD`` equal to CUSTOMER
   cash only (the company share lives in ``companyCoveredUSD``).
 
+``receipt_paid_before_completion`` is the one "already paid in the office"
+rule the delivery route and both completion gates share.
+
 Main-owned helpers (the delivery collection target and rate validator) and
 the overpay constants are injected so this module stays free of main.py's
 import cycle, mirroring company_debt_coverage.py.
@@ -55,6 +58,79 @@ def _row_rate2_at(row: dict[str, Any], trusted_rate: Decimal) -> float:
     return float(rate2)
 
 
+def receipt_paid_before_completion(receipt: dict[str, Any]) -> bool:
+    """True when the office was paid before the delivery run (either paid flag).
+
+    ONE rule for every completion gate: the delivery route withholds the
+    completion money on exactly this test, so the completion truth must skip
+    on exactly this test too. Old rows can carry a single paid flag (status
+    "Paid" without isPaid, or isPaid without a status). Requiring BOTH let an
+    admin completion re-derive such a receipt from the collected amount the
+    route had already withheld (so 0): its $100 office payment became $0 and
+    the whole debt came back.
+    """
+    return str(receipt.get("status") or "") == "Paid" or receipt.get("isPaid") is True
+
+
+def _stored_rate_counts_method_units(receipt: dict[str, Any]) -> bool:
+    """True when the receipt's exchangeRate is a one-row plan's own Rate 2, not LYD per USD.
+
+    The receipt form stores a single payment row's Rate 2 verbatim as the
+    receipt's exchangeRate, and a non-dollar row reads amount / Rate 2 (see
+    _row_rate2_at). When that row's Rate 1 is not 1 (Libyana 0.70, Madar 0.75)
+    its Rate 2 counts the method's own units per USD; its LYD (amount x Rate 1)
+    over its dollars is the LYD rate. A Rate 1 at or below the 0.001 clamp adds
+    no LYD, so such a debt's LYD is no rate and the stored one keeps its meaning.
+    """
+    plan = receipt.get("plannedPayments") or receipt.get("payments")
+    rows = []
+    for row in plan if isinstance(plan, list) else []:
+        try:
+            if isinstance(row, dict) and float(row.get("amount") or 0) > 0:
+                rows.append(row)
+        except (TypeError, ValueError, OverflowError):
+            return False
+    if len(rows) != 1 or str(rows[0].get("method") or "") in _USD_ROW_METHODS:
+        return False
+    try:
+        rate1 = Decimal(str(rows[0].get("rate")))
+    except ArithmeticError:  # decimal.InvalidOperation: missing or not a number
+        return False
+    return rate1.is_finite() and rate1 > Decimal(str(MIN_EXCHANGE_RATE)) and rate1 != 1
+
+
+# The completion form seeds a dollar row's Rate 1 with the receipt's own stored
+# rate (_deliveryDefaultRate1): as stored, or rounded to the cent by the method
+# switch (toFixed(2)), so half a cent either way.
+_RATE1_SEED_SLACK = Decimal("0.005")
+
+
+def _priced_at(row: Any, rate: Decimal) -> bool:
+    """True for a dollar row whose LYD (amount x Rate 1) the completion form priced at ``rate``."""
+    if not isinstance(row, dict) or str(row.get("method") or "") not in _USD_ROW_METHODS:
+        return False
+    try:
+        rate1 = Decimal(str(row.get("rate")))
+    except ArithmeticError:  # decimal.InvalidOperation: missing or not a number
+        return False
+    return rate1.is_finite() and abs(rate1 - rate) <= _RATE1_SEED_SLACK
+
+
+def _local_priced_at(payments: Any, rate: Decimal, collected_local: int) -> int:
+    """LYD minor units the dollar rows priced at ``rate`` account for, never more than was collected."""
+    total = Decimal(0)
+    for row in payments if isinstance(payments, list) else []:
+        if not _priced_at(row, rate):
+            continue
+        try:
+            amount = Decimal(str(row.get("amount") or 0))
+        except ArithmeticError:  # decimal.InvalidOperation: not a number
+            continue
+        if amount.is_finite() and amount > 0:
+            total += amount * Decimal(str(row.get("rate"))) * 100
+    return int(min(total, Decimal(max(collected_local, 0))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
 def apply_delivery_completion_truth(
     receipt_id: str,
     old: dict[str, Any],
@@ -72,7 +148,7 @@ def apply_delivery_completion_truth(
         or str(old.get("deliveryStatus") or "").strip() == "Delivered"
         # A bare status flip on a receipt already paid in the office keeps its
         # payment (the completion form's own pre-computed money still applies).
-        or (str(old.get("status") or "") == "Paid" and bool(old.get("isPaid")))
+        or receipt_paid_before_completion(old)
     ):
         return
 
@@ -84,13 +160,28 @@ def apply_delivery_completion_truth(
         "amountCollectedFromCustomer",
     )
 
-    trusted_rate: Decimal | None = None
-    if target["source"] == "linked_ads" and debt_usd > 0 and debt_local > 0:
-        trusted_rate = Decimal(debt_local) / Decimal(debt_usd)
-    if trusted_rate is None:
-        trusted_rate = valid_rate(old.get("exchangeRate"))
-    if trusted_rate is None and debt_usd > 0 and debt_local > 0:
-        trusted_rate = Decimal(debt_local) / Decimal(debt_usd)
+    # The debt's own LYD/USD ratio converts when the stored exchangeRate is not
+    # LYD per USD: a linked-ads target (priced from its ads' rates); a receipt
+    # planned as ONE Libyana / Madar row, whose stored rate is that row's own
+    # Rate 2 (units per USD: 13.857 for a 9.70 cash rate), so dividing an exact
+    # 700 LYD by it credited $50.52 of the promised $72.18; or the 1 that
+    # validate_exchange_rate stores for junk (485 LYD on a $50 / 485 LYD debt
+    # paid $485). The ratio must be a real rate too: a linked-ads debt priced at
+    # the 0.001 sentinel turned 485 LYD on a $50 debt into $485,000.
+    stored_rate = valid_rate(old.get("exchangeRate"))
+    ratio_rate = valid_rate(Decimal(debt_local) / Decimal(debt_usd)) if debt_usd > 0 and debt_local > 0 else None
+    stored_is_lyd = stored_rate is not None and stored_rate != 1 and not _stored_rate_counts_method_units(old)
+    by_ratio = ratio_rate is not None and (target["source"] == "linked_ads" or not stored_is_lyd)
+    trusted_rate: Decimal | None = ratio_rate if by_ratio else (stored_rate or ratio_rate)
+    # But the completion form prices a DOLLAR row's LYD at the stored rate,
+    # whatever that rate means (Rate 1 = the receipt's exchangeRate), and every
+    # installed phone bundle keeps that seed: $72.18 of USD cash on that Libyana
+    # plan arrives as 1000.2 LYD, which the ratio alone credits as $103.13. That LYD
+    # converts back at the rate it was priced at, the rest at the ratio. Never
+    # at the sentinel (valid_rate refuses it), and a linked-ads debt priced at a
+    # real stored rate already has that rate as its ratio.
+    priced_rate = stored_rate if by_ratio and not (target["source"] == "linked_ads" and stored_is_lyd) else None
+    priced_local = _local_priced_at(merged.get("payments"), priced_rate, collected_local) if priced_rate else 0
 
     # Company coverage is stored in USD; the driver's cash math is LYD. The
     # debt's own USD/LYD ratio is the exact converter (covered money is a
@@ -156,8 +247,11 @@ def apply_delivery_completion_truth(
         remaining_due = -diff
 
     if trusted_rate:
+        collected_usd_exact = Decimal(collected_local - priced_local) / trusted_rate
+        if priced_local:
+            collected_usd_exact += Decimal(priced_local) / priced_rate
         collected_usd = int(
-            (Decimal(collected_local) / trusted_rate).quantize(
+            collected_usd_exact.quantize(
                 Decimal("1"), rounding=ROUND_HALF_UP
             )
         )
@@ -173,8 +267,10 @@ def apply_delivery_completion_truth(
         # The stored rows must reproduce the dollars credited above. A row kept
         # at the driver's default rate re-derived other money on the next
         # office edit (a no-op save raised or cut the customer's USD credit).
+        # A dollar row priced at the stored rate keeps backing its own dollars.
         merged["payments"] = [
-            {**row, "rate2": _row_rate2_at(row, trusted_rate)} if isinstance(row, dict) else row
+            {**row, "rate2": _row_rate2_at(row, priced_rate if priced_rate and _priced_at(row, priced_rate) else trusted_rate)}
+            if isinstance(row, dict) else row
             for row in merged["payments"]
         ]
     if target["source"] == "linked_ads" and trusted_rate:

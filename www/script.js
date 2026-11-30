@@ -9073,6 +9073,7 @@ const _SERVER_REFUSAL_AR = [
   [/^Cannot change (?:delivery )?status from '(.+?)' - this is a terminal state.*/, (m, s) => `حالة هذا التوصيل «${trStatus(s)}» نهائية ولا يمكن تغييرها؛ حدّث القائمة.`],
   [/^Cannot change status from '(.+?)' to '(.+?)' - a delivery job cannot be reopened.*/, (m, a, b) => `لا يُنقل التوصيل من «${trStatus(a)}» إلى «${trStatus(b)}»: مهمة التوصيل لا يُعاد فتحها ولا ترجع للخلف.`],
   ['Collected amount far exceeds the delivery debt', 'المبلغ المحصّل أكبر بكثير من دين التوصيل. تأكد من المبلغ (ربما أصفار زائدة) أو اطلب تأكيد المكتب.', 'The collected amount is far above the delivery debt. Check the amount (extra zeros?) or ask the office to confirm.'],
+  ['Linked ad debt has no usable exchange rate', 'دين الإعلان المرتبط بهذا الوصل ليس له سعر صرف صالح، فلا يمكن احتساب المبلغ المحصّل. اطلب من المكتب تحديد سعر صرف الوصل ثم أعد المحاولة.', "The ad debt linked to this receipt has no usable exchange rate, so the collected cash cannot be counted. Ask the office to set the receipt's exchange rate, then try again."],
   ['An accepted delivery job cannot move back', 'التوصيل المقبول لا يعود إلى «بحاجة توصيل»؛ ألغِه أو احذف المهمة.'],
   ['A finished delivery job keeps its driver', 'التوصيل المنتهي يبقى مع سائقه ولا يُحوَّل إلى سائق آخر.'],
   [/^(Assign an|deliveryPersonId must be an) active delivery user.*/, 'اختر سائق توصيل نشطاً.']
