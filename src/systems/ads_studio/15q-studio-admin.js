@@ -297,6 +297,12 @@ function renderStudioAdminProblem(slot, retryCode, testId) {
   return '';
 }
 
+// A read that failed while its page is on screen (Refresh, or the minute's re-read) says so above what was read
+// before, as the alerts list does: renderStudioAdminProblem speaks only while nothing was read yet.
+function renderStudioAdminReadFailed(slot, testId) {
+  return slot.value !== null && slot.error && !slot.promise ? `<p class="studio-desk-problem" role="alert" data-testid="${studioEsc(testId)}-read-problem">${studioEsc(slot.error.text || '')}</p>` : '';
+}
+
 function renderStudioAdminPageHead(id, extra = '') {
   const page = studioAdminPage(id);
   if (!page) return '';
@@ -552,7 +558,9 @@ function renderStudioAdminQueues(operations) {
 function renderStudioAdminCapacity(operations) {
   const capacity = operations && operations.capacity && typeof operations.capacity === 'object' ? operations.capacity : {};
   const intake = capacity.intake && typeof capacity.intake === 'object' ? capacity.intake : {};
-  const sends = capacity.sendsPerDay && typeof capacity.sendsPerDay === 'object' ? capacity.sendsPerDay : {};
+  // The server's name (compute_operations): sendsPerDay7d = {average, max} of the sends a Tripoli day over the queue
+  // window. This line read "sendsPerDay", which no server sends, and always said "— / —".
+  const sends = capacity.sendsPerDay7d && typeof capacity.sendsPerDay7d === 'object' ? capacity.sendsPerDay7d : {};
   return `<section class="studio-desk-box" data-testid="studio-admin-capacity"><h3 class="studio-desk-h3">${studioEsc(adsStudioText('Capacity', 'السعة'))}</h3>
     ${renderStudioAdminLine(adsStudioText('Intake', 'الاستقبال'), intake.open === false ? adsStudioText('paused', 'متوقف مؤقتاً') : adsStudioText(`open, cap ${studioAdminNumber(intake.maxSubmissionsPerDay)} a day`, `مفتوح، الحد ${studioAdminNumber(intake.maxSubmissionsPerDay)} يومياً`), intake.open === false ? 'amber' : 'green')}
     ${renderStudioAdminLine(adsStudioText('Sends today', 'الإرسالات اليوم'), `${studioAdminNumber(capacity.submissionsToday)}${capacity.usedPercent !== null && capacity.usedPercent !== undefined ? ` (${studioAdminNumber(capacity.usedPercent, 1)}% ${adsStudioText('of the cap', 'من الحد')})` : ''}`)}
@@ -611,6 +619,12 @@ function renderStudioAdminDiagnostics() {
   const meta = operations.meta && typeof operations.meta === 'object' ? operations.meta : {};
   const token = meta.token && typeof meta.token === 'object' ? meta.token : {};
   const storage = operations.storage && typeof operations.storage === 'object' ? operations.storage : {};
+  // The last encrypted backup is storage.lastBackup = {enabled, at, bytes} (studio_diagnostics._last_backup); this
+  // line read storage.backup, which no server sends, and always said "none recorded". A size of 0 is not known:
+  // after a restart the operations worker takes the time from the newest file on disk, the size from the next backup.
+  const backup = storage.lastBackup && typeof storage.lastBackup === 'object' ? storage.lastBackup : {};
+  const backupAgo = studioAdminAgo(backup.at);
+  const backupSize = Number.isSafeInteger(backup.bytes) && backup.bytes > 0 ? ` (${studioAdminBytes(backup.bytes)})` : '';
   const baselines = report.baselines && typeof report.baselines === 'object' ? report.baselines : {};
   const baselineNames = { B1: ['Submit → decision (median hours)', 'الإرسال ← القرار (الوسيط بالساعات)'], B2: ['Sent back for changes (%)', 'أُعيدت للتعديل (%)'], B3: ['Holds older than 14 days', 'حجوزات أقدم من 14 يوماً'], B4: ['Ended, unsettled 7+ days', 'انتهت ولم تُسوَّ منذ 7 أيام أو أكثر'], B5: ['Draft → submit (median hours)', 'المسودة ← الإرسال (الوسيط بالساعات)'], B6: ['Account → first approval (median hours)', 'الحساب ← أول موافقة (الوسيط بالساعات)'] };
   const baselineLines = Object.entries(baselineNames).map(([key, [en, ar]]) => {
@@ -621,7 +635,7 @@ function renderStudioAdminDiagnostics() {
     ? adsStudioText('token check not set up', 'فحص الرمز غير مُعدّ')
     : token.checked ? `${token.isValid === true ? adsStudioText('valid', 'صالح') : adsStudioText('NOT valid', 'غير صالح')} · ${token.expiresNever ? adsStudioText('never expires', 'لا ينتهي') : adsStudioText(`${studioAdminNumber(token.daysLeft)} days left`, `بقي ${studioAdminNumber(token.daysLeft)} يوماً`)}` : adsStudioText('not checked yet', 'لم يُفحص بعد');
   const generated = report.generatedAt ? `<p class="studio-desk-note">${studioEsc(adsStudioText(`Generated ${studioAdminWhen(report.generatedAt)}. Counts only, no personal data.`, `أُنشئ ${studioAdminWhen(report.generatedAt)}. أرقام فقط، دون بيانات شخصية.`))}</p>` : '';
-  return head + generated
+  return head + renderStudioAdminReadFailed(slot, 'studio-admin-diagnostics') + generated
     + renderStudioAdminScanRow()
     + renderStudioAdminJobs(report.jobs)
     + renderStudioAdminQueues(operations)
@@ -633,7 +647,7 @@ function renderStudioAdminDiagnostics() {
         ${renderStudioAdminLine(adsStudioText('Meta connection', 'اتصال ميتا'), meta.connection && meta.connection.state ? String(meta.connection.state).slice(0, 20) : adsStudioText('unknown', 'غير معروف'), meta.connection && meta.connection.state === 'down' ? 'red' : 'slate')}
         ${renderStudioAdminLine(adsStudioText('Database size', 'حجم قاعدة البيانات'), storage.databaseBytes === null || storage.databaseBytes === undefined ? '—' : studioAdminBytes(storage.databaseBytes))}
         ${renderStudioAdminLine(adsStudioText('Rows (all types)', 'الصفوف (كل الأنواع)'), studioAdminNumber(storage.totalRows))}
-        ${renderStudioAdminLine(adsStudioText('Last backup', 'آخر نسخة احتياطية'), storage.backup && storage.backup.at ? `${studioAdminAgo(storage.backup.at)} (${studioAdminBytes(storage.backup.bytes)})` : adsStudioText('none recorded', 'لا شيء مسجل'))}
+        ${renderStudioAdminLine(adsStudioText('Last backup', 'آخر نسخة احتياطية'), backupAgo ? `${backupAgo}${backupSize}` : adsStudioText('none recorded', 'لا شيء مسجل'))}
       </section>`
     + `<section class="studio-desk-box" data-testid="studio-admin-baselines"><h3 class="studio-desk-h3">${studioEsc(adsStudioText('Baselines B1–B6 (before the pilot)', 'خطوط الأساس B1–B6 (قبل التجربة)'))}</h3>${baselineLines.join('')}</section>`;
 }
@@ -722,11 +736,16 @@ function renderStudioAdminCollisions() {
   const counts = report.counts && typeof report.counts === 'object' ? report.counts : {};
   const rows = Array.isArray(report.rows) ? report.rows.filter(row => row && typeof row === 'object') : [];
   const byReason = counts.byReason && typeof counts.byReason === 'object' ? counts.byReason : {};
+  // Two counts of collision_report, each under its own name: removable = the open rows with no money records,
+  // a customer's ad or an edited copy included (the script removes one only on the owner's signed choice);
+  // untouched = the D26 safe case, an imported copy nobody completed or edited, with no money and no customer.
+  // One line used to show the first under the second's name ("untouched copies").
   const summary = `<section class="studio-desk-box" data-testid="studio-admin-collision-counts" data-total="${Number(counts.total) || 0}"><h3 class="studio-desk-h3">${studioEsc(adsStudioText('Counts', 'الأعداد'))}</h3>
     ${renderStudioAdminLine(adsStudioText('Core ads that belong to the studio', 'إعلانات المدير التابعة للاستوديو'), studioAdminNumber(counts.total), Number(counts.total) > 0 ? 'amber' : 'green')}
     ${renderStudioAdminLine(adsStudioText('Open (no owner decision yet)', 'مفتوحة (دون قرار من المالك بعد)'), studioAdminNumber(counts.open))}
     ${renderStudioAdminLine(adsStudioText('Kept by decision', 'أُبقيت بقرار'), studioAdminNumber(counts.kept))}
-    ${renderStudioAdminLine(adsStudioText('Removable (untouched copies)', 'قابلة للحذف (نسخ لم تُمس)'), studioAdminNumber(counts.removable))}
+    ${renderStudioAdminLine(adsStudioText('Removable after the owner\'s choice (no money records)', 'قابلة للحذف بعد قرار المالك (دون سجلات أموال)'), studioAdminNumber(counts.removable))}
+    ${renderStudioAdminLine(adsStudioText('Untouched imported copies', 'نسخ مستوردة لم تُمس'), studioAdminNumber(counts.untouched))}
     ${renderStudioAdminLine(adsStudioText('With money records', 'لها سجلات أموال'), studioAdminNumber(counts.withMoney))}
     ${renderStudioAdminLine(adsStudioText('With a customer', 'لها عميل'), studioAdminNumber(counts.withCustomer))}
     ${renderStudioAdminLine(adsStudioText('By reason: studio code in the name / linked campaign', 'بحسب السبب: رمز الاستوديو في الاسم / حملة مربوطة'), `${studioAdminNumber(byReason.studio_name)} / ${studioAdminNumber(byReason.studio_campaign_id)}`)}
@@ -742,7 +761,7 @@ function renderStudioAdminCollisions() {
       <p class="studio-desk-note">${studioEsc(studioAdminCollisionWhy(row))}${row.importState ? ` · ${studioEsc(String(row.importState).slice(0, 30))}` : ''}${Number(spend.metaSpendMinor) > 0 ? ` · ${studioEsc(adsStudioText('Meta spend', 'صرف ميتا'))} ${studioEsc(`${studioMinorText(spend.metaSpendMinor)} ${String(spend.metaCurrency || 'USD').slice(0, 3)}`)}` : ''}</p>
     </li>`;
   }).join('')}</ul>` : renderStudioDeskEmpty('check', adsStudioText('No collision: the core books hold no studio ad', 'لا تعارض: دفاتر المدير لا تحوي إعلان استوديو'), '', 'studio-admin-collisions-empty');
-  return head + summary + list;
+  return head + renderStudioAdminReadFailed(slot, 'studio-admin-collisions') + summary + list;
 }
 
 // ------------------------------------------------------------------ settings forms
@@ -971,6 +990,7 @@ function studioAdminSave(key) {
   slot.error = '';
   slot.serverMessage = '';
   slot.conflict = '';
+  slot.readError = null;  // a failed reload's words give way to this save's outcome
   studioAdminRedraw();
   const generation = _studioAdmin.generation;
   const sentRaw = JSON.stringify(slot.raw);
@@ -1089,6 +1109,12 @@ function renderStudioAdminSetting(key) {
     : slot.error
       ? `<div class="studio-desk-problem" role="alert" data-testid="studio-admin-error"><p>${studioEsc(slot.error)}</p>${slot.serverMessage ? `<p class="studio-desk-code" dir="ltr" data-testid="studio-admin-server-message">${studioEsc(slot.serverMessage)}</p>` : ''}</div>`
       : '';
+  // A reload of the form on screen (Discard changes, or Reload after a 409) shows while it runs and, when it fails,
+  // says why: the form keeps what was typed and a conflict keeps Save off until a reload succeeds. The failure
+  // used to be drawn only before the first load, so both buttons seemed to do nothing.
+  const reload = slot.loading
+    ? `<p class="studio-desk-note" data-testid="studio-admin-setting-reloading">${studioEsc(adsStudioText('Reading the setting…', 'نقرأ الإعداد…'))}</p>`
+    : slot.readError ? `<p class="studio-desk-problem" role="alert" data-testid="studio-admin-reload-problem">${studioEsc(slot.readError.text || '')}</p>` : '';
   const saved = slot.savedAt && !slot.error ? `<p class="studio-desk-line" data-tone="green" data-testid="studio-admin-saved" data-version="${slot.version}"><span class="studio-desk-line-label">${studioEsc(adsStudioText(`Saved as version ${slot.version}.`, `حُفظ كنسخة ${slot.version}.`))}</span></p>` : '';
   const updated = slot.record && slot.record.updatedAt ? adsStudioText(`Version ${slot.version}, saved ${studioAdminWhen(slot.record.updatedAt)}.`, `النسخة ${slot.version}، حُفظت ${studioAdminWhen(slot.record.updatedAt)}.`) : adsStudioText('Never saved: the defaults are shown.', 'لم يُحفظ قط: تظهر القيم الافتراضية.');
   return head + about + env + `
@@ -1096,6 +1122,7 @@ function renderStudioAdminSetting(key) {
             <p class="studio-desk-note" data-testid="studio-admin-version">${studioEsc(updated)}</p>
             ${fields}
             ${conflict}
+            ${reload}
             ${saved}
             <div class="studio-desk-actions">
               <button type="submit" class="studio-v2-action is-primary" data-testid="studio-admin-save"${slot.saving || slot.conflict ? ' disabled aria-busy="true"' : ''}>${studioAdminIcon('save')}<span>${studioEsc(slot.saving ? adsStudioText('Saving…', 'جارٍ الحفظ…') : adsStudioText('Save', 'حفظ'))}</span></button>
