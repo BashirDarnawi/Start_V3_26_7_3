@@ -818,9 +818,11 @@ async function main() {
     assert.deepEqual(facts.unpaidReceipts.map(receipt => receipt.id), ['owed', 'zero']);
     assert.equal(facts.attentionCount, 2);
   });
-  // Bug hunt (b19): an ad saved before paymentStatus existed (the legacy isPaid, or neither) or with the old
-  // "customer" field was counted as "needs setup", like the month close on the server (operations.py _ad_needs_setup).
-  await test('Control Center: old-format ads are not "ads need setup"; an unfinished Meta import, no customer or no amount still are', async () => {
+  // Bug hunt (b19, f14b): an ad saved before paymentStatus existed (the legacy isPaid, or neither) or with the old
+  // "customer" field was counted as "needs setup". The line counts the list its "Open ads" button opens (the Ads
+  // screen's "Needs setup" tab); an ad with no customer or no amount is the month check's blocker on the server
+  // (operations.py _ad_needs_setup), which the month-close section shows with its own line.
+  await test('Control Center: "ads need setup" counts the unfinished Meta import "Open ads" lists, never an old-format ad', async () => {
     const { sandbox, state } = controlCenterFixture();
     state.ads = [
       { id: 'legacy_customer', customer: 'c1', page: 'p1', amountUSD: 12.34, status: 'Completed', spentUSD: 12.34 },
@@ -831,7 +833,7 @@ async function main() {
       { id: 'no_amount', customerId: 'c1', amountUSD: 0, paymentStatus: 'paid', status: 'Active' },
       { id: 'set_up', customerId: 'c1', amountUSD: 20, paymentStatus: 'paid', status: 'Active' }
     ];
-    assert.deepEqual(sandbox.getControlCenterFacts().setupAds.map(ad => ad.id), ['meta_draft', 'no_customer', 'no_amount']);
+    assert.deepEqual(sandbox.getControlCenterFacts().setupAds.map(ad => ad.id), ['meta_draft']);
   });
   await test('Control Center: a failing off-site copy, the rolling error rate and every closed month are shown (n=5, 11, 16, 13)', async () => {
     const { sandbox, state, run } = controlCenterFixture();
@@ -916,7 +918,7 @@ async function main() {
       { id: 'r_paid', customerId: 'c2', status: 'Paid', isPaid: true, amountUSD: 30, amountLocal: 150, exchangeRate: 5, createdAt: iso(0), collectionDate: iso(0), deliveryStatus: 'Office' }
     ];
     state.ads = [
-      { id: 'ad_setup', pageId: 'p1', status: 'Active', startDate: iso(0), endDate: iso(5 * day) },  // no customer, amount or payment
+      { id: 'ad_setup', pageId: 'p1', status: 'Active', startDate: iso(0), endDate: iso(5 * day), paymentStatus: 'pending_setup', isPaid: false, metaImportState: 'needs_completion' },  // a Meta import not completed: the Ads screen's "Needs setup" lists it
       { id: 'ad_done', customerId: 'c2', amountUSD: 20, paymentStatus: 'Paid', status: 'Active', startDate: iso(-9 * day), endDate: iso(-3 * day) },  // ended: waits for reconciliation
       { id: 'ad_dup', customerId: 'c2', amountUSD: 20, paymentStatus: 'Paid', status: 'Active', startDate: iso(0), endDate: iso(5 * day), metaSyncErrorCode: 'duplicate_link' },
       { id: 'ad_fail', customerId: 'c2', amountUSD: 20, paymentStatus: 'Paid', status: 'Active', startDate: iso(0), endDate: iso(5 * day), metaSyncErrorCode: 'token_expired' }
@@ -1001,6 +1003,7 @@ async function main() {
     assert.equal(state.receiptStatusFilter, 'unpaid');
     sandbox.controlCenterOpenAds('setup');
     assert.equal(state.adFilters.payment, 'pending_setup');
+    assert.equal(sandbox.getFilteredAds().length, lines['ads-setup'].count, 'the Ads list is as long as the line said');
     state.deliveryFilter = { status: 'Delivered' };
     sandbox.controlCenterOpenDeliveries();
     assert.deepEqual(JSON.parse(JSON.stringify(state.deliveryFilter)), {}, 'Deliveries opens unfiltered');

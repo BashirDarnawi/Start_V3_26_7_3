@@ -695,8 +695,12 @@ function controlCenterTimestamp(value) {
 }
 
 // One way of writing money on this screen: thousands separator, two decimals, the currency always shown.
+// In Arabic a signed number is its own left-to-right piece inside the dinar piece, as fmtLyd (07) and
+// analyticsLyd (12a) write it: alone in a right-to-left piece "-1,730.00" is drawn as "1,730.00-".
 function controlCenterLyd(value) {
-  return controlCenterPiece(`${controlCenterMoney(value)} ${ccText('LYD', 'د.ل')}`, true);
+  const text = controlCenterMoney(value);
+  if (state.language !== 'ar') return `${text} LYD`;
+  return controlCenterPiece(`${text[0] === '-' ? controlCenterPiece(text) : text} د.ل`, true);
 }
 function controlCenterUsd(value) {
   return controlCenterPiece(`$${controlCenterMoney(value)}`);
@@ -757,12 +761,13 @@ const CONTROL_CENTER_SETUP_TASK_AR = {
 function getControlCenterFacts() {
   const ads = getVisibleRecords(state.ads || []);
   const receipts = getVisibleRecords(state.receipts || []);
-  const setupAds = ads.filter(ad => {
-    if (typeof isMetaAdSetupPending === 'function' && isMetaAdSetupPending(ad)) return true;
-    // The month close's rule (operations.py _ad_needs_setup): the old "customer" field names the customer, and a
-    // missing paymentStatus is the legacy isPaid or the historical Paid default (getAdPaymentState), not setup work.
-    return !String(ad.customerId || ad.customer || '').trim() || Number(ad.amountUSD || 0) <= 0;
-  });
+  // Ads: its "Needs setup" tab (the list "Open ads" opens), the staff Home's rule too. It used to also
+  // count ads with no customer, a $0 amount or no paymentStatus: the Ads screen lists none of those
+  // there (an old ad with only isPaid, or neither field, reads as paid), so the line could never be
+  // followed or cleared. The month check (operations.py ads_need_setup) keeps its own wider rule.
+  const setupAds = typeof getAdsVisibleToCurrentUser === 'function' && typeof isMetaAdSetupPending === 'function'
+    ? getAdsVisibleToCurrentUser().filter(isMetaAdSetupPending)
+    : [];
   const unpaidReceipts = receipts.filter(receipt => {
     if (String(receipt.receiptType || '').toUpperCase() === 'TRANSFER_IN') return false;
     // Canceled/Lost/Destroyed receipts are settled history, not money the
@@ -874,11 +879,11 @@ function getControlCenterAttention(today, studio) {
     line('meta-duplicates', facts.metaDuplicates.length, 'amber',
       ccText(one(facts.metaDuplicates.length, 'ad shares its Meta ad with another', 'ads share one Meta ad'), one(facts.metaDuplicates.length, 'إعلان مرتبط بإعلان ميتا مستخدم في إعلان آخر', 'إعلانات مرتبطة بنفس إعلان ميتا')),
       ccText('Unlink the duplicate so both can sync again.', 'افصل الإعلان المكرر ليعود التزامن للاثنين.'),
-      ccText('Review', 'مراجعة'), "navigateTo('ads')"),
+      ccText('Review', 'مراجعة'), "controlCenterOpenAds('all')"),
     line('meta-retry', facts.metaFailures.length, 'rose',
       ccText(one(facts.metaFailures.length, 'Meta sync item needs a retry', 'Meta sync items need a retry'), one(facts.metaFailures.length, 'عنصر مزامنة ميتا يحتاج إعادة المحاولة', 'عناصر مزامنة ميتا تحتاج إعادة المحاولة')),
       ccText('The server keeps retrying; open Ads to inspect the affected rows.', 'يواصل الخادم إعادة المحاولة؛ افتح الإعلانات لمراجعة العناصر المتأثرة.'),
-      ccText('Review', 'مراجعة'), "navigateTo('ads')"),
+      ccText('Review', 'مراجعة'), "controlCenterOpenAds('all')"),
     line('reconciliation', today.reconciliation, 'blue',
       ccText(one(today.reconciliation, 'finished ad is waiting for reconciliation', 'finished ads are waiting for reconciliation'), one(today.reconciliation, 'إعلان منتهٍ بانتظار التسوية', 'إعلانات منتهية بانتظار التسوية')),
       ccText('Enter the real spend and return the rest.', 'أدخل الإنفاق الفعلي وأعد الباقي.'),
@@ -983,16 +988,30 @@ function refreshControlCenter() {
   loadControlCenterStatus(true);
 }
 
+// A button opens the list behind its number, as the staff Home's does: an earlier search, receipt link
+// (carried in the address as ?receipt=) or dropdown would leave only part of it.
 function controlCenterOpenAds(mode) {
+  state.adSearch = '';
+  state.adReceiptFilter = '';
   state.adFilters = { status: 'all', payment: 'all', page: 'all' };
   if (mode === 'setup') state.adFilters.payment = 'pending_setup';
   if (mode === 'unpaid') state.adFilters.payment = 'not_paid';
   navigateTo('ads');
 }
 
+// Every unpaid receipt: the customer and receipt links (carried in the address as ?customer= and
+// ?receipt=), the search and every dropdown left over from earlier work are dropped first, as
+// openCustomerReceipts does, so the list is as long as the number said.
 function controlCenterOpenReceipts() {
+  state.receiptSearch = '';
+  state.receiptCustomerFilter = '';
+  state.receiptRecordFilter = '';
   state.receiptStatusFilter = 'unpaid';
   state.receiptPaymentFilter = 'all';
+  state.receiptDateFilter = 'all';
+  state.receiptDebtFilter = 'all';
+  state.receiptCollectedFilter = 'all';
+  state.receiptSortBy = 'newest';
   navigateTo('receipts');
 }
 
@@ -1031,7 +1050,7 @@ function controlCenterChosenPeriod() {
 const CONTROL_CENTER_BLOCKER_OPEN = {
   ads_need_setup: ["controlCenterOpenAds('setup')", 'Open ads', 'فتح الإعلانات'],
   unpaid_receipts: ['controlCenterOpenReceipts()', 'Open receipts', 'فتح الوصولات'],
-  ads_still_running: ["navigateTo('ads')", 'Open ads', 'فتح الإعلانات'],
+  ads_still_running: ["controlCenterOpenAds('all')", 'Open ads', 'فتح الإعلانات'],
   deliveries_open: ['controlCenterOpenDeliveries()', 'Open deliveries', 'فتح التوصيل'],
   driver_cash_not_handed_over: ['controlCenterOpenDeliveries()', 'Open deliveries', 'فتح التوصيل']
 };
