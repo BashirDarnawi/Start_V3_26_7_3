@@ -10,8 +10,8 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 | | |
 |---|---|
 | Source files read | 49 |
-| Places where a text with an Arabic side is written | 8158 |
-| …of which have their English beside them | 7997 |
+| Places where a text with an Arabic side is written | 8159 |
+| …of which have their English beside them | 7998 |
 | Different English/Arabic pairs | 6067 |
 | Arabic texts with no English beside them in the code | 119 (in 161 places) |
 | English texts written with more than one Arabic | 243 |
@@ -38,9 +38,9 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | DELETED | تم الحذف (9) · محذوفة (2) · حذف (1) · محذوف (1) |
 | More | المزيد (12) · آخرون (1) |
 | Pages | الصفحات (11) · صفحات (2) |
+| Back | رجوع (7) · العودة (4) · السابق (1) |
 | Payment | الدفع (8) · الدفعات (1) · الدفعة (1) · حالة الدفع (1) · دفعة (1) |
 | Receipts | الوصولات (8) · وصولات (2) · الإيصالات (1) · وصل (1) |
-| Back | رجوع (7) · العودة (3) · السابق (1) |
 | CANCELED | ملغى (5) · ملغي (4) · أُلغيت (1) · تم الإلغاء (1) |
 | Delete | حذف (8) · احذف (2) · الحذف (1) |
 | Delivery | التوصيل (5) · توصيل (4) · سائق توصيل (2) |

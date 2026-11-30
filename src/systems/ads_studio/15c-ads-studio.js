@@ -520,6 +520,10 @@ function renderAdsStudioView() {
   const isAr = adsStudioIsAr();
   if (!adsStudioCanUse()) {
     if (adsStudioStartupLoading()) return renderAdsStudioLoadingState();  // a renewed plan may not be in the cache yet
+    // Help needs no plan: its buttons on this page (Ask about this, Open the ticket) open it here, with Back.
+    if (_adsStudioActiveTab === 'help' && typeof studioHelpClassicTab === 'function' && studioHelpClassicTab() && typeof renderStudioHelpClassic === 'function') {
+      return `<div class="studio-classic" dir="${isAr ? 'rtl' : 'ltr'}">${renderAdsStudioHeader()}<button type="button" data-ads-studio-help-back="1" onclick="setAdsStudioTab('dashboard')" class="studio-v2-action mb-4"><i data-lucide="${isAr ? 'arrow-right' : 'arrow-left'}"></i>${isAr ? 'العودة' : 'Back'}</button>${renderStudioHelpClassic()}</div>`;
+    }
     // In the studio shell the paywall's "Charge wallet" has nowhere else to go: keep the wallet form reachable,
     // with old campaigns above the activate card or without.
     const shellWallet = IS_STUDIO_SHELL && adsStudioCanViewOwn() ? `<div class="mt-6">${renderAdsStudioWallet()}</div>` : '';
@@ -663,8 +667,8 @@ function adsStudioEverLaunched(campaign) {
     || campaign?.everLinked === true || /^\d{1,40}$/.test(String(campaign?.lastLinkedMetaCampaignId || '').trim()));
 }
 
-// options.readOnly (a lapsed plan's list): no Edit, Submit, Duplicate or Extend (no builder is drawn then and the
-// server refuses a send without the plan); the money actions stay. An object, as Array.map passes the index there.
+// options.readOnly (a lapsed plan's list): no Edit, Submit, Duplicate, Extend, Delete or Archive (no builder is drawn
+// then, and the server refuses a send or a DELETE without the plan); the money actions stay. An object, as Array.map passes the index there.
 function renderAdsStudioCampaignCard(campaign, options = null) {
   const isAr = adsStudioIsAr();
   const readOnly = !!(options && options.readOnly === true);
@@ -707,7 +711,7 @@ function renderAdsStudioCampaignCard(campaign, options = null) {
   const canUnlink = statusValue === 'Approved' && adsStudioCanReview() && !!String(campaign.metaCampaignId || '').trim();  // a stopped request stays linked (server)
   // Archiving an Approved campaign with captured money would forfeit it —
   // the server refuses; do not offer the dead-end button.
-  const canDelete = ['Draft', 'Changes Requested', 'Approved', 'Rejected', 'Stopped'].includes(statusValue)
+  const canDelete = !readOnly && ['Draft', 'Changes Requested', 'Approved', 'Rejected', 'Stopped'].includes(statusValue)
     && canActOnRecord('adCampaignRequests', 'delete', campaign.createdBy)
     && !(statusValue === 'Approved' && paidMinorEarly > 0);
   const chip = (icon, text, tone = '') => `<span class="sc-chip${tone}"><i data-lucide="${icon}"></i>${text}</span>`;

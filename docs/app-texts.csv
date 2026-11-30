@@ -779,7 +779,7 @@
 "Available: money you can use now for a new ad request.","المتاح: مال يمكنك استخدامه الآن لطلب إعلان جديد.",1,"systems/ads_studio/15o-studio-pages.js"
 "Avg Rate:","متوسط السعر:",1,"14-forms.js"
 "Back","السابق",1,"systems/ads_studio/15c-ads-studio.js"
-"Back","العودة",3,"15b-clothes.js systems/ads_studio/15c-ads-studio.js"
+"Back","العودة",4,"15b-clothes.js systems/ads_studio/15c-ads-studio.js"
 "Back","رجوع",7,"12c-services-wallet.js 12d-manager-shell.js 13-filters-helpers.js 15-modals.js systems/ads_studio/15f-social-studio.js systems/ads_studio/15h-studio-shell.js"
 "Back Online","عاد الاتصال",1,"10-live-sync.js"
 "Back to pages","العودة إلى الصفحات",2,"systems/ads_studio/15o-studio-pages.js"

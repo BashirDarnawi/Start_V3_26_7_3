@@ -191,11 +191,11 @@ async function main() {
     assert(f.run('_adsStudioDraft.name') === 'Half written', 'the draft in memory is kept for when the plan is active again');
   });
 
-  await check('the lapsed list keeps every money control: Stop & refund, Withdraw, Delete and Archive, with the search box and the activate card', () => {
+  // Delete / Archive is not offered: the server's DELETE needs the plan (scripts/bughunt/studio-lapsed-help.test.js).
+  await check('the lapsed list keeps every money control: Stop & refund and Withdraw, with the search box and the activate card', () => {
     const f = studio();
     const html = String(f.run('renderAdsStudioView()'));
-    const want = ["stopAdsStudioCampaign('adreq_paid'", "openAdsStudioWithdraw('adreq_wait')", "deleteAdsStudioCampaign('adreq_draft'",
-      "deleteAdsStudioCampaign('adreq_back'", "deleteAdsStudioCampaign('adreq_done'", 'oninput="onAdsStudioSearch(this.value)"', "showSubscriptionModal('ad_maker', 'ad_maker')"];
+    const want = ["stopAdsStudioCampaign('adreq_paid'", "openAdsStudioWithdraw('adreq_wait')", 'oninput="onAdsStudioSearch(this.value)"', "showSubscriptionModal('ad_maker', 'ad_maker')"];
     const missing = want.filter(piece => !html.includes(piece));
     assert(!missing.length, `missing: ${missing.join(' | ')}`);
     assert(NAMES.every(name => html.includes(name)), 'every request stays listed');
