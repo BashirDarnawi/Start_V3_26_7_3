@@ -90,11 +90,15 @@ function _adFundingReceiptRateLYD(ad, receiptsById) {
   // receiptsById (from the snapshot) holds the row find() would pick; other callers still scan.
   const receipts = state.receipts || [];
   const find = id => (id ? (receiptsById ? receiptsById.get(String(id)) || null : receipts.find(r => r && !r._deleted && String(r.id) === String(id))) : null);
+  // The receipt's saved LYD first (getCustomerStats' receiptRateById rule): a single
+  // Libyana/Madar row stores Rate 2 (method units per USD) as exchangeRate, so 1000
+  // Libyana = 700 LYD would price at 13.857 and book 1000 LYD. Rate 1 = 0 methods
+  // (Bank Transfer LYD, Sadad, LTT) save amountLocal 0 and keep their exchangeRate.
   const rateOf = r => {
-    const explicit = analyticsNumber(r?.exchangeRate);
-    if (explicit > 0) return explicit;
     const usd = analyticsNumber(r?.amountUSD), local = analyticsNumber(r?.amountLocal);
-    return usd > 0 && local > 0 ? local / usd : 0;
+    if (usd > 0 && local > 0) return local / usd;
+    const explicit = analyticsNumber(r?.exchangeRate);
+    return explicit > 0 ? explicit : 0;
   };
   for (const key of ['receiptAllocations', 'dueAllocations', 'mergedPaidAllocations']) {
     let total = 0, weighted = 0;
@@ -207,7 +211,9 @@ function buildAdProfitabilitySnapshot(purchases, ads) {
       saleRateLYD,
       costLYD,
       recognizedRevenueLYD,
-      knownProfitLYD: paid ? recognizedRevenueLYD - costLYD : (writtenOff ? -costLYD : 0),
+      // Paid spend without a sale rate stays out of profit, like unpaid spend: its dollars
+      // still leave the FIFO lots (costLYD), but neither side is counted until it is priced.
+      knownProfitLYD: paid ? (saleRateLYD > 0 ? recognizedRevenueLYD - costLYD : 0) : (writtenOff ? -costLYD : 0),
       allocations
     });
   }
@@ -219,6 +225,9 @@ function buildAdProfitabilitySnapshot(purchases, ads) {
   const inventoryUSD = visibleLots.reduce((sum, lot) => sum + lot.remainingUSD, 0);
   const inventoryCostLYD = visibleLots.reduce((sum, lot) => sum + lot.remainingUSD * lot.rateLYD, 0);
   const paidRows = rows.filter(row => row.paid);
+  // "Facebook cost" and "priced paid spend" pair with the recognized revenue, so
+  // missing-sale-rate rows (listed on their own below) are left out of both.
+  const pricedPaidRows = paidRows.filter(row => row.saleRateLYD > 0);
   const writtenOffRows = rows.filter(row => row.writtenOff);
   return {
     lots: visibleLots,
@@ -232,8 +241,8 @@ function buildAdProfitabilitySnapshot(purchases, ads) {
     actualSpendUSD: rows.reduce((sum, row) => sum + row.actualSpendUSD, 0),
     paidActualSpendUSD: paidRows.reduce((sum, row) => sum + row.actualSpendUSD, 0),
     paidRevenueLYD: paidRows.reduce((sum, row) => sum + row.recognizedRevenueLYD, 0),
-    paidCostLYD: paidRows.reduce((sum, row) => sum + row.costLYD, 0),
-    paidCoveredUSD: paidRows.reduce((sum, row) => sum + row.coveredUSD, 0),
+    paidCostLYD: pricedPaidRows.reduce((sum, row) => sum + row.costLYD, 0),
+    paidCoveredUSD: pricedPaidRows.reduce((sum, row) => sum + row.coveredUSD, 0),
     writtenOffCostLYD: writtenOffRows.reduce((sum, row) => sum + row.costLYD, 0),
     writtenOffSpendUSD: writtenOffRows.reduce((sum, row) => sum + row.actualSpendUSD, 0),
     knownGrossProfitLYD: paidRows.reduce((sum, row) => sum + row.knownProfitLYD, 0) + writtenOffRows.reduce((sum, row) => sum + row.knownProfitLYD, 0),
@@ -371,9 +380,13 @@ function renderAnalyticsBreakdownDialog() {
   }
   const isAr = state.language === 'ar';
   const data = buildAnalyticsBreakdown(_analyticsBreakdownState.metric, _analyticsBreakdownState.granularity);
-  const maxValue = Math.max(1, ...data.periods.map(row => row.primaryUSD + row.secondaryUSD));
   const showProfit = isCurrentUserAdmin() && _analyticsBreakdownState.metric === 'ad-revenue';
   const metric = _analyticsBreakdownState.metric;
+  // analytics.viewSensitive gates the collected-vs-outstanding amounts on the
+  // Collection Status card; its breakdown shows them on the same terms. Without it
+  // the dialog keeps the counts (the card's n/m) and leaves every amount out.
+  const showMoney = metric !== 'collection-status' || can('analytics', 'viewSensitive');
+  const maxValue = Math.max(1, ...data.periods.map(row => (showMoney ? row.primaryUSD + row.secondaryUSD : row.count)));
   const labels = metric === 'collection-status'
     ? { primary: isAr ? 'محصل' : 'Collected', secondary: isAr ? 'غير محصل' : 'Outstanding' }
     : metric === 'ad-revenue'
@@ -403,24 +416,24 @@ function renderAnalyticsBreakdownDialog() {
         </div>
         <div class="grid grid-cols-2 ${showProfit ? 'sm:grid-cols-4' : 'sm:grid-cols-3'} gap-3 mb-6">
           <div class="rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 p-4"><p class="text-xs text-slate-500">${isAr ? 'السجلات' : 'Records'}</p><p class="text-xl font-bold">${totals.count}</p></div>
-          <div class="rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 p-4"><p class="text-xs text-slate-500">${labels.primary}</p><p class="text-xl font-bold">${analyticsUsd(totals.primary)}</p></div>
-          ${labels.secondary ? `<div class="rounded-2xl bg-amber-50 dark:bg-amber-950/40 p-4"><p class="text-xs text-slate-500">${labels.secondary}</p><p class="text-xl font-bold">${analyticsUsd(totals.secondary)}</p></div>` : ''}
+          ${showMoney ? `<div class="rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 p-4"><p class="text-xs text-slate-500">${labels.primary}</p><p class="text-xl font-bold">${analyticsUsd(totals.primary)}</p></div>` : ''}
+          ${showMoney && labels.secondary ? `<div class="rounded-2xl bg-amber-50 dark:bg-amber-950/40 p-4"><p class="text-xs text-slate-500">${labels.secondary}</p><p class="text-xl font-bold">${analyticsUsd(totals.secondary)}</p></div>` : ''}
           ${showProfit ? `<div class="rounded-2xl bg-cyan-50 dark:bg-cyan-950/40 p-4"><p class="text-xs text-slate-500">${isAr ? 'ربح معروف' : 'Known profit'}</p><p class="text-xl font-bold">${analyticsLyd(totals.profit)}</p></div>` : ''}
         </div>
         <div class="space-y-2 mb-6" aria-label="Trend chart">
           ${data.periods.map(row => `<div class="grid grid-cols-[64px_1fr_90px] sm:grid-cols-[90px_1fr_120px] items-center gap-3 text-xs">
             <span class="text-slate-500">${analyticsEscape(row.label)}</span>
             <div class="h-5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
-              <div class="h-full bg-indigo-500" style="width:${Math.max(0, row.primaryUSD / maxValue * 100)}%"></div>
-              ${row.secondaryUSD ? `<div class="h-full bg-amber-400" style="width:${Math.max(0, row.secondaryUSD / maxValue * 100)}%"></div>` : ''}
+              <div class="h-full bg-indigo-500" style="width:${Math.max(0, (showMoney ? row.primaryUSD : row.count) / maxValue * 100)}%"></div>
+              ${showMoney && row.secondaryUSD ? `<div class="h-full bg-amber-400" style="width:${Math.max(0, row.secondaryUSD / maxValue * 100)}%"></div>` : ''}
             </div>
-            <span class="font-semibold text-right">${analyticsUsd(row.primaryUSD)}</span>
+            <span class="font-semibold text-right">${showMoney ? analyticsUsd(row.primaryUSD) : row.count}</span>
           </div>`).join('')}
         </div>
         <div class="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-700">
           <table class="w-full min-w-[620px] text-sm">
-            <thead class="bg-slate-50 dark:bg-slate-800"><tr><th class="p-3 text-left">${isAr ? 'الفترة' : 'Period'}</th><th class="p-3 text-right">${isAr ? 'العدد' : 'Count'}</th><th class="p-3 text-right">${labels.primary}</th>${labels.secondary ? `<th class="p-3 text-right">${labels.secondary}</th>` : ''}${showProfit ? `<th class="p-3 text-right">${isAr ? 'الربح المعروف' : 'Known profit'}</th>` : ''}</tr></thead>
-            <tbody>${data.periods.slice().reverse().map(row => `<tr class="border-t border-slate-100 dark:border-slate-800"><td class="p-3 font-medium">${analyticsEscape(row.label)}</td><td class="p-3 text-right">${row.count}</td><td class="p-3 text-right">${analyticsUsd(row.primaryUSD)}</td>${labels.secondary ? `<td class="p-3 text-right">${analyticsUsd(row.secondaryUSD)}</td>` : ''}${showProfit ? `<td class="p-3 text-right ${row.profitLYD >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${analyticsLyd(row.profitLYD)}</td>` : ''}</tr>`).join('')}</tbody>
+            <thead class="bg-slate-50 dark:bg-slate-800"><tr><th class="p-3 text-left">${isAr ? 'الفترة' : 'Period'}</th><th class="p-3 text-right">${isAr ? 'العدد' : 'Count'}</th>${showMoney ? `<th class="p-3 text-right">${labels.primary}</th>` : ''}${showMoney && labels.secondary ? `<th class="p-3 text-right">${labels.secondary}</th>` : ''}${showProfit ? `<th class="p-3 text-right">${isAr ? 'الربح المعروف' : 'Known profit'}</th>` : ''}</tr></thead>
+            <tbody>${data.periods.slice().reverse().map(row => `<tr class="border-t border-slate-100 dark:border-slate-800"><td class="p-3 font-medium">${analyticsEscape(row.label)}</td><td class="p-3 text-right">${row.count}</td>${showMoney ? `<td class="p-3 text-right">${analyticsUsd(row.primaryUSD)}</td>` : ''}${showMoney && labels.secondary ? `<td class="p-3 text-right">${analyticsUsd(row.secondaryUSD)}</td>` : ''}${showProfit ? `<td class="p-3 text-right ${row.profitLYD >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${analyticsLyd(row.profitLYD)}</td>` : ''}</tr>`).join('')}</tbody>
           </table>
         </div>
         ${metric === 'collection-status' ? `<button type="button" onclick="openOutstandingReceiptsFromAnalytics()" class="mt-5 w-full sm:w-auto px-5 py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-semibold">${isAr ? 'عرض الوصولات غير المحصلة' : 'View outstanding receipts'}</button>` : ''}
@@ -466,7 +479,14 @@ function closeAnalyticsBreakdown(restoreFocus = true) {
 
 function openOutstandingReceiptsFromAnalytics() {
   closeAnalyticsBreakdown(false);
-  state.receiptCollectedFilter = 'not-collected';
+  // A filter left from earlier (the Control Center's status 'unpaid', a search, a
+  // customer) would hide the paid-but-not-collected receipts this button promises.
+  // Clear the customer and record filters before navigateTo so no stale ?customer=
+  // or ?receipt= goes into the URL; the quick filter resets the dropdowns.
+  state.receiptSearch = '';
+  state.receiptCustomerFilter = '';
+  state.receiptRecordFilter = '';
+  applyReceiptQuickFilter('not-collected', true);
   navigateTo('receipts');
 }
 
@@ -488,13 +508,13 @@ function renderProfitabilityPanel(snapshot, isAr) {
         <div class="rounded-2xl ${profitPositive ? 'bg-cyan-50 dark:bg-cyan-950/30' : 'bg-rose-50 dark:bg-rose-950/30'} p-4"><p class="text-xs text-slate-500">${isAr ? 'الربح الإجمالي المعروف' : 'Known gross profit'}</p><p class="text-xl font-bold ${profitPositive ? 'text-cyan-700' : 'text-rose-700'}">${analyticsLyd(snapshot.knownGrossProfitLYD)}</p><p class="text-xs text-slate-500 mt-1">${isAr ? 'الإيراد ناقص تكلفة الدولار' : 'revenue minus dollar cost'}</p></div>
         <div class="rounded-2xl bg-indigo-50 dark:bg-indigo-950/30 p-4"><p class="text-xs text-slate-500">${isAr ? 'مخزون الدولار المتبقي' : 'Remaining USD inventory'}</p><p class="text-xl font-bold text-indigo-700">${analyticsUsd(snapshot.inventoryUSD)}</p><p class="text-xs text-slate-500 mt-1">${analyticsLyd(snapshot.inventoryCostLYD)} ${isAr ? 'تكلفة' : 'cost'}</p></div>
       </div>
-      ${(snapshot.unpricedSpendUSD > 0 || snapshot.missingSaleRateUSD > 0 || snapshot.unpaidSpendUSD > 0) ? `<div class="mt-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-sm text-amber-800 dark:text-amber-200">
+      ${(snapshot.unpricedSpendUSD > 0 || snapshot.missingSaleRateUSD > 0 || snapshot.unpaidSpendUSD > 0 || snapshot.writtenOffSpendUSD > 0) ? `<div class="mt-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-sm text-amber-800 dark:text-amber-200">
         <strong>${isAr ? 'يحتاج إكمال:' : 'Needs attention:'}</strong>
         ${snapshot.unpaidSpendUSD > 0 ? `${isAr ? 'إنفاق على إعلانات غير مدفوعة (دولارات استُهلكت ولم تُحصَّل بعد)' : 'spend on unpaid ads (dollars used, not yet billed)'}: ${analyticsUsd(snapshot.unpaidSpendUSD)}.` : ''}
         ${snapshot.writtenOffSpendUSD > 0 ? ` ${isAr ? 'إنفاق مشطوب (لن يُدفع، محسوب كخسارة)' : 'written-off spend (will not be paid, counted as a loss)'}: ${analyticsUsd(snapshot.writtenOffSpendUSD)} = ${analyticsLyd(snapshot.writtenOffCostLYD)}.` : ''}
         ${snapshot.unpricedSpendUSD > 0 ? `${isAr ? 'إنفاق بلا تكلفة دولار' : 'spend without a recorded dollar cost'}: ${analyticsUsd(snapshot.unpricedSpendUSD)}.` : ''}
         ${snapshot.missingSaleRateUSD > 0 ? `${isAr ? 'إنفاق مدفوع بلا سعر بيع' : 'paid spend without a sale rate'}: ${analyticsUsd(snapshot.missingSaleRateUSD)}.` : ''}
-        ${isAr ? 'هذه المبالغ مستبعدة من الربح حتى تكتمل البيانات.' : 'These amounts stay out of profit until their data is complete.'}
+        ${(snapshot.unpricedSpendUSD > 0 || snapshot.missingSaleRateUSD > 0 || snapshot.unpaidSpendUSD > 0) ? (isAr ? 'هذه المبالغ مستبعدة من الربح حتى تكتمل البيانات.' : 'These amounts stay out of profit until their data is complete.') : ''}
       </div>` : ''}
     </section>`;
 }

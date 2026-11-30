@@ -9192,14 +9192,16 @@ async function main() {
     near(fresh.rowsByAdId.get('a4').saleRateLYD, 6.5);
     near(fresh.rowsByAdId.get('a5').saleRateLYD, 6);
     // The old lookup (one receipts.find per allocation), kept as the reference.
+    // rateOf follows the current rule (saved LYD / USD first, f14a lens-money-parity#3):
+    // this test pins the lookup, not the rate precedence.
     run(`function _adFundingReceiptRateLYD(ad) {
       const receipts = state.receipts || [];
       const find = id => (id ? receipts.find(r => r && !r._deleted && String(r.id) === String(id)) : null);
       const rateOf = r => {
-        const explicit = analyticsNumber(r?.exchangeRate);
-        if (explicit > 0) return explicit;
         const usd = analyticsNumber(r?.amountUSD), local = analyticsNumber(r?.amountLocal);
-        return usd > 0 && local > 0 ? local / usd : 0;
+        if (usd > 0 && local > 0) return local / usd;
+        const explicit = analyticsNumber(r?.exchangeRate);
+        return explicit > 0 ? explicit : 0;
       };
       for (const key of ['receiptAllocations', 'dueAllocations', 'mergedPaidAllocations']) {
         let total = 0, weighted = 0;
