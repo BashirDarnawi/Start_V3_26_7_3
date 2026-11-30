@@ -6165,6 +6165,11 @@ def apply_meta_snapshot(
         for key in META_AD_LINK_FIELDS:
             if key in snapshot:
                 data[key] = snapshot[key]
+        if previous_meta_ad_id != meta_ad_id:
+            # The stored copy is the OLD ad's creative: the UI prefers it over the URL, so
+            # it would pass as this ad's photo. The media worker archives the new one.
+            data.pop("metaThumbnailData", None)
+            data.pop("metaThumbnailArchivedFrom", None)
         link_changes: list[dict[str, str]] = []
         if previous_meta_ad_id != meta_ad_id:
             link_changes.append(
@@ -6262,8 +6267,8 @@ def unlink_meta_ad(
         if not old_meta_id:
             raise HTTPException(status_code=409, detail="This Albayan ad is not linked to Meta")
         old_name = _clean_text(data.get("metaAdName"), 180) or old_meta_id or "Meta ad"
-        for key in META_AD_LINK_FIELDS:
-            data.pop(key, None)
+        for key in (*META_AD_LINK_FIELDS, "metaThumbnailData", "metaThumbnailArchivedFrom"):
+            data.pop(key, None)  # the stored creative belongs to the unlinked Meta ad
         data["metaLinkState"] = "unlinked"
         data["metaUnlinkedAt"] = _iso_now()
         data["metaLastOperationId"] = operation_id
@@ -7530,6 +7535,7 @@ def create_meta_ads_router(
     @router.get("/pages/{page_id}/name-probe")
     def meta_page_name_probe(
         page_id: str,
+        request: Request,
         admin: dict[str, Any] = Depends(require_meta_admin),
     ):
         """Diagnose why a Meta page still has no real name: try every source
@@ -7538,6 +7544,10 @@ def create_meta_ads_router(
         applied on the spot through the normal import guards. Admin-only,
         read-only toward Meta, never returns credentials.
         """
+        # A cookie GET that reads Meta and writes pages: a cross-site link carries the
+        # SameSite=Lax session. Only an address-bar visit (Sec-Fetch-Site "none") skips the check.
+        if str(request.headers.get("sec-fetch-site") or "").lower() != "none":
+            require_same_origin(request)
         _rate_limit_or_429(f"meta-name-probe:{admin.get('id')}", 10, 60_000)
         mid = _clean_text(page_id, 40)
         if not _META_ID_RE.fullmatch(mid):
@@ -7555,10 +7565,11 @@ def create_meta_ads_router(
                         continue
                     if _clean_text(data.get("metaPageId"), 40) != mid:
                         continue
-                    for key in ("name", "metaPageName"):
-                        candidate = _clean_text(data.get(key), 240)
-                        if candidate and not _is_placeholder_page_name(candidate, mid):
-                            local_name = local_name or candidate
+                    # metaPageName only: a page's own name can be a manual label, and
+                    # applying it would write that label over its Facebook name.
+                    candidate = _clean_text(data.get("metaPageName"), 240)
+                    if candidate and not _is_placeholder_page_name(candidate, mid):
+                        local_name = local_name or candidate
                     if entity_type == "ads":
                         candidate_ad = _clean_text(data.get("metaAdId"), 40)
                         if _META_ID_RE.fullmatch(candidate_ad):
@@ -7622,12 +7633,20 @@ def create_meta_ads_router(
                 break
         if applied:
             with _META_WRITE_LOCK, db_conn() as conn:
-                _, stored_name, _created = _ensure_import_page(
-                    conn, {"metaPageId": mid, "metaPageName": applied}
-                )
-            _forget_page_name_failure(mid)
-            report["applied"] = stored_name == applied
-            report["appliedName"] = applied
+                # A diagnostic heals a page the office has; it never creates one.
+                page_row, _ = _entity_by_json_field(conn, "pages", "metaPageId", mid)
+                stored_name = ""
+                if page_row is not None:
+                    _, stored_name, _created = _ensure_import_page(
+                        conn, {"metaPageId": mid, "metaPageName": applied}
+                    )
+            if page_row is None:
+                report["applied"] = False
+                report["reason"] = "no_local_page"
+            else:
+                _forget_page_name_failure(mid)
+                report["applied"] = stored_name == applied
+                report["appliedName"] = applied
         else:
             report["applied"] = False
         return report

@@ -775,6 +775,8 @@ function mergeMutationInlineMedia(collection, incoming, knownRecord) {
   let copied = false;
   for (const field of _inlineMediaFields(collection)) {
     if (!Object.prototype.hasOwnProperty.call(knownRecord, field)) continue;
+    // The archived creative is the photo of the URL it came from: after a relink it is the old ad's.
+    if (field === 'metaThumbnailData' && String(incoming.metaThumbnailArchivedFrom || '') !== String(knownRecord.metaThumbnailArchivedFrom || '')) continue;
     const value = knownRecord[field];
     merged[field] = Array.isArray(value) ? value.slice() : value;
     copied = true;
