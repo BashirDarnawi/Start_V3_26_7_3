@@ -24495,6 +24495,13 @@ function normalizeCustomerPhoneKey(value) {
   return digits;
 }
 
+// The server's identity rule (_canonical_customer_phone): a phone key has 7 to 15 digits. A junk "0" or
+// "123456" still shows and is searched, but never makes customers duplicates (the server would not either).
+function isCustomerPhoneIdentityKey(key) {
+  const length = String(key || '').length;
+  return length >= 7 && length <= 15;
+}
+
 // A folded search term that is a phone (4+ digits, else only spaces + - ( ))
 // gives its digits; any other term gives '' so "Store 2" never matches 218….
 function _phoneLikeSearchDigits(term) {
@@ -24633,7 +24640,7 @@ function checkDuplicatePhone(phones, excludeCustomerId = null) {
   const requested = dedupeCustomerPhoneValues(phones).map(phone => ({
     phone,
     key: normalizeCustomerPhoneKey(phone)
-  }));
+  })).filter(entry => isCustomerPhoneIdentityKey(entry.key));  // a junk "0" beside a real number is no clash
   const excluded = String(excludeCustomerId || '');
   for (const customer of getVisibleRecords(state.customers)) {
     if (!customer || customer._deleted || (excluded && String(customer.id) === excluded)) continue;
@@ -24678,6 +24685,7 @@ function findDuplicateCustomerGroups(customers = state.customers) {
   for (const customer of active) {
     const id = String(customer.id);
     for (const { key } of getCustomerPhoneEntries(customer)) {
+      if (!isCustomerPhoneIdentityKey(key)) continue;  // "0" / "000": no badge, no merge the server refuses
       const first = firstCustomerByPhone.get(key);
       if (first) unite(first, id);
       else firstCustomerByPhone.set(key, id);
@@ -24695,6 +24703,7 @@ function findDuplicateCustomerGroups(customers = state.customers) {
       const phoneOwners = new Map();
       for (const customer of group) {
         for (const entry of getCustomerPhoneEntries(customer)) {
+          if (!isCustomerPhoneIdentityKey(entry.key)) continue;
           if (!phoneOwners.has(entry.key)) phoneOwners.set(entry.key, []);
           phoneOwners.get(entry.key).push(String(customer.id));
         }
@@ -31786,12 +31795,12 @@ function getReceiptPhoneRows() {
   const rows = [];
   getCustomersVisibleToCurrentUser().forEach(c => {
     if (!c) return;
-    // No phones (the server removes contact fields for staff without customers.viewContacts; very old
-    // rows predate them): one name-only row, so the customer can still be picked, by name.
-    if (!Array.isArray(c.phones)) return rows.push({ phone: '', customer: c });
-    c.phones.forEach(phone => {
-      rows.push({ phone, customer: c });
-    });
+    // Every stored shape as text (object entries unwrapped, old phone/phoneNumber read: a raw object was listed and
+    // saved as "[object Object]"). No phone (the server hides contacts from staff without customers.viewContacts and
+    // the load path turns that into phones: []): one name-only row, so the customer can still be picked, by name.
+    const phones = getCustomerPhoneEntries(c).map(entry => entry.value);
+    if (!phones.length) return rows.push({ phone: '', customer: c });
+    phones.forEach(phone => rows.push({ phone, customer: c }));
   });
   _receiptPhoneRowsCache = rows;
   _receiptPhoneRowsCacheAt = now;
@@ -32635,8 +32644,8 @@ function filterPageCustomersNow() {
 
   const filtered = customers.filter(c =>
     foldSearchText(c.name).includes(searchTerm) ||
-    // Guarded: staff without customers.viewContacts get rows with no phones (searching threw for them).
-    (Array.isArray(c.phones) && c.phones.some(p => foldSearchText(p).includes(searchTerm) || customerPhoneMatchesSearch(searchTerm, p))) ||
+    // Every stored shape as text (folding a raw object entry threw, or matched "object"); none if contacts are hidden.
+    getCustomerPhoneEntries(c).some(entry => foldSearchText(entry.value).includes(searchTerm) || customerPhoneMatchesSearch(searchTerm, entry.value)) ||
     foldSearchText(c.platform).includes(searchTerm)
   );
   
@@ -32645,7 +32654,7 @@ function filterPageCustomersNow() {
     dropdown.innerHTML = shown.map(c => `
       <div class="customer-option px-4 py-3 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 rounded-lg cursor-pointer transition-colors border-b border-slate-100 dark:border-slate-800 last:border-0" data-record-action="select-page-customer" data-record-id="${Security.escapeHtml(String(c.id || ''))}" data-admin="${isAdminRole(state.currentUser?.role)}">
         <div class="font-medium text-slate-800 dark:text-white">${Security.escapeHtml(c.name || '')}</div>
-        <div class="text-xs text-slate-500 mt-1">${Security.escapeHtml(platformLabel(c.platform))} • ${Security.escapeHtml(c.phones?.[0] || (state.language === 'ar' ? 'لا يوجد هاتف' : 'No phone'))}</div>
+        <div class="text-xs text-slate-500 mt-1">${Security.escapeHtml(platformLabel(c.platform))} • ${Security.escapeHtml(getCustomerPhoneEntries(c)[0]?.value || (state.language === 'ar' ? 'لا يوجد هاتف' : 'No phone'))}</div>
       </div>
     `).join('') + renderPickerOverflowRow(filtered.length - shown.length);
     dropdown.classList.remove('hidden');
@@ -32664,7 +32673,7 @@ function showPageCustomerDropdown() {
     dropdown.innerHTML = shown.map(c => `
       <div class="customer-option px-4 py-3 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 rounded-lg cursor-pointer transition-colors border-b border-slate-100 dark:border-slate-800 last:border-0" data-record-action="select-page-customer" data-record-id="${Security.escapeHtml(String(c.id || ''))}" data-admin="${isAdminRole(state.currentUser?.role)}">
         <div class="font-medium text-slate-800 dark:text-white">${Security.escapeHtml(c.name || '')}</div>
-        <div class="text-xs text-slate-500 mt-1">${Security.escapeHtml(platformLabel(c.platform))} • ${Security.escapeHtml(c.phones?.[0] || (state.language === 'ar' ? 'لا يوجد هاتف' : 'No phone'))}</div>
+        <div class="text-xs text-slate-500 mt-1">${Security.escapeHtml(platformLabel(c.platform))} • ${Security.escapeHtml(getCustomerPhoneEntries(c)[0]?.value || (state.language === 'ar' ? 'لا يوجد هاتف' : 'No phone'))}</div>
       </div>
     `).join('') + renderPickerOverflowRow(customers.length - shown.length);
     dropdown.classList.remove('hidden');
@@ -34972,7 +34981,7 @@ function selectAdPage(pageId, preserveFunding = false) {
           </div>
           <div class="flex-1 min-w-0">
             <div class="font-medium text-sm text-slate-700 dark:text-slate-200 truncate">${Security.escapeHtml(customer.name || '')}</div>
-            <div class="text-[10px] text-slate-400">${Security.escapeHtml(platformLabel(customer.platform))} • ${Security.escapeHtml(customer.phones?.[0] || (state.language === 'ar' ? 'لا يوجد هاتف' : 'No phone'))}</div>
+            <div class="text-[10px] text-slate-400">${Security.escapeHtml(platformLabel(customer.platform))} • ${Security.escapeHtml(getCustomerPhoneEntries(customer)[0]?.value || (state.language === 'ar' ? 'لا يوجد هاتف' : 'No phone'))}</div>
           </div>
           <span class="text-[10px] text-indigo-600 dark:text-indigo-400">✓</span>
         </div>
@@ -36020,7 +36029,8 @@ function openTempDeliveryReceiptFromAd() {
     return;
   }
   const customer = state.customers.find(c => c && !c._deleted && String(c.id) === String(customerId));
-  const phone = customer?.phones?.[0] || '';
+  // The first number as text (an object entry went into the phone box as "[object Object]").
+  const phone = getCustomerPhoneEntries(customer)[0]?.value || '';
   const driverId = document.getElementById('ad-delivery-person')?.value || '';
 
   closeModal();
@@ -36030,7 +36040,7 @@ function openTempDeliveryReceiptFromAd() {
 
   setTimeout(() => {
     try {
-      if (phone) selectReceiptPhone(phone, customerId);
+      if (customer) selectReceiptPhone(phone, customerId);  // no phone on file, or hidden from this role: by name
       const btn = document.querySelector('#receipt-status-tabs button[data-status="Not Paid"]');
       if (btn) setReceiptStatus(btn, 'Not Paid');
       selectNotPaidCollection('delivery');
@@ -37573,8 +37583,9 @@ function getRecommendedCustomerToKeep(customers) {
 }
 
 // Phone keys two customers share directly: a group is transitive (A-B, B-C), so A and C may share none.
+// Phone identities only, as the server merges (a shared junk "0" let the request go out, to a 409).
 function customerMergeSharedKeys(a, b) {
-  const keys = new Set(getCustomerPhoneEntries(a).map(entry => entry.key));
+  const keys = new Set(getCustomerPhoneEntries(a).map(entry => entry.key).filter(isCustomerPhoneIdentityKey));
   return getCustomerPhoneEntries(b).map(entry => entry.key).filter(key => keys.has(key));
 }
 
@@ -38728,7 +38739,7 @@ function renderModal() {
                   ${pageCustomers.slice(0, PICKER_DROPDOWN_LIMIT).map(c => `
                     <div class="customer-option px-4 py-3 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 rounded-lg cursor-pointer transition-colors border-b border-slate-100 dark:border-slate-800 last:border-0" data-record-action="select-page-customer" data-record-id="${Security.escapeHtml(String(c.id || ''))}" data-admin="${isAdminPage}">
                       <div class="font-medium text-slate-800 dark:text-white">${Security.escapeHtml(c.name || '')}</div>
-                      <div class="text-xs text-slate-500 mt-1">${Security.escapeHtml(platformLabel(c.platform))} • ${Security.escapeHtml(c.phones?.[0] || (isArP ? 'لا يوجد هاتف' : 'No phone'))}</div>
+                      <div class="text-xs text-slate-500 mt-1">${Security.escapeHtml(platformLabel(c.platform))} • ${Security.escapeHtml(getCustomerPhoneEntries(c)[0]?.value || (isArP ? 'لا يوجد هاتف' : 'No phone'))}</div>
                     </div>
                   `).join('')}
                 </div>
@@ -40003,12 +40014,14 @@ function renderModal() {
       // phone rewrote receipt.phoneNumber on save for a receipt taken on a second number).
       if (state.modalData && state.modalData.customerId) {
         const customer = state.customers.find(c => c.id === state.modalData.customerId);
-        if (customer && Array.isArray(customer.phones) && customer.phones.length > 0) {
+        if (customer) {
+          // Their numbers as text, matched in any spelling (an object entry went into the box and an untouched Save
+          // stored "[object Object]"). None on file, or hidden from this role: '', and the name still shows.
+          const phones = getCustomerPhoneEntries(customer);
           const stored = String(state.modalData.phoneNumber || '').trim();
-          const phone = (stored && customer.phones.includes(stored)) ? stored : customer.phones[0];
-          selectReceiptPhone(phone, customer.id);
-        } else if (customer && !Array.isArray(customer.phones)) {
-          selectReceiptPhone('', customer.id);  // phones hidden from this role: the name still shows
+          const storedKey = normalizeCustomerPhoneKey(stored);
+          const own = !!stored && phones.some(p => p.value === stored || (isCustomerPhoneIdentityKey(storedKey) && p.key === storedKey));
+          selectReceiptPhone(own ? stored : (phones[0]?.value || ''), customer.id);
         }
       }
       renderReceiptPhotoPreviews();

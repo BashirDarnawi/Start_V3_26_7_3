@@ -324,6 +324,13 @@ function normalizeCustomerPhoneKey(value) {
   return digits;
 }
 
+// The server's identity rule (_canonical_customer_phone): a phone key has 7 to 15 digits. A junk "0" or
+// "123456" still shows and is searched, but never makes customers duplicates (the server would not either).
+function isCustomerPhoneIdentityKey(key) {
+  const length = String(key || '').length;
+  return length >= 7 && length <= 15;
+}
+
 // A folded search term that is a phone (4+ digits, else only spaces + - ( ))
 // gives its digits; any other term gives '' so "Store 2" never matches 218….
 function _phoneLikeSearchDigits(term) {
@@ -462,7 +469,7 @@ function checkDuplicatePhone(phones, excludeCustomerId = null) {
   const requested = dedupeCustomerPhoneValues(phones).map(phone => ({
     phone,
     key: normalizeCustomerPhoneKey(phone)
-  }));
+  })).filter(entry => isCustomerPhoneIdentityKey(entry.key));  // a junk "0" beside a real number is no clash
   const excluded = String(excludeCustomerId || '');
   for (const customer of getVisibleRecords(state.customers)) {
     if (!customer || customer._deleted || (excluded && String(customer.id) === excluded)) continue;
@@ -507,6 +514,7 @@ function findDuplicateCustomerGroups(customers = state.customers) {
   for (const customer of active) {
     const id = String(customer.id);
     for (const { key } of getCustomerPhoneEntries(customer)) {
+      if (!isCustomerPhoneIdentityKey(key)) continue;  // "0" / "000": no badge, no merge the server refuses
       const first = firstCustomerByPhone.get(key);
       if (first) unite(first, id);
       else firstCustomerByPhone.set(key, id);
@@ -524,6 +532,7 @@ function findDuplicateCustomerGroups(customers = state.customers) {
       const phoneOwners = new Map();
       for (const customer of group) {
         for (const entry of getCustomerPhoneEntries(customer)) {
+          if (!isCustomerPhoneIdentityKey(entry.key)) continue;
           if (!phoneOwners.has(entry.key)) phoneOwners.set(entry.key, []);
           phoneOwners.get(entry.key).push(String(customer.id));
         }

@@ -28,8 +28,9 @@ function getRecommendedCustomerToKeep(customers) {
 }
 
 // Phone keys two customers share directly: a group is transitive (A-B, B-C), so A and C may share none.
+// Phone identities only, as the server merges (a shared junk "0" let the request go out, to a 409).
 function customerMergeSharedKeys(a, b) {
-  const keys = new Set(getCustomerPhoneEntries(a).map(entry => entry.key));
+  const keys = new Set(getCustomerPhoneEntries(a).map(entry => entry.key).filter(isCustomerPhoneIdentityKey));
   return getCustomerPhoneEntries(b).map(entry => entry.key).filter(key => keys.has(key));
 }
 
@@ -1183,7 +1184,7 @@ function renderModal() {
                   ${pageCustomers.slice(0, PICKER_DROPDOWN_LIMIT).map(c => `
                     <div class="customer-option px-4 py-3 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 rounded-lg cursor-pointer transition-colors border-b border-slate-100 dark:border-slate-800 last:border-0" data-record-action="select-page-customer" data-record-id="${Security.escapeHtml(String(c.id || ''))}" data-admin="${isAdminPage}">
                       <div class="font-medium text-slate-800 dark:text-white">${Security.escapeHtml(c.name || '')}</div>
-                      <div class="text-xs text-slate-500 mt-1">${Security.escapeHtml(platformLabel(c.platform))} • ${Security.escapeHtml(c.phones?.[0] || (isArP ? 'لا يوجد هاتف' : 'No phone'))}</div>
+                      <div class="text-xs text-slate-500 mt-1">${Security.escapeHtml(platformLabel(c.platform))} • ${Security.escapeHtml(getCustomerPhoneEntries(c)[0]?.value || (isArP ? 'لا يوجد هاتف' : 'No phone'))}</div>
                     </div>
                   `).join('')}
                 </div>
@@ -2458,12 +2459,14 @@ function renderModal() {
       // phone rewrote receipt.phoneNumber on save for a receipt taken on a second number).
       if (state.modalData && state.modalData.customerId) {
         const customer = state.customers.find(c => c.id === state.modalData.customerId);
-        if (customer && Array.isArray(customer.phones) && customer.phones.length > 0) {
+        if (customer) {
+          // Their numbers as text, matched in any spelling (an object entry went into the box and an untouched Save
+          // stored "[object Object]"). None on file, or hidden from this role: '', and the name still shows.
+          const phones = getCustomerPhoneEntries(customer);
           const stored = String(state.modalData.phoneNumber || '').trim();
-          const phone = (stored && customer.phones.includes(stored)) ? stored : customer.phones[0];
-          selectReceiptPhone(phone, customer.id);
-        } else if (customer && !Array.isArray(customer.phones)) {
-          selectReceiptPhone('', customer.id);  // phones hidden from this role: the name still shows
+          const storedKey = normalizeCustomerPhoneKey(stored);
+          const own = !!stored && phones.some(p => p.value === stored || (isCustomerPhoneIdentityKey(storedKey) && p.key === storedKey));
+          selectReceiptPhone(own ? stored : (phones[0]?.value || ''), customer.id);
         }
       }
       renderReceiptPhotoPreviews();
