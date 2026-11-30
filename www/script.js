@@ -34789,9 +34789,9 @@ function getReceiptsForAd(customerId, pageId) {
     if (r.customerId !== customerId) return false;
     // Receipt credit belongs to the customer, not a page (as on the server): a legacy pageId filter hid
     // valid funds for an ad moved to or created for another page.
-    const statusLower = String(r.status || '').toLowerCase();
-    const isPaid = (r.isPaid === true) || statusLower === 'paid';
-    if (!isPaid) return false;
+    // Paid as the save check reads it: a Canceled/Lost receipt keeps isPaid when it held money, but
+    // that money is history, not spendable credit (the server refuses it too).
+    if (getReceiptPaymentState(r) !== 'paid') return false;
 
     // Funding receipts must be really paid: a temp delivery receipt (D#) only once it has a final
     // number (Paid + final number is what the server accepts, even with deliveryStatus still Office).
@@ -34907,9 +34907,7 @@ function getAdMixedReceiptFundingPlan(customerId) {
     const receipt = state.receipts.find(
       row => row && !row._deleted && String(row.id || '') === receiptId
     );
-    const receiptStatus = String(receipt?.status || '').trim().toLowerCase();
-    const receiptIsPaid = !!receipt && (receipt.isPaid === true || receiptStatus === 'paid');
-    if (!receiptIsPaid) return { ok: false, reason: 'invalid_paid_receipt' };
+    if (getReceiptPaymentState(receipt) !== 'paid') return { ok: false, reason: 'invalid_paid_receipt' };
     if (String(receipt.customerId || '') !== cid) {
       return { ok: false, reason: 'customer_mismatch' };
     }
@@ -35312,9 +35310,15 @@ function getPendingTempDeliveryReceiptsForCustomer(customerId) {
       if (!ds) return false;
       // Pending delivery receipts only
       if (ds === 'Delivered' || ds === 'Office' || ds === 'Canceled') return false;
-      return true;
+      return !isClosedReceipt(r);
     })
     .sort((a, b) => new Date(b.createdAt || b.startDate || 0) - new Date(a.createdAt || a.startDate || 0));
+}
+
+// Canceled, Lost or Destroyed (any stored spelling). A D# the office closed keeps the driver's
+// In Progress, but the server's due rule refuses it as a pending receipt.
+function isClosedReceipt(receipt) {
+  return ['canceled', 'lost'].includes(getReceiptPaymentState(receipt));
 }
 
 function isUnpaidShopReceipt(receipt, customerId = '') {
@@ -36131,8 +36135,7 @@ function getPaidReceiptsForMerge(customerId) {
   if (!customerId) return [];
   return getVisibleRecords(state.receipts).filter(r => {
     if (String(r.customerId || '') !== String(customerId)) return false;
-    const statusLower = String(r.status || '').trim().toLowerCase();
-    if (!(r.isPaid === true || statusLower === 'paid')) return false;
+    if (getReceiptPaymentState(r) !== 'paid') return false;
     // Exclude temp delivery receipts that aren't finalized
     const looksTemp = (String(r.receiptType || '').toUpperCase() === 'DELIVERY_TEMP') || isTempDeliveryReceiptNo(r.tempReceiptNo);
     if (looksTemp) {
@@ -41322,7 +41325,7 @@ async function handleModalSubmit() {
             return;
           }
           const ds = String(linkedReceipt.deliveryStatus || '');
-          if (ds === 'Delivered' || ds === 'Office' || ds === 'Canceled') {
+          if (ds === 'Delivered' || ds === 'Office' || ds === 'Canceled' || isClosedReceipt(linkedReceipt)) {
             showNotification(isArSubAd ? 'تنبيه' : 'Validation', isArSubAd ? 'الوصل المختار لم يعد معلقاً للتوصيل. الرجاء اختيار وصل آخر.' : 'Selected receipt is not pending delivery anymore. Please choose another one.', 'error');
             return;
           }
@@ -41466,6 +41469,12 @@ async function handleModalSubmit() {
                 : "An ad cannot be funded from another customer's receipt. Remove the mismatched merged receipts.",
               'error'
             );
+            return;
+          }
+          // Same rule as the Paid path above, and the server refuses these too: a Canceled/Lost
+          // receipt that kept isPaid holds history, not credit.
+          if (getReceiptPaymentState(receipt) !== 'paid') {
+            showNotification(isArSubAd ? 'تنبيه' : 'Validation', isArSubAd ? 'أحد الوصولات المدمجة لم يعد مدفوعاً. أزله أو اختر وصلاً مدفوعاً.' : 'One of the merged receipts is no longer Paid. Remove it or choose a Paid receipt.', 'error');
             return;
           }
           const usageStats = getReceiptUsageStats(receipt);

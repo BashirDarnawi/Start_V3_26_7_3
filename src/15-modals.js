@@ -3529,7 +3529,7 @@ async function handleModalSubmit() {
             return;
           }
           const ds = String(linkedReceipt.deliveryStatus || '');
-          if (ds === 'Delivered' || ds === 'Office' || ds === 'Canceled') {
+          if (ds === 'Delivered' || ds === 'Office' || ds === 'Canceled' || isClosedReceipt(linkedReceipt)) {
             showNotification(isArSubAd ? 'تنبيه' : 'Validation', isArSubAd ? 'الوصل المختار لم يعد معلقاً للتوصيل. الرجاء اختيار وصل آخر.' : 'Selected receipt is not pending delivery anymore. Please choose another one.', 'error');
             return;
           }
@@ -3673,6 +3673,12 @@ async function handleModalSubmit() {
                 : "An ad cannot be funded from another customer's receipt. Remove the mismatched merged receipts.",
               'error'
             );
+            return;
+          }
+          // Same rule as the Paid path above, and the server refuses these too: a Canceled/Lost
+          // receipt that kept isPaid holds history, not credit.
+          if (getReceiptPaymentState(receipt) !== 'paid') {
+            showNotification(isArSubAd ? 'تنبيه' : 'Validation', isArSubAd ? 'أحد الوصولات المدمجة لم يعد مدفوعاً. أزله أو اختر وصلاً مدفوعاً.' : 'One of the merged receipts is no longer Paid. Remove it or choose a Paid receipt.', 'error');
             return;
           }
           const usageStats = getReceiptUsageStats(receipt);
