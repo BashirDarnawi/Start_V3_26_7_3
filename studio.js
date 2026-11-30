@@ -4598,6 +4598,7 @@ function socialPill(label, tone = 'slate') {
   return `<span class="inline-flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-[10px] font-bold ${tones[tone] || tones.slate}">${label}</span>`;
 }
 
+// label: plain text, escaped here once (callers pass it raw).
 function socialToggle(on, onclick, label) {
   return `<button type="button" role="switch" aria-checked="${on ? 'true' : 'false'}" aria-label="${socialEsc(label || '')}" onclick="${onclick}" class="touch-target relative inline-flex h-7 w-12 flex-shrink-0 items-center rounded-full transition-colors ${on ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}"><span class="absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-all ${on ? 'ltr:left-6 rtl:right-6' : 'ltr:left-1 rtl:right-1'}"></span></button>`;
 }
@@ -5029,16 +5030,29 @@ function socialComposerMode(mode) {
 function socialComposerToggleAutoReply() {
   if (!_social.composer) return;
   _social.composer.autoReply = !_social.composer.autoReply;
-  if (_social.composer.autoReply && !_social.composer.autoReplyRuleId) {
+  // On: the first listed rule unless the chosen one is listed (an unlisted one stayed hidden, and was saved).
+  if (_social.composer.autoReply && !socialComposerRuleListed()) {
     const first = socialRulesForComposer()[0];
-    _social.composer.autoReplyRuleId = first ? String(first.id) : '';
+    if (first) _social.composer.autoReplyRuleId = String(first.id);
   }
   render();
 }
 
-function socialRulesForComposer() {
-  const platforms = new Set((_social.composer?.pageIds || []).map(id => String(socialPageById(id)?.platform || 'fb')));
+function socialRulesForComposer(c = _social.composer) {
+  const platforms = new Set((c?.pageIds || []).map(id => String(socialPageById(id)?.platform || 'fb')));
   return _social.rules.filter(r => r && r.enabled !== false && (!platforms.size || platforms.has(String(r.platform || 'fb'))));
+}
+
+// Whether the Rule select lists the chosen rule: a select shows its first option when its value is none of them.
+function socialComposerRuleListed(c = _social.composer) {
+  const id = String(c?.autoReplyRuleId || '');
+  return !!id && socialRulesForComposer(c).some(r => String(r.id) === id);
+}
+
+// The post's pages unlinked since (/pages lists live pages only): the server refuses a save naming one, so
+// each shows as "Page removed" to tap off. None while no page is listed (loading, a failed request).
+function socialComposerRemovedPageIds(c = _social.composer) {
+  return c && _social.pages.length ? c.pageIds.filter(id => !socialPageById(id)) : [];
 }
 
 function socialComposerRemoveMedia(index) {
@@ -5092,6 +5106,7 @@ function socialComposerValidate() {
   const c = _social.composer;
   if (!c) return socialText('Nothing to save.', 'لا يوجد ما يُحفظ.');
   if (!c.pageIds.length) return socialText('Pick at least one page.', 'اختر صفحة واحدة على الأقل.');
+  if (socialComposerRemovedPageIds(c).length) return socialText('A page of this post is no longer linked. Tap "Page removed" to take it off.', 'إحدى صفحات هذا المنشور لم تعد مربوطة. اضغط «الصفحة أُزيلت» لإزالتها.');
   if (!String(c.caption || '').trim() && !c.media.length) return socialText('Write a caption or add a photo.', 'اكتب نصاً أو أضف صورة.');
   if (String(c.caption || '').length > SOCIAL_MAX_CAPTION) return socialText(`Caption is over ${SOCIAL_MAX_CAPTION} characters.`, `النص يتجاوز ${SOCIAL_MAX_CAPTION} حرفاً.`);
   const igPages = c.pageIds.map(id => socialPageById(id)).filter(pg => pg && String(pg.platform) === 'ig');
@@ -5101,6 +5116,8 @@ function socialComposerValidate() {
     if (!c.scheduledAt || Number.isNaN(t)) return socialText('Pick a date and time.', 'اختر التاريخ والوقت.');
     if (t < Date.now() + 60000) return socialText('The scheduled time must be in the future.', 'يجب أن يكون وقت الجدولة في المستقبل.');
   }
+  // Rules listed, none chosen: the select shows "Choose a rule". None listed (a failed load too): the post keeps its rule.
+  if (c.autoReply && socialRulesForComposer(c).length && !socialComposerRuleListed(c)) return socialText('Choose the rule for auto-reply, or switch auto-reply off.', 'اختر قاعدة للرد التلقائي، أو أوقف الرد التلقائي.');
   return '';
 }
 
@@ -5209,7 +5226,7 @@ function renderSocialComposer() {
       <div class="glass-panel rounded-2xl p-4 sm:p-5 space-y-5">
         <div>
           <div class="text-xs font-bold uppercase tracking-[0.06em] text-slate-400 mb-2">${socialText('Publish to', 'النشر على')}</div>
-          ${_social.pages.length ? `<div class="flex flex-wrap gap-2">${_social.pages.map(pg => { const on = c.pageIds.includes(String(pg.id)); return `<button type="button" onclick="socialComposerTogglePage('${socialEsc(pg.id)}')" aria-pressed="${on}" class="touch-target inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-sm font-bold ${on ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'}">${socialPlatformBadge(pg.platform)}${socialEsc(pg.name)}</button>`; }).join('')}</div>`
+          ${_social.pages.length ? `<div class="flex flex-wrap gap-2">${_social.pages.map(pg => { const on = c.pageIds.includes(String(pg.id)); return `<button type="button" onclick="socialComposerTogglePage('${socialEsc(pg.id)}')" aria-pressed="${on}" class="touch-target inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-sm font-bold ${on ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'}">${socialPlatformBadge(pg.platform)}${socialEsc(pg.name)}</button>`; }).join('')}${socialComposerRemovedPageIds(c).map(id => `<button type="button" onclick="socialComposerTogglePage('${socialEsc(id)}')" aria-pressed="true" class="touch-target inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-sm font-bold bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300">${socialText('Page removed', 'الصفحة أُزيلت')}<i data-lucide="x" class="w-3.5 h-3.5"></i></button>`).join('')}</div>`
             : `<div class="rounded-xl bg-amber-50 dark:bg-amber-900/20 p-3 text-sm text-amber-800 dark:text-amber-200">${socialText('No linked pages yet — link a page from the Overview first.', 'لا توجد صفحات مرتبطة — اربط صفحة من نظرة عامة أولاً.')}</div>`}
         </div>
 
@@ -5242,7 +5259,7 @@ function renderSocialComposer() {
             <div><div class="text-sm font-bold text-slate-800 dark:text-white">${socialText('Auto-reply on this post', 'رد تلقائي على هذا المنشور')}</div><div class="text-[11px] text-slate-500">${socialText('Comments on this post follow the chosen rule.', 'تعليقات هذا المنشور تتبع القاعدة المختارة.')}</div></div>
             ${socialToggle(c.autoReply, 'socialComposerToggleAutoReply()', socialText('Auto-reply on this post', 'رد تلقائي على هذا المنشور'))}
           </div>
-          ${c.autoReply ? (rules.length ? `<div class="mt-3"><label for="social-post-rule" class="block text-xs text-slate-500 mb-1">${socialText('Rule', 'القاعدة')}</label><select id="social-post-rule" onchange="socialComposerSet('autoReplyRuleId', this.value)" class="w-full glass-input rounded-xl px-3 py-2.5 text-sm">${rules.map(r => `<option value="${socialEsc(r.id)}" ${String(r.id) === String(c.autoReplyRuleId) ? 'selected' : ''}>${socialPlatformShort(r.platform)} · ${socialEsc(r.name)}</option>`).join('')}</select></div>`
+          ${c.autoReply ? (rules.length ? `<div class="mt-3"><label for="social-post-rule" class="block text-xs text-slate-500 mb-1">${socialText('Rule', 'القاعدة')}</label><select id="social-post-rule" onchange="socialComposerSet('autoReplyRuleId', this.value)" class="w-full glass-input rounded-xl px-3 py-2.5 text-sm">${socialComposerRuleListed(c) ? '' : `<option value="" selected disabled>${socialText('Choose a rule', 'اختر قاعدة')}</option>`}${rules.map(r => `<option value="${socialEsc(r.id)}" ${String(r.id) === String(c.autoReplyRuleId) ? 'selected' : ''}>${socialPlatformShort(r.platform)} · ${socialEsc(r.name)}</option>`).join('')}</select></div>`
             : `<div class="mt-3 text-xs text-amber-700 dark:text-amber-300">${socialText('No rules for these pages yet — create one in Replies.', 'لا توجد قواعد لهذه الصفحات بعد — أنشئ واحدة في الردود.')}</div>`) : ''}
           ${c.autoReply && ruleName ? `<div class="mt-2 text-[11px] text-slate-500">${socialEsc(ruleName)}</div>` : ''}
         </div>
@@ -5409,7 +5426,7 @@ function renderSocialStudioRepliesTab() {
             <span class="block truncate text-xs text-slate-500">${socialRuleTriggerLabel(ru)}</span>
             <span class="mt-1.5 flex flex-wrap gap-1">${socialRuleTags(ru).map(tag => socialPill(tag, 'slate')).join('')}</span>
           </button>
-          ${socialToggle(on, `socialToggleRule('${socialEsc(ru.id)}')`, socialEsc(ru.name))}
+          ${socialToggle(on, `socialToggleRule('${socialEsc(ru.id)}')`, ru.name)}
         </div>`;
       }).join('')}</div>` : `<div class="glass-panel rounded-2xl p-8 text-center"><i data-lucide="message-circle-reply" class="w-10 h-10 mx-auto text-slate-300 mb-3"></i><p class="font-bold text-slate-800 dark:text-white">${socialText('No rules yet', 'لا توجد قواعد بعد')}</p><p class="text-sm text-slate-500 mt-1">${socialText('Create a rule to answer comments automatically — in public, by private message, or both.', 'أنشئ قاعدة للرد على التعليقات تلقائياً — علناً أو برسالة خاصة أو كليهما.')}</p></div>`}
       <p class="text-[11px] text-slate-500">${socialConnectionPill()} <span class="ms-2">${socialText('Replies run on the Albayan server as soon as Meta delivers a comment.', 'تعمل الردود على خادم البيان فور وصول التعليق من ميتا.')}</span></p>
