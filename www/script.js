@@ -25482,6 +25482,8 @@ function getReceiptGrossCollectionTarget(receipt, ads = state.ads) {
 
   const rateValue = Number(receipt.exchangeRate || state.defaultExchangeRate || 0);
   const receiptRate = Number.isFinite(rateValue) && rateValue > 0 ? rateValue : 0;
+  // LYD -> USD only at a real rate (server _financial_trusted_rate): 500 LYD on the 0.001 placeholder was $500,000.
+  const lydToUsdRate = receiptRate > 0.001 && receiptRate !== 1 ? receiptRate : 0;
   const positive = value => {
     const parsed = Number(value);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
@@ -25489,7 +25491,7 @@ function getReceiptGrossCollectionTarget(receipt, ads = state.ads) {
   const finish = (usd, local, source, linkedAds = []) => {
     let amountUSD = positive(usd);
     let amountLocal = positive(local);
-    if (!amountUSD && amountLocal && receiptRate) amountUSD = amountLocal / receiptRate;
+    if (!amountUSD && amountLocal && lydToUsdRate) amountUSD = amountLocal / lydToUsdRate;
     if (!amountLocal && amountUSD && receiptRate) amountLocal = amountUSD * receiptRate;
     amountUSD = Math.round(amountUSD * 100) / 100;
     amountLocal = Math.round(amountLocal * 100) / 100;
