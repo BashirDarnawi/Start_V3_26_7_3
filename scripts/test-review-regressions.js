@@ -1760,8 +1760,13 @@ async function main() {
     assert.ok(text(card('r2')).includes('Receipt: D2 (Temp) · No phone') && !card('r2').includes('Quoted fee'));
     assert.ok(text(card('r3')).includes('Amount 1,234.50 LYD') && text(card('r3')).includes('Fee collected 12.00 LYD · paid by shop (loss) (- 3.00 LYD vs quoted)'), text(card('r3')));
     // The payment method is a badge only when the job has one; the edit history is offered only when there is one.
-    assert.ok(/<span class="payment-badge text-xs">Cash<\/span>/.test(card('r2')) && !card('r2').includes('showAdEditHistory'));
-    assert.ok(!card('r1').includes('payment-badge') && /<button type="button" onclick="showAdEditHistory\('r1'\)"><i data-lucide="history"><\/i>2<\/button>/.test(card('r1')), 'no empty badge for a job with no payment method yet');
+    // The jobs are receipts, so the history is the receipt's (showAdEditHistory looked in state.ads and did nothing), behind
+    // receipts.viewHistory: the Delivery Driver preset lacks it and gets no chip it cannot open.
+    assert.ok(!card('r1').includes('showAdEditHistory') && !card('r1').includes('showReceiptEditHistory') && !card('r1').includes('driver-job-tags'), 'no history chip without receipts.viewHistory');
+    f.state.currentUser.permissions.receipts = ['viewHistory']; draw();
+    assert.ok(/<span class="payment-badge text-xs">Cash<\/span>/.test(card('r2')) && !card('r2').includes('showReceiptEditHistory'));
+    assert.ok(!card('r1').includes('payment-badge') && /<button type="button" onclick="showReceiptEditHistory\('r1'\)"><i data-lucide="history"><\/i>2<\/button>/.test(card('r1')), 'no empty badge for a job with no payment method yet');
+    delete f.state.currentUser.permissions.receipts; draw();
     assert.ok(!card('r4').includes('driver-job-tags'), 'a job with neither has no empty row');
     // A tab lists exactly its jobs; Refresh and Logout stay, as quiet buttons.
     f.run("setDeliveryDashboardFilter('Needs Delivery')"); draw();

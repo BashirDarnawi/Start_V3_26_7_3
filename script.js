@@ -19322,7 +19322,9 @@ function renderAdsView() {
   const receiptsById = new Map(getReceiptsVisibleToCurrentUser().map(r => [String(r.id), r]));
   const usersById = new Map(state.users.map(u => [String(u.id), u]));
   const visiblePages = getPagesVisibleToCurrentUser();
-  const pagesById = new Map(visiblePages.map(p => [p.id, p]));
+  // The row lookup also resolves deleted pages (same scope), so an ad on one keeps the page's name and
+  // gets the "Deleted" mark below; the filter list and its reset keep live pages only.
+  const pagesById = new Map(getRecordsVisibleToCurrentUser('pages', state.pages, { includeDeleted: true }).map(p => [p.id, p]));
   // A page merged or deleted (on any device) left its filter hiding every ad behind "All Pages".
   const pageFilter = String(state.adFilters?.page || 'all');
   if (pageFilter !== 'all' && !visiblePages.some(p => String(p.id) === pageFilter)) state.adFilters = { ...state.adFilters, page: 'all' };
@@ -20409,6 +20411,12 @@ function showDeliveryDetails(itemId) {
   const editHandler = isReceipt ? 'editReceipt' : 'editAd';
   const canPickDriver = !ad.deliveryPersonId || can('deliveries', 'reassign') || canActOnRecord(isReceipt ? 'receipts' : 'ads', 'edit', ad.createdBy || ad.creatorId);
   const isItemPaid = isReceipt ? ad.isPaid === true : getAdPaymentState(ad) === 'paid';
+  // markAsCollected ignores a Delivered item, so a delivered but underpaid job (Not Paid, Delivered,
+  // 450 of 500 collected) offered a button that closed the modal and did nothing. Collect only an open
+  // job; the cash a driver holds from a delivered one goes to the office, as on the Deliveries card.
+  const detailDeliveryStatus = String(ad.deliveryStatus || '');
+  const canMarkCollected = !isItemPaid && detailDeliveryStatus !== 'Delivered' && detailDeliveryStatus !== 'Canceled';
+  const offersOfficeHandover = isItemPaid || (detailDeliveryStatus === 'Delivered' && _getCollectedCashLocal(ad) > 0);
   // For an unpaid debt receipt show what is actually LEFT to collect (net of
   // company coverage), never the gross a driver must no longer demand.
   const detailDebtTarget = (isReceipt && getReceiptDebtType(ad) !== 'none')
@@ -20521,12 +20529,12 @@ function showDeliveryDetails(itemId) {
         
         <!-- Actions -->
         <div class="flex space-x-3">
-          ${!isItemPaid ? `
+          ${canMarkCollected ? `
             <button onclick="markAsCollected('${ad.id}'); this.closest('#app-modal').remove();" class="flex-1 btn-shine bg-gradient-to-r from-emerald-500 to-teal-600 text-white px-4 py-3 rounded-xl font-bold flex items-center justify-center space-x-2">
               <i data-lucide="dollar-sign" class="w-5 h-5"></i>
               <span>${isAr ? 'تسجيل التحصيل' : 'Mark Collected'}</span>
             </button>
-          ` : !receivedInOffice ? `
+          ` : !offersOfficeHandover ? '' : !receivedInOffice ? `
             ${canOffice ? `
               <button onclick="markOfficeHandover('${ad.id}'); this.closest('#app-modal').remove();" class="flex-1 btn-shine bg-gradient-to-r from-purple-500 to-indigo-600 text-white px-4 py-3 rounded-xl font-bold flex items-center justify-center space-x-2">
                 <i data-lucide="hand" class="w-5 h-5"></i>
@@ -20652,7 +20660,9 @@ function renderDeliveryDashboard() {
             const displayFinalNo = ad.finalReceiptNo || ad.serialNumber || '';
             const displayTempNo = ad.tempReceiptNo || '';
             const status = String(ad.deliveryStatus || '');
-            const edits = (Array.isArray(ad.editHistory) ? ad.editHistory.length : 0) || Number(ad.editCount || 0);
+            // These are receipts: their history is showReceiptEditHistory (showAdEditHistory looks in state.ads
+            // and did nothing), behind receipts.viewHistory. The Delivery Driver preset lacks it: no chip.
+            const edits = can('receipts', 'viewHistory') ? ((Array.isArray(ad.editHistory) ? ad.editHistory.length : 0) || Number(ad.editCount || 0)) : 0;
             // After completion: the fee collected, who paid it, and its HIGHER/LOWER variance vs the quoted fee.
             const feeRaw = status === 'Delivered' ? (ad.actualDeliveryFeeCollected ?? ad.deliveryFeeCollected) : null;
             const shopPaid = String(ad.deliveryFeePaidBy || 'customer') === 'shop';
@@ -20670,7 +20680,7 @@ function renderDeliveryDashboard() {
                 ${ad.deliveryPlaceName ? `<p class="driver-job-line"><span>${isAr ? 'المنطقة' : 'Area'}</span><b>${Security.escapeHtml(String(ad.deliveryPlaceName))}</b></p>` : ''}
                 ${feeRaw === undefined || feeRaw === null ? '' : `<p class="driver-job-line"><span>${isAr ? 'قيمة التوصيل المُحصَّلة' : 'Fee collected'}</span><b class="${shopPaid ? 'is-danger' : ''}"><bdi>${fmtLyd(feeRaw)}</bdi> · ${shopPaid ? (isAr ? 'يتحملها المحل (خسارة)' : 'paid by shop (loss)') : (isAr ? 'دفعها العميل' : 'paid by customer')}${ad.feeDifferenceStatus && ad.feeDifferenceStatus !== 'SAME' ? ` (${ad.feeDifferenceStatus === 'HIGHER' ? '+' : '-'}<bdi>${fmtLyd(Math.abs(Number(ad.feeDiff) || 0))}</bdi> ${isAr ? 'عن المتفق عليه' : 'vs quoted'})` : ''}</b></p>`}
                 ${ad.deliveryInstructions ? `<p class="driver-job-note"><b>${isAr ? 'تعليمات' : 'Instructions'}:</b> ${Security.escapeHtml(String(ad.deliveryInstructions))}</p>` : ''}
-                ${ad.paymentMethod || edits ? `<div class="driver-job-tags">${ad.paymentMethod ? `<span class="payment-badge text-xs">${Security.escapeHtml(trMethod(ad.paymentMethod))}</span>` : ''}${edits ? `<button type="button" onclick="showAdEditHistory('${ad.id}')"><i data-lucide="history"></i>${edits}</button>` : ''}</div>` : ''}
+                ${ad.paymentMethod || edits ? `<div class="driver-job-tags">${ad.paymentMethod ? `<span class="payment-badge text-xs">${Security.escapeHtml(trMethod(ad.paymentMethod))}</span>` : ''}${edits ? `<button type="button" onclick="showReceiptEditHistory('${ad.id}')"><i data-lucide="history"></i>${edits}</button>` : ''}</div>` : ''}
                 ${status === 'Needs Delivery' ? `<button type="button" onclick="acceptDelivery('${ad.id}')" class="driver-job-main"><i data-lucide="check"></i>${isAr ? 'قبول' : 'Accept'}</button>`
                   : status === 'In Progress' ? `<button type="button" onclick="openReceiptDeliveryCompletionModal('${ad.id}')" class="driver-job-main"><i data-lucide="check-circle"></i>${isAr ? 'تم التوصيل' : 'Mark delivered'}</button>`
                   : status === 'Delivered' ? `<p class="driver-job-done"><i data-lucide="check-circle"></i>${isAr ? 'مكتمل' : 'Complete'}</p>` : ''}
@@ -20844,7 +20854,22 @@ function openDeliveryCancelModal(itemId) {
   IconQueue.schedule(modal);
 }
 
+// Double-taps are endemic on touch (iOS fires both clicks ~100-300ms apart) and the Confirm button stays
+// live until the PATCH returns: a second tap rebuilt the history from the optimistic row and sent a second
+// cancel. One delivery mutation per item in flight, the same Set as submitReceiptDeliveryCancel and
+// markAsCollected; released in finally, so a failed save or a missing reason never locks the item.
 async function submitDeliveryCancel(itemType, itemId) {
+  const actionKey = String(itemId || '');
+  if (_deliveryActionInFlight.has(actionKey)) return;
+  _deliveryActionInFlight.add(actionKey);
+  try {
+    return await _submitDeliveryCancelOnce(itemType, itemId);
+  } finally {
+    _deliveryActionInFlight.delete(actionKey);
+  }
+}
+
+async function _submitDeliveryCancelOnce(itemType, itemId) {
   const type = String(itemType || '');
   const id = String(itemId || '');
   const reason = String(document.getElementById('delivery-cancel-reason')?.value || '').trim();
@@ -21581,7 +21606,24 @@ function renderAuditView() {
   const auditAdvancedFiltersOpen = isWorkspaceFilterPanelExpanded('audit');
   
   const tool = (show, onclick, icon, words, title = '') => show ? `<button type="button" onclick="${onclick}" class="management-button"${title ? ` title="${title}"` : ''}><i data-lucide="${icon}" class="h-4 w-4"></i>${words}</button>` : '';
-  const countOf = (...actions) => allLogs.filter(l => actions.includes(l.action)).length;
+  // Local mode logs 'Create'/'Update'/'Delete' from addRecord/updateRecord/deleteRecord, and the receipt,
+  // ad and page forms add their own 'create'/'update' for the same save; the server's trail is lowercase.
+  // An exact match left every customer or rate saved on this device out of Creates and Updates. Per record,
+  // the larger of the two spellings' counts: a form save (both) is one, an addRecord save (one) is one too.
+  const countOf = action => {
+    const perRecord = new Map();
+    for (const l of allLogs) {
+      const raw = String(l?.action || '');
+      if (raw.toLowerCase() !== action) continue;
+      const key = String(l.resourceId ?? '');
+      const counts = perRecord.get(key) || [0, 0];
+      counts[raw === action ? 0 : 1] += 1;
+      perRecord.set(key, counts);
+    }
+    let total = 0;
+    for (const [lower, other] of perRecord.values()) total += Math.max(lower, other);
+    return total;
+  };
 
   return `
     <div class="management-workspace audit-workspace" dir="${isAr ? 'rtl' : 'ltr'}">
@@ -21601,7 +21643,7 @@ function renderAuditView() {
 
       <dl class="audit-facts" aria-label="${isAr ? 'ملخص الأنشطة المتاحة' : 'Available activity summary'}">${[
         [auditPartial ? (isAr ? newest : `Newest ${newest}`) : (isAr ? 'السجلات المتاحة لك' : 'Records available to you'), allLogs.length],
-        [isAr ? 'إنشاء' : 'Creates', countOf('create')], [isAr ? 'تعديلات' : 'Updates', countOf('update')], [isAr ? 'حذف' : 'Deletes', countOf('delete', 'Delete')]
+        [isAr ? 'إنشاء' : 'Creates', countOf('create')], [isAr ? 'تعديلات' : 'Updates', countOf('update')], [isAr ? 'حذف' : 'Deletes', countOf('delete')]
       ].map(([label, count]) => `<div><dt>${label}</dt><dd>${count.toLocaleString('en-US')}</dd></div>`).join('')}</dl>
 
       <!-- Filters -->
@@ -21975,11 +22017,13 @@ async function exportAuditLogs(format) {
     
     const csv = [headers.join(','), ...rows].join('\n');
     // UTF-8 BOM so Excel reads Arabic text correctly (downloadFile is shared
-    // with JSON export, so add the BOM here rather than inside it).
-    downloaded = downloadFile('﻿' + csv, `audit-logs-${new Date().toISOString().split('T')[0]}.csv`, 'text/csv;charset=utf-8');
+    // with JSON export, so add the BOM here rather than inside it). File names carry the local day
+    // (getTodayDateString, as every other export): the UTC day named an export made at 00:30 in
+    // Tripoli after yesterday.
+    downloaded = downloadFile('﻿' + csv, `audit-logs-${getTodayDateString()}.csv`, 'text/csv;charset=utf-8');
   } else {
     const json = JSON.stringify(allLogs, null, 2);
-    downloaded = downloadFile(json, `audit-logs-${new Date().toISOString().split('T')[0]}.json`, 'application/json');
+    downloaded = downloadFile(json, `audit-logs-${getTodayDateString()}.json`, 'application/json');
   }
 
   if (!downloaded) return;
@@ -22028,7 +22072,7 @@ async function backupAuditLogs() {
   };
   
   const json = JSON.stringify(backup, null, 2);
-  if (!downloadFile(json, `audit-logs-backup-${new Date().toISOString().split('T')[0]}.json`, 'application/json')) return;
+  if (!downloadFile(json, `audit-logs-backup-${getTodayDateString()}.json`, 'application/json')) return;  // the local day, as the export
 
   addAuditLog('backup', 'system', `Backed up ${allLogs.length} audit logs`, { backupSize: json.length });
 
@@ -22196,7 +22240,14 @@ function renderNativeDeviceSettingsCard(isAr) {
 
 function renderSettingsView() {
   const isAr = state.language === 'ar';
-  const history = state.exchangeRateHistory || [];
+  // Read the rate rows the way deriveDefaultExchangeRateFromHistory does: deleted rows left out, newest
+  // first (a legacy cloud merge appended rows out of order). Old rows can hold a rate that is not a number:
+  // the first updateExchangeRate stored parseFloat('') = NaN, which JSON turns into null, and a local
+  // backup import keeps '6.10' as typed. h.rate.toFixed threw on those and Settings could not be drawn.
+  const history = (Array.isArray(state.exchangeRateHistory) ? state.exchangeRateHistory : [])
+    .filter(h => h && !h._deleted)
+    .sort((a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0));
+  const historyRateText = h => { const rate = parseFloat(h.rate); return Number.isFinite(rate) ? rate.toFixed(2) : '—'; };
   const settingsSections = [
     [typeof renderSettingsAppearanceCard === 'function' ? 'settings-appearance' : 'settings-performance', 'sliders-horizontal', isAr ? 'التفضيلات' : 'Preferences'],
     ['settings-security', 'shield-check', isAr ? 'الأمان والحساب' : 'Security & account'],
@@ -22372,7 +22423,7 @@ function renderSettingsView() {
                       return `
                         <tr class="border-b border-slate-100 dark:border-slate-800">
                           <td class="py-2 text-xs text-slate-500">${fmtDay(h.date, true)}</td>
-                          <td class="py-2 font-mono font-bold text-emerald-600">${h.rate.toFixed(2)}</td>
+                          <td class="py-2 font-mono font-bold text-emerald-600">${historyRateText(h)}</td>
                           <td class="py-2 text-slate-600 dark:text-slate-400">${Security.escapeHtml(user?.name || (isAr ? 'النظام' : 'System'))}</td>
                         </tr>
                       `;
@@ -24533,8 +24584,11 @@ function getAdPaymentState(ad) {
 
 // Canonical client-side record scope. The server already returns scoped collections; this
 // also covers local mode, stale offline caches and a permission change before the next reload.
-function getRecordsVisibleToCurrentUser(moduleName, records) {
-  const visible = getVisibleRecords(Array.isArray(records) ? records : []);
+// includeDeleted keeps deleted rows under the same scope, for a lookup that only names a record
+// (the Ads table marks an ad whose page was deleted); lists, filters and counts never pass it.
+function getRecordsVisibleToCurrentUser(moduleName, records, { includeDeleted = false } = {}) {
+  const rows = Array.isArray(records) ? records : [];
+  const visible = includeDeleted ? rows.filter(Boolean) : getVisibleRecords(rows);
   if (isCurrentUserAdmin() || currentUserHasPermission(moduleName, 'view')) return visible;
   if (!currentUserHasPermission(moduleName, 'viewOwn')) return [];
 
@@ -26938,7 +26992,8 @@ function exportUserPermissions(userId) {
   const json = JSON.stringify(exportData, null, 2);
   // downloadFile returns false (with its own warning) inside FB/IG in-app
   // browsers where blob downloads silently fail — no false success toast.
-  const downloaded = downloadFile(json, `permissions-${user.name.toLowerCase().replace(/\s+/g, '-')}-${new Date().toISOString().split('T')[0]}.json`, 'application/json');
+  // The local day, as every other export: the UTC day named a file made at 00:30 in Tripoli after yesterday.
+  const downloaded = downloadFile(json, `permissions-${user.name.toLowerCase().replace(/\s+/g, '-')}-${getTodayDateString()}.json`, 'application/json');
   if (downloaded === false) return;
 
   showNotification(state.language === 'ar' ? 'تم التصدير' : 'Exported', state.language === 'ar' ? `تم تصدير صلاحيات ${user.name}` : `Permissions exported for ${user.name}`, 'success');

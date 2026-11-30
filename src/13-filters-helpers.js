@@ -27,8 +27,11 @@ function getAdPaymentState(ad) {
 
 // Canonical client-side record scope. The server already returns scoped collections; this
 // also covers local mode, stale offline caches and a permission change before the next reload.
-function getRecordsVisibleToCurrentUser(moduleName, records) {
-  const visible = getVisibleRecords(Array.isArray(records) ? records : []);
+// includeDeleted keeps deleted rows under the same scope, for a lookup that only names a record
+// (the Ads table marks an ad whose page was deleted); lists, filters and counts never pass it.
+function getRecordsVisibleToCurrentUser(moduleName, records, { includeDeleted = false } = {}) {
+  const rows = Array.isArray(records) ? records : [];
+  const visible = includeDeleted ? rows.filter(Boolean) : getVisibleRecords(rows);
   if (isCurrentUserAdmin() || currentUserHasPermission(moduleName, 'view')) return visible;
   if (!currentUserHasPermission(moduleName, 'viewOwn')) return [];
 
@@ -2432,7 +2435,8 @@ function exportUserPermissions(userId) {
   const json = JSON.stringify(exportData, null, 2);
   // downloadFile returns false (with its own warning) inside FB/IG in-app
   // browsers where blob downloads silently fail — no false success toast.
-  const downloaded = downloadFile(json, `permissions-${user.name.toLowerCase().replace(/\s+/g, '-')}-${new Date().toISOString().split('T')[0]}.json`, 'application/json');
+  // The local day, as every other export: the UTC day named a file made at 00:30 in Tripoli after yesterday.
+  const downloaded = downloadFile(json, `permissions-${user.name.toLowerCase().replace(/\s+/g, '-')}-${getTodayDateString()}.json`, 'application/json');
   if (downloaded === false) return;
 
   showNotification(state.language === 'ar' ? 'تم التصدير' : 'Exported', state.language === 'ar' ? `تم تصدير صلاحيات ${user.name}` : `Permissions exported for ${user.name}`, 'success');
