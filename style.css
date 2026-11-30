@@ -3946,6 +3946,9 @@ body.platform-ios .studio-v2-header::before, body.platform-android .studio-v2-he
     .mobile-bottom-nav-item { min-height: 2.5rem; flex-direction: row; gap: 0.4rem; padding-block: 0.15rem; }
     .ui-workspace .mobile-app-header { min-height: 52px; }
   }
-  /* The sync pill is lifted above the bottom nav; on screens without one it hugs the bottom. */
-  body:not(:has(.mobile-bottom-nav)) .sync-status-indicator { bottom: max(0.75rem, var(--app-safe-bottom)) !important; }
+  /* The sync pill is lifted above the bottom nav; on screens without one it hugs the bottom. The Ads Studio
+     draws its own fixed bars (.studio-v2-nav, hidden while a request is written; the classic .sc-nav) and never
+     .mobile-bottom-nav: they count as a bottom nav, or the z-40 pill sat on the end tab (assets/ads-workspace.css,
+     z-38). :where() keeps the specificity this rule always had, so it stands against the keyboard and .phone-pin rules as before. */
+  body:not(:has(.mobile-bottom-nav, :where(.studio-v2-nav:not([hidden]), .studio-classic .sc-nav))) .sync-status-indicator { bottom: max(0.75rem, var(--app-safe-bottom)) !important; }
 }

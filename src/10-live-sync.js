@@ -32,6 +32,10 @@ const _serverLiveSync = {
   // visibilitychange/online reset it for an immediate retry.
   failStreak: 0,
   nextAllowedAt: 0,
+  // WHY the current run's delta fetch failed ({ collection, status, message, at }), for the red badge.
+  // It belongs to one run only: each run, a manual sync and a new session start it at null, or a later
+  // failure of another kind (users refresh, offline manual retry) read an old "(503)" from hours before.
+  lastFailure: null,
   // Collections purged after a 403: a revoked one answers 403 until permissions
   // refresh, and must not re-purge, re-write IndexedDB and re-render every tick.
   purgedForbidden: new Set()
@@ -49,6 +53,7 @@ function advanceServerSessionEpoch() {
   _serverLiveSync.serviceEntitlements = null;
   if (typeof clearTransientEntityMediaCache === 'function') clearTransientEntityMediaCache('adCampaignRequests');
   _serverLiveSync.lastDeliverySig = null;
+  _serverLiveSync.lastFailure = null;
   if (_serverLiveSync.purgedForbidden instanceof Set) _serverLiveSync.purgedForbidden.clear();
   else _serverLiveSync.purgedForbidden = new Set();
 }
@@ -510,6 +515,8 @@ async function serverLiveSyncOnce() {
     _serverLiveSync.sessionEpoch !== _sessionEpoch ||
     _serverLiveSync.pollerEpoch !== _pollerEpoch
   );
+  // A fresh run owns the failure reason; cleared before the first await, so a stopped run never clears a newer one.
+  _serverLiveSync.lastFailure = null;
 
   const compatibilityRefresh = await refreshServerDataCompatibility();
   if (_syncAborted() || compatibilityRefresh?.aborted) return { ok: false, skipped: true };
@@ -939,6 +946,8 @@ function _paintSyncIndicator(status) {
   }
   indicator.dataset.status = String(status || '');
   indicator.onclick = null;
+  // A faded "Synced" pill is click-through (below); every new state takes taps again (tap-to-retry).
+  indicator.style.pointerEvents = '';
   _syncIndicatorVisible = true;
 
   switch (status) {
@@ -956,6 +965,9 @@ function _paintSyncIndicator(status) {
         _syncIndicatorHideTimer = null;
         if (indicator?.dataset.status === 'synced') {
           indicator.style.opacity = '0';
+          // An invisible box still hit-tests: fixed at z-40 it swallowed taps on the row or the Studio tab
+          // under it until the next badge. Kept in the DOM, so the role=status live region stays put.
+          indicator.style.pointerEvents = 'none';
           _syncIndicatorVisible = false;
         }
       }, 2000);
@@ -997,6 +1009,8 @@ async function manualSyncData() {
 
   const syncIdentity = getServerSessionIdentity();
   stopServerLiveSync();
+  // A full reload records no reason: a failure here must not show an old tick's "(503)".
+  _serverLiveSync.lastFailure = null;
   try {
     // Clear cache to force fresh data
     for (const key of Object.keys(_collectionCache)) {
