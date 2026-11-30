@@ -2437,7 +2437,7 @@ function exportUserPermissions(userId) {
     userName: user.name,
     userRole: user.role,
     exportDate: new Date().toISOString(),
-    permissions: user.permissions || {}
+    permissions: knownPermissionsOnly(user.permissions)  // a retired name on an old row made the file unimportable
   };
   
   const json = JSON.stringify(exportData, null, 2);
@@ -2480,21 +2480,26 @@ function importUserPermissions(userId) {
         if (!user) return;
         
         if (data.permissions) {
-          const unheld = _unheldGrant(data.permissions);
+          if (typeof data.permissions !== 'object' || Array.isArray(data.permissions)) throw new Error('bad permissions');
+          // Offered names only, as every other save: a retired name (settings.backup) got the whole map refused.
+          const next = knownPermissionsOnly(data.permissions);
+          const unheld = _unheldGrant(next);
           if (unheld) { _denyUnheldGrant(unheld, userId); return; }
-          user.permissions = data.permissions;
+          user.permissions = next;
           user._lastModified = getMonotonicTime();
           markCollectionDirty('users');
           saveState();
           flushDirtyCollections().catch(() => {});
-          scheduleServerUserUpdate(userId, { permissions: user.permissions });
+          // "Imported" only once the server took it; a refusal toasts from scheduleServerUserUpdate.
+          Promise.resolve(scheduleServerUserUpdate(userId, { permissions: next })).then((ok) => {
+            if (ok !== false) showNotification(state.language === 'ar' ? 'تم الاستيراد' : 'Imported', state.language === 'ar' ? `تم استيراد صلاحيات ${user.name}` : `Permissions imported for ${user.name}`, 'success');
+          });
 
           addAuditLog('update', userId, `Imported permissions for ${user.name}`, {
             resourceType: 'user',
             action: 'import'
           });
 
-          showNotification(state.language === 'ar' ? 'تم الاستيراد' : 'Imported', state.language === 'ar' ? `تم استيراد صلاحيات ${user.name}` : `Permissions imported for ${user.name}`, 'success');
           _syncPermissionBoxes(userId);
         }
       } catch (error) {

@@ -4250,7 +4250,9 @@ async function handleModalSubmit() {
             email: userEmail
         };
           // The role only when changed, plus the one this form opened on: a stale form gets 409.
-          if (userRole !== state.modalData.role) Object.assign(payload, { role: userRole, expectedRole: state.modalData.role });
+          // Letter case is no change: a stored 'delivery' shows as Delivery, and sending it needed users.changeRole.
+          const roleChanged = String(userRole || '').trim().toLowerCase() !== String(state.modalData.role || '').trim().toLowerCase();
+          if (roleChanged) Object.assign(payload, { role: userRole, expectedRole: state.modalData.role });
         const newPassword = document.getElementById('user-password').value;
           if (newPassword) {
             if (String(newPassword).length < 8) {
@@ -4266,7 +4268,7 @@ async function handleModalSubmit() {
           }
 
           const oldRole = state.modalData.role;
-          if (oldRole !== userRole) {
+          if (roleChanged) {
             if (isAdminRole(userRole)) {
               payload.permissions = {};
             } else if (isAdminRole(oldRole)) {
