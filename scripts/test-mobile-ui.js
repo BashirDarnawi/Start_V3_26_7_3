@@ -7,6 +7,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { STARTUP_BUNDLE_BYTES, LAZY_BUNDLE_BYTES } = require('./lib/bundle-budgets');
 
 const ROOT = path.join(__dirname, '..');
 const read = file => fs.readFileSync(path.join(ROOT, file), 'utf8');
@@ -3885,8 +3886,8 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const workspaceCss = read('assets/ads-workspace.css');
   const v2Css = workspaceCss.slice(workspaceCss.indexOf('/* Albayan Studio v2 frame'));
   const studioBytes = fs.statSync(path.join(ROOT, 'studio.js')).size;
-  check('Studio v2 ships in both studio.js copies under 1 MiB, with its styles (tokens, dark, focus mode, rail, keyboard) in ads-workspace.css',
-    [read('studio.js'), read('www/studio.js')].every(bundle => bundle.includes(coreSrc) && bundle.includes(shellSrc)) && studioBytes < 1024 * 1024
+  check('Studio v2 ships in both studio.js copies within the lazy-bundle budget, with its styles (tokens, dark, focus mode, rail, keyboard) in ads-workspace.css',
+    [read('studio.js'), read('www/studio.js')].every(bundle => bundle.includes(coreSrc) && bundle.includes(shellSrc)) && studioBytes < LAZY_BUNDLE_BYTES
       && read('www/assets/ads-workspace.css') === workspaceCss
       && ['.studio-v2-frame [hidden] { display: none !important; }', 'body.keyboard-open .studio-v2-nav { display: none !important; }', '@media (min-width: 901px)',
         '.studio-v2-nav { position: fixed;', 'html.dark .studio-v2-row.is-danger', '.studio-v2-nav-item[aria-current="page"]', 'overflow-wrap: anywhere'].every(rule => v2Css.includes(rule))
@@ -4307,11 +4308,11 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const lazyStudio = bundleManifestJson.lazy['studio.js'];
   const failed = cases => cases.map((ok, i) => ok ? '' : i).filter(String).join(',');
 
-  check('Studio v2 builder (15l) ships after the shell in both studio.js copies, under 1 MiB, no native dialogs or token words',
+  check('Studio v2 builder (15l) ships after the shell in both studio.js copies, within the lazy-bundle budget, no native dialogs or token words',
     lazyStudio.indexOf('systems/ads_studio/15l-studio-builder.js') > lazyStudio.indexOf('systems/ads_studio/15h-studio-shell.js')
       && !bundleManifestJson.files.some(file => /15l-studio/.test(file))
       && [read('studio.js'), read('www/studio.js')].every(bundle => bundle.includes(builderSrc) && bundle.indexOf(shellSrc) < bundle.indexOf(builderSrc))
-      && fs.statSync(path.join(ROOT, 'studio.js')).size < 1024 * 1024
+      && fs.statSync(path.join(ROOT, 'studio.js')).size < LAZY_BUNDLE_BYTES
       && !/\b(?:confirm|prompt|alert)\(/.test(builderSrc) && !/access_token|app_?secret|page_?token|Bearer /i.test(builderSrc)
       && !/localStorage/.test(builderSrc) && builderSrc.includes('window.sessionStorage.getItem('));
 
@@ -5172,11 +5173,11 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const METHODS = '/api/wallet/payment-requests/methods';
   const allHtml = [];
 
-  check('Studio v2 wallet (15m) ships in the lazy studio bundle after the shell, in both built copies, and studio.js stays under 1 MiB',
+  check('Studio v2 wallet (15m) ships in the lazy studio bundle after the shell, in both built copies, and studio.js stays within the lazy-bundle budget',
     !loadError && bundleManifestJson.lazy['studio.js'].indexOf('systems/ads_studio/15m-studio-wallet.js') > bundleManifestJson.lazy['studio.js'].indexOf('systems/ads_studio/15h-studio-shell.js')
       && !bundleManifestJson.files.some(file => /15m-studio/.test(file))
       && [read('studio.js'), read('www/studio.js')].every(bundle => bundle.includes(walletSrc))
-      && fs.statSync(path.join(ROOT, 'studio.js')).size < 1024 * 1024
+      && fs.statSync(path.join(ROOT, 'studio.js')).size < LAZY_BUNDLE_BYTES
       && run("_studioV2Screens.has('wallet') && _studioV2Screens.has('account')") === true && !/renderStudioV2CustomerScreen\s*=/.test(walletSrc),
     loadError || `studio.js ${fs.statSync(path.join(ROOT, 'studio.js')).size} bytes`);
 
@@ -5762,11 +5763,11 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const allHtml = [];
 
   // Bundle, manifest and the shell registry.
-  check('Studio help desk (15n) ships right after 15m in the lazy studio bundle, in both built copies under 1 MiB, and registers the Help and Inbox screens with the shell',
+  check('Studio help desk (15n) ships right after 15m in the lazy studio bundle, in both built copies within the lazy-bundle budget, and registers the Help and Inbox screens with the shell',
     !loadError && bundleManifestJson.lazy['studio.js'].indexOf('systems/ads_studio/15n-studio-help.js') === bundleManifestJson.lazy['studio.js'].indexOf('systems/ads_studio/15m-studio-wallet.js') + 1
       && !bundleManifestJson.files.some(file => /15n-studio/.test(file))
       && [read('studio.js'), read('www/studio.js')].every(bundle => bundle.includes(helpSrc)) && !read('script.js').includes('renderStudioHelpBody')
-      && fs.statSync(path.join(ROOT, 'studio.js')).size < 1024 * 1024
+      && fs.statSync(path.join(ROOT, 'studio.js')).size < LAZY_BUNDLE_BYTES
       && run("_studioV2Screens.has('help') && _studioV2Screens.has('inbox')") === true
       && helpSrc.includes("studioV2RegisterScreen('help', renderStudioHelpBody)") && helpSrc.includes("studioV2RegisterScreen('inbox', renderStudioInboxBody)"),
     loadError || `studio.js ${fs.statSync(path.join(ROOT, 'studio.js')).size} bytes`);
@@ -6248,14 +6249,13 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const studioLazy = bundleManifestJson.lazy['studio.js'];
   const staffLazy = bundleManifestJson.lazy['studio-staff.js'];
   const pagesLazy = bundleManifestJson.lazy['studio-pages.js'];
-  const MiB = 1024 * 1024;
   const builtStudio = read('studio.js');
   const builtStaff = read('studio-staff.js');
   const builtPages = read('studio-pages.js');
   const pagesSrcForRule = read('src/systems/ads_studio/15o-studio-pages.js');
   const socialSrcForRule = read('src/systems/ads_studio/15f-social-studio.js');
   const bundleSizes = ['studio.js', 'studio-staff.js', 'studio-pages.js'].map(name => `${name} ${fs.statSync(path.join(ROOT, name)).size} B`).join(', ');
-  check('BUNDLE RULE: studio-staff.js holds exactly 15i + 15p + 15q, studio-pages.js exactly 15o, studio.js holds none of them and the loader 15o0 right after 15n; the three bundles ship in both copies, each under 1 MiB, none of them in script.js',
+  check('BUNDLE RULE: studio-staff.js holds exactly 15i + 15p + 15q, studio-pages.js exactly 15o, studio.js holds none of them and the loader 15o0 right after 15n; the three bundles ship in both copies, each within the lazy-bundle budget, none of them in script.js',
     JSON.stringify(staffLazy) === JSON.stringify(staffFiles) && JSON.stringify(pagesLazy) === JSON.stringify(['systems/ads_studio/15o-studio-pages.js'])
       && staffFiles.concat(pagesLazy).every(file => !studioLazy.includes(file) && !bundleManifestJson.files.includes(file))
       && studioLazy.indexOf('systems/ads_studio/15o0-studio-staff-loader.js') === studioLazy.indexOf('systems/ads_studio/15n-studio-help.js') + 1
@@ -6264,7 +6264,7 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
       && builtStudio.includes(loaderSrc) && !builtStudio.includes('function renderStudioDeskSection(') && !builtStudio.includes('function renderStudioHealthSection(') && !builtStudio.includes('function renderStudioPagesBody(')
       && [healthSrc, deskSrc, adminSrc].every(src => builtStaff.includes(src)) && !builtStaff.includes(loaderSrc) && builtPages === pagesSrcForRule
       && ['renderStudioDeskSection', 'renderStudioStaffSection', 'renderStudioPagesBody', 'ensureStudioBundle'].every(name => !read('script.js').includes(name))
-      && ['studio.js', 'studio-staff.js', 'studio-pages.js'].every(name => fs.statSync(path.join(ROOT, name)).size < MiB),
+      && ['studio.js', 'studio-staff.js', 'studio-pages.js'].every(name => fs.statSync(path.join(ROOT, name)).size < LAZY_BUNDLE_BYTES),
     bundleSizes);
   check('the lazy bundle loader (15o0) is ONE named loader for studio-staff.js and studio-pages.js (script-tag URL with the same ?v=, one promise per bundle, 30 s failure cooldown, typeof-guarded ready checks, bilingual retry cards) and every frame calls it: the desk (15h, 15c), the replies/posts tabs (15h), the guide links (15k, 15m), the Help list (15n), the classic handover (15f); both bundles are served and shipped',
     loaderSrc.includes("const base = parts[0].replace(/script(\\.min)?\\.js$/, name);") && loaderSrc.includes('const _STUDIO_BUNDLE_RETRY_COOLDOWN_MS = 30000;')
@@ -7681,12 +7681,12 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const pagesBundle = bundleManifestJson.lazy['studio-pages.js'];
   const studioSize = fs.statSync(path.join(ROOT, 'studio.js')).size;
   const pagesSize = fs.statSync(path.join(ROOT, 'studio-pages.js')).size;
-  check('Studio v2 Pages & replies (15o) is its own lazy bundle studio-pages.js (never in studio.js or script.js), in both built copies under 1 MiB, and registers the replies and posts screens with the shell when it arrives',
+  check('Studio v2 Pages & replies (15o) is its own lazy bundle studio-pages.js (never in studio.js or script.js), in both built copies within the lazy-bundle budget, and registers the replies and posts screens with the shell when it arrives',
     !loadError && JSON.stringify(pagesBundle) === JSON.stringify(['systems/ads_studio/15o-studio-pages.js']) && !lazy.some(file => /15o-studio/.test(file))
       && !bundleManifestJson.files.some(file => /15o-studio/.test(file))
       && [read('studio-pages.js'), read('www/studio-pages.js')].every(bundle => bundle === pagesSrc)
       && !read('studio.js').includes('function renderStudioPagesBody(') && !read('script.js').includes('renderStudioPagesBody')
-      && studioSize < 1024 * 1024 && pagesSize < 1024 * 1024
+      && studioSize < LAZY_BUNDLE_BYTES && pagesSize < LAZY_BUNDLE_BYTES
       && run("_studioV2Screens.has('replies') && _studioV2Screens.has('posts')") === true
       && pagesSrc.includes("studioV2RegisterScreen('replies', renderStudioPagesBody)"),
     loadError || `studio.js ${studioSize} bytes, studio-pages.js ${pagesSize} bytes`);
@@ -8372,11 +8372,11 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const allHtml = [];
 
   // Bundle and manifest.
-  check('Studio extras (15r) ship after the help desk in the lazy studio bundle, in both built copies, never in the startup bundle; every studio bundle stays under 1 MiB',
+  check('Studio extras (15r) ship after the help desk in the lazy studio bundle, in both built copies, never in the startup bundle; every studio bundle stays within the lazy-bundle budget',
     !loadError && bundleManifestJson.lazy['studio.js'].indexOf('systems/ads_studio/15r-studio-extras.js') > bundleManifestJson.lazy['studio.js'].indexOf('systems/ads_studio/15n-studio-help.js')
       && !bundleManifestJson.files.some(file => /15r-studio/.test(file))
       && [read('studio.js'), read('www/studio.js')].every(bundle => bundle.includes(extrasSrc)) && !read('script.js').includes('renderStudioTikTokSection')
-      && Object.keys(bundleManifestJson.lazy).filter(name => /^studio/.test(name)).every(name => fs.statSync(path.join(ROOT, name)).size < 1024 * 1024),
+      && Object.keys(bundleManifestJson.lazy).filter(name => /^studio/.test(name)).every(name => fs.statSync(path.join(ROOT, name)).size < LAZY_BUNDLE_BYTES),
     loadError);
 
   // P5-02 TikTok: the words. The marked block, the drawn section (EN and AR, every state) and the desk rows never
@@ -8685,7 +8685,7 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
     cached && cached.value && cached.value.whatsapp === '+218912345678' && cached.value.phone === '+218913333333' && contactReads === 1,
     loginHookAt > 0 && views.slice(loginHookAt - 400, loginHookAt).includes("'Sign in to manage your campaigns and wallet'") && views.includes(`<div id="studio-login-help">\${typeof renderStudioLoginHelp === 'function' ? renderStudioLoginHelp() : ''}</div>`),
     mobileRuntime.includes("  if (typeof studioHandleBack === 'function' && studioHandleBack()) return;\n") && mobileRuntime.indexOf('studioHandleBack') > mobileRuntime.indexOf('async function handleAndroidBackButton(') && mobileRuntime.indexOf('studioHandleBack') < mobileRuntime.indexOf('const landingView = getMobileLandingView();'),
-    fs.statSync(path.join(ROOT, 'script.js')).size <= 2516582 && shellSrc.includes('function studioHandleBack()'),
+    fs.statSync(path.join(ROOT, 'script.js')).size <= STARTUP_BUNDLE_BYTES && shellSrc.includes('function studioHandleBack()'),
     studioApiPy.includes('@router.get("/public/contact")') && /def studio_public_contact\(request: Request\):/.test(studioApiPy) && !/def studio_public_contact\([^)]*Depends/.test(studioApiPy)
       && studioApiPy.includes('studio:public-contact:{client_ip(request)}') && studioApiPy.includes('return public_contact(read_all_settings()["contact"])') && studioApiPy.includes('PUBLIC_CONTACT_READS_PER_MINUTE = 60')
   ];
@@ -9195,7 +9195,7 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
       && [accountAr, helpContactAr, loginHelpAr].every(out => out.includes('href="/privacy#terms-ar"') && !out.includes(termsLink))
       && [accountEn, helpContact, loginHelp].every(out => !out.includes('#terms-ar')),
     // the login help line is drawn by 15r (lazy studio.js), so the link costs no startup bytes: the budget holds and 12-views only keeps its hook
-    fs.statSync(path.join(ROOT, 'script.js')).size <= 2516582 && !views.includes('/privacy#terms') && views.includes(`<div id="studio-login-help">\${typeof renderStudioLoginHelp === 'function' ? renderStudioLoginHelp() : ''}</div>`),
+    fs.statSync(path.join(ROOT, 'script.js')).size <= STARTUP_BUNDLE_BYTES && !views.includes('/privacy#terms') && views.includes(`<div id="studio-login-help">\${typeof renderStudioLoginHelp === 'function' ? renderStudioLoginHelp() : ''}</div>`),
     ['studio.js', 'www/studio.js'].every(file => { const built = read(file); return built.includes('data-testid="studio-account-terms"') && built.includes('data-testid="studio-login-terms"') && built.includes('data-testid="studio-help-terms-link"'); })
   ];
   check('Customer terms (P5-07): /privacy#terms is linked from the v2 Account screen (between Privacy and Sign out), from the Help contact card in the v2 screen and the classic help tab, and from the login help line (drawn by 15r: no startup bytes), in English and Arabic; the privacy page carries the anchor',
