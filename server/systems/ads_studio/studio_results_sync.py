@@ -35,7 +35,9 @@ on the allowlist and the campaign is claimed by THIS request.
   - a request no longer linked, or neither Approved nor Stopped: never read (``not_allowed``).
 * **Money numbers** are Meta's LIFETIME spend, impressions, reach, clicks and main result. When the
   insights read fails (``insightsState`` unavailable) the stored numbers stay: spend is never
-  overwritten with 0. An ad account billing in another currency is flagged (``syncState`` error,
+  overwritten with 0. An all-zero answer after Meta confirmed delivery of this campaign (USD spend,
+  another currency's raw spend, or impressions) is unavailable too: lifetime numbers never fall back
+  to zero. An ad account billing in another currency is flagged (``syncState`` error,
   ``lastErrorCode`` currency_mismatch): its spend is kept apart (``rawSpendMinor`` +
   ``rawSpendCurrency``) and never written as ``spendMinorUSD`` / ``spendConfirmedAt`` / the final
   read ``settleReadAt`` (then read once a day until the drift watch ends); the stage shows no "Meta
@@ -215,11 +217,19 @@ def fields_after_read(
     currency = str(read.get("currency") or "").upper() or base["currency"] or str(link.get("metaCurrency") or "").upper()
     fields["currency"] = currency
     usd = currency == "USD"  # only a USD amount is money here: another currency is never counted as USD
-    insights_ok = read.get("insightsState") == "ok" and read.get("spendMinor") is not None
+    answered = read.get("insightsState") == "ok" and read.get("spendMinor") is not None  # Meta answered insights
+    insights_ok = answered
     spend = minor(read.get("spendMinor"))
     impressions = minor(read.get("impressions"))
-    if (insights_ok and spend == 0 and impressions == 0 and base["spendConfirmedAt"]
-            and (base["spendMinorUSD"] > 0 or (base["lifetimeImpressions"] or 0) > 0)):
+    # What Meta already confirmed THIS campaign delivered, in any currency. A non-USD account never gets
+    # spendConfirmedAt (its spend is kept apart as rawSpendMinor), but its raw spend and counts are Meta's
+    # answers about this campaign all the same; _FRESH clears every one of them on a first read or a relink.
+    delivered = (
+        (bool(base["spendConfirmedAt"]) and base["spendMinorUSD"] > 0)
+        or (base["rawSpendMinor"] or 0) > 0
+        or max(base["lifetimeImpressions"] or 0, base["impressions"] or 0) > 0
+    )
+    if insights_ok and spend == 0 and impressions == 0 and delivered:
         # Lifetime numbers never fall to zero: an empty insights answer after Meta confirmed
         # delivery of THIS campaign is unknown, not "never delivered" (no $0 final read, no
         # full refund from it).
@@ -267,9 +277,10 @@ def fields_after_read(
             # stamped before this field existed keeps none (its item keeps the end time, as before).
             "deliveryEndedNoticedAt": base["deliveryEndedNoticedAt"] or (None if base["deliveryEndedAt"] else at),
         })
-        if final_at is None and now >= settle_due and insights_ok and not usd:
+        if final_at is None and now >= settle_due and answered and not usd:
             # A non-USD account never gives a final read (staff must fix the link): once a day until
-            # the drift watch ends, not every 30 minutes forever.
+            # the drift watch ends, not every 30 minutes forever. An empty answer held back above
+            # counts as an answer here: no final read is waiting for better numbers.
             next_at = min(now + DRIFT_EVERY, watch_until) if now < watch_until else None
         elif final_at is None:
             next_at = settle_due if now < settle_due else now + RETRY_AFTER_ERROR  # the final read needs insights
