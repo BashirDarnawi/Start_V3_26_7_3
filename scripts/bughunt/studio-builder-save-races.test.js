@@ -61,6 +61,9 @@ function studio() {
   state.currentView = 'ads-studio';
   state.adCampaignRequests = [];
   sandbox.isServerModeEnabled = () => true;
+  // In server mode only the server's subscription ledger grants the plan (the legacy array above does
+  // not), and a lapsed customer gets the read-only list without "Not sent yet" (group s03).
+  sandbox.hasSubscription = serviceId => serviceId === 'ad_maker';
   sandbox.updateUrlParams = () => {};
   sandbox.adsStudioRecheckIntake = () => null;           // intake open: /api/studio/me is not read
   sandbox.adsStudioWalletAvailableMinor = () => 1000000;  // the wallet covers any hold
