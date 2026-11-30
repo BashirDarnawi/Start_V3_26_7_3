@@ -129,29 +129,43 @@ def is_open_now(settings: dict[str, Any] | None = None, now: datetime | None = N
     return is_open_at(now or utc_now(), settings)
 
 
+def _duty_start(hours: dict[str, Any], day: date) -> str:
+    """Where the on-duty window of one Tripoli day starts: its closing time (inside Ramadan the
+    Ramadan close), or on a closed day or holiday its usual opening (a closed weekday: the earliest
+    opening of the week)."""
+    opening = day_hours(hours, day)
+    if opening:
+        return opening["close"]
+    week = hours.get("week") or {}
+    usual = week.get(WEEKDAYS[(day.weekday() + 1) % 7])  # weekday(): Monday = 0
+    return usual["open"] if usual else min((item["open"] for item in week.values() if item), default="00:00")
+
+
 def on_duty_at(when: datetime, settings: dict[str, Any] | None = None) -> bool:
     """Inside the on-duty window at ``when`` (D11: outside the hours, "the urgent line until
     ``onDutyUntil``"). No ``onDutyUntil`` set: True (no window to keep). Otherwise the window of a
     Tripoli day starts at its closing time, or on a closed day or holiday at its usual opening (a
     closed weekday: the earliest opening of the week), and ends at ``onDutyUntil``; an
     ``onDutyUntil`` before that start runs past midnight into the next morning (equal to it: no
-    window)."""
+    window).
+
+    The part after midnight belongs to the DAY BEFORE, so it is judged by that day's start, not
+    today's: with Sun-Thu 09:00-17:00 and ``onDutyUntil`` 09:00, Friday 02:00 is the tail of
+    Thursday's 17:00 window (on duty), and Sunday 02:00 is not covered (Saturday's window starts at
+    09:00, equal to ``onDutyUntil``: empty)."""
     hours = hours_of(settings)
     until = hours.get("onDutyUntil")
     if not until:
         return True
     local = _aware(when).astimezone(service_zone())
     clock = local.strftime("%H:%M")
-    today = day_hours(hours, local.date())
-    if today:
-        start = today["close"]
-    else:
-        week = hours.get("week") or {}
-        usual = week.get(WEEKDAYS[(local.weekday() + 1) % 7])  # weekday(): Monday = 0
-        start = usual["open"] if usual else min((day["open"] for day in week.values() if day), default="00:00")
-    if start < until:
-        return start <= clock < until
-    return until < start and (clock >= start or clock < until)
+    start = _duty_start(hours, local.date())
+    if start < until and start <= clock < until:
+        return True  # today's window, all of it before midnight
+    if until < start and clock >= start:
+        return True  # today's window, the part before midnight
+    before = _duty_start(hours, local.date() - timedelta(days=1))
+    return until < before and clock < until  # yesterday's window, the part after midnight
 
 
 def next_open_at(start: datetime, settings: dict[str, Any] | None = None) -> datetime | None:
