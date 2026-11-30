@@ -1858,8 +1858,15 @@ const Security = {
 
     str = str.replace(/\0/g, '');
 
+    // A photo field holding a well-formed base64 image data URL is kept as it is. The base64 alphabet
+    // has no <, >, quotes, spaces or ":" past the scheme, so it cannot carry markup or a handler, but
+    // the "on…=" strip below matched its tail: a PNG/GIF/WebP whose last run began "+on…" or "/On…"
+    // before the "=" padding lost that run (the IEND chunk) and still passed the image check.
+    const isWellFormedImageDataUrl = !!options.allowDataUrl &&
+      /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/]+={0,2}$/i.test(str.trim());
+
     // Remove script tags and event handlers if not allowed
-    if (!options.allowHtml) {
+    if (!options.allowHtml && !isWellFormedImageDataUrl) {
       // Strip until stable. \b: whole words, so phone= and utm_content= in links survive.
       for (let pass = 0; pass < 8; pass++) {
         const before = str;
