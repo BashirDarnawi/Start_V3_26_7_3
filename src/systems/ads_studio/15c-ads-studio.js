@@ -2454,7 +2454,7 @@ function renderAdsStudioBoostBasicsStep() {
     <div><label class="block text-sm font-bold mb-2">${isAr ? 'رابط صفحتك *' : 'Your Page link *'}</label><input type="url" maxlength="${ADS_STUDIO_DESTINATION_MAX}" value="${Security.escapeHtml(d.destination || '')}" id="ads-studio-field-destination" oninput="adsStudioSetDraftField(\'destination\', this.value)" class="glass-input min-h-12 w-full rounded-xl px-4" placeholder="https://www.facebook.com/yourpage" /></div>`}
     <div><label class="block text-sm font-bold mb-2">${isPost ? (isAr ? 'نص قصير للإعلان (اختياري)' : 'Short ad text (optional)') : (isAr ? 'نص قصير للإعلان *' : 'Short ad text *')}</label><textarea rows="3" maxlength="2200" id="ads-studio-field-primaryText" oninput="adsStudioSetDraftField(\'primaryText\', this.value)" class="glass-input w-full rounded-xl px-4 py-3" placeholder="${isAr ? 'اكتب الرسالة التي سيقرأها العميل...' : 'Write the message customers will see...'}">${Security.escapeHtml(d.primaryText || '')}</textarea></div>
     <div data-photo-paste-target="ads-studio" tabindex="0" class="rounded-2xl border border-slate-200 dark:border-slate-700 p-3 focus:outline-none focus:ring-2 focus:ring-blue-500">
-      <div class="flex flex-wrap items-center justify-between gap-3 mb-2"><label class="block text-sm font-bold">${isPost ? (isAr ? 'صورة من المنشور (اختياري، حتى 3)' : 'A picture of the post (optional, up to 3)') : (isAr ? 'الصور (حتى 3) *' : 'Images (up to 3) *')}</label><span class="text-xs text-slate-500">${(d.creativeImages || []).length}/3</span></div>
+      <div class="flex flex-wrap items-center justify-between gap-3 mb-2"><label class="block text-sm font-bold">${isPost ? (isAr ? 'صورة من المنشور (اختياري، حتى 3)' : 'A picture of the post (optional, up to 3)') : (isAr ? 'الصور (حتى 3) *' : 'Images (up to 3) *')}</label><span id="ads-studio-creative-count" class="text-xs text-slate-500">${(d.creativeImages || []).length}/3</span></div>
       <div id="ads-studio-creative-preview">${renderAdsStudioCreativePreview()}</div>
       <input id="ads-studio-image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple class="hidden" onchange="onAdsStudioCreativeSelected(this)" />
     </div>
@@ -2830,7 +2830,7 @@ function renderAdsStudioCreativeStep() {
     <div class="grid gap-4 sm:grid-cols-2"><div><label class="block text-sm font-bold mb-2">${isAr ? 'العنوان' : 'Headline'}</label><input type="text" maxlength="255" value="${Security.escapeHtml(d.headline || '')}" id="ads-studio-field-headline" oninput="adsStudioSetDraftField(\'headline\', this.value)" class="glass-input min-h-12 w-full rounded-xl px-4" /></div><div><label class="block text-sm font-bold mb-2">${isAr ? 'زر الدعوة' : 'Call-to-action'}</label><select onchange="adsStudioSetDraftField('callToAction', this.value)" class="glass-input min-h-12 w-full rounded-xl px-4">${ADS_STUDIO_CTA.map(([en, ar]) => `<option value="${en}" ${d.callToAction === en ? 'selected' : ''}>${isAr ? ar : en}</option>`).join('')}</select></div></div>
     <div><label class="block text-sm font-bold mb-2">${isAr ? 'الوصف القصير' : 'Short description'}</label><input type="text" maxlength="500" value="${Security.escapeHtml(d.description || '')}" id="ads-studio-field-description" oninput="adsStudioSetDraftField(\'description\', this.value)" class="glass-input min-h-12 w-full rounded-xl px-4" /></div>
     <div><label class="block text-sm font-bold mb-2">${isAr ? 'الرابط أو رقم واتساب *' : 'Website, WhatsApp or Messenger destination *'}</label><input type="text" maxlength="${ADS_STUDIO_DESTINATION_MAX}" value="${Security.escapeHtml(d.destination || '')}" id="ads-studio-field-destination" oninput="adsStudioSetDraftField(\'destination\', this.value)" class="glass-input min-h-12 w-full rounded-xl px-4" placeholder="https://... or +218..." /><p class="mt-2 text-xs text-slate-500">${isAr ? 'سنراجع الرابط قبل إطلاق الإعلان.' : 'The destination is checked during review.'}</p></div>
-    <div data-photo-paste-target="ads-studio" tabindex="0" class="rounded-2xl border border-slate-200 dark:border-slate-700 p-3 focus:outline-none focus:ring-2 focus:ring-blue-500"><div class="flex flex-wrap items-center justify-between gap-3 mb-2"><label class="block text-sm font-bold">${isAr ? 'الصور (حتى 3)' : 'Images (up to 3)'}</label><div class="flex flex-wrap items-center gap-2"><span class="text-xs text-slate-500">${(d.creativeImages || []).length}/3</span><button type="button" onclick="takeNativePhoto('ads-studio')" class="min-h-11 px-3 rounded-xl border border-blue-200 dark:border-blue-800 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/20 flex items-center gap-1.5"><i data-lucide="camera" class="w-3.5 h-3.5"></i>${isAr ? 'الكاميرا' : 'Camera'}</button><button type="button" onclick="pastePhotoFromClipboard('ads-studio')" class="min-h-11 px-3 rounded-xl border border-blue-200 dark:border-blue-800 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/20 flex items-center gap-1.5"><i data-lucide="clipboard-paste" class="w-3.5 h-3.5"></i>${isAr ? 'لصق صورة' : 'Paste photo'}</button></div></div><div id="ads-studio-creative-preview">${renderAdsStudioCreativePreview()}</div><p class="mt-2 text-xs text-slate-500">${isAr ? 'انسخ صورة واضغط Ctrl+V هنا. على iPhone اختر JPEG أو إعداد «الأكثر توافقاً»؛ صور HEIC غير مدعومة حالياً.' : 'Copy an image and press Ctrl+V here. On iPhone, choose JPEG / Most Compatible; HEIC is not supported yet.'}</p><input id="ads-studio-image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple class="hidden" onchange="onAdsStudioCreativeSelected(this)" /></div>
+    <div data-photo-paste-target="ads-studio" tabindex="0" class="rounded-2xl border border-slate-200 dark:border-slate-700 p-3 focus:outline-none focus:ring-2 focus:ring-blue-500"><div class="flex flex-wrap items-center justify-between gap-3 mb-2"><label class="block text-sm font-bold">${isAr ? 'الصور (حتى 3)' : 'Images (up to 3)'}</label><div class="flex flex-wrap items-center gap-2"><span id="ads-studio-creative-count" class="text-xs text-slate-500">${(d.creativeImages || []).length}/3</span><button type="button" onclick="takeNativePhoto('ads-studio')" class="min-h-11 px-3 rounded-xl border border-blue-200 dark:border-blue-800 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/20 flex items-center gap-1.5"><i data-lucide="camera" class="w-3.5 h-3.5"></i>${isAr ? 'الكاميرا' : 'Camera'}</button><button type="button" onclick="pastePhotoFromClipboard('ads-studio')" class="min-h-11 px-3 rounded-xl border border-blue-200 dark:border-blue-800 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/20 flex items-center gap-1.5"><i data-lucide="clipboard-paste" class="w-3.5 h-3.5"></i>${isAr ? 'لصق صورة' : 'Paste photo'}</button></div></div><div id="ads-studio-creative-preview">${renderAdsStudioCreativePreview()}</div><p class="mt-2 text-xs text-slate-500">${isAr ? 'انسخ صورة واضغط Ctrl+V هنا. على iPhone اختر JPEG أو إعداد «الأكثر توافقاً»؛ صور HEIC غير مدعومة حالياً.' : 'Copy an image and press Ctrl+V here. On iPhone, choose JPEG / Most Compatible; HEIC is not supported yet.'}</p><input id="ads-studio-image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple class="hidden" onchange="onAdsStudioCreativeSelected(this)" /></div>
   </div>`;
 }
 
@@ -2843,6 +2843,17 @@ function renderAdsStudioCreativePreview() {
   const images = Array.isArray(_adsStudioDraft?.creativeImages) ? _adsStudioDraft.creativeImages : [];
   const isAr = adsStudioIsAr();
   return `<div class="grid grid-cols-2 gap-3 sm:grid-cols-3">${images.map((src, index) => `<div class="relative aspect-square overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-100"><button type="button" onclick="openReceiptPhotoViewerSources(_adsStudioDraft.creativeImages, ${index}, '${isAr ? 'معاينة الإعلان' : 'Creative preview'}')" class="absolute inset-0"><img src="${Security.escapeHtml(src)}" alt="${isAr ? 'صورة الإعلان' : 'Ad creative'} ${index + 1}" class="w-full h-full object-cover" /></button><button type="button" onclick="removeAdsStudioCreative(${index})" class="touch-target absolute top-1 ${isAr ? 'left-1' : 'right-1'} w-11 h-11 rounded-full bg-slate-950/75 text-white flex items-center justify-center" aria-label="${isAr ? 'حذف الصورة' : 'Remove image'}"><i data-lucide="trash-2" class="w-4 h-4"></i></button></div>`).join('')}${images.length < 3 ? `<button type="button" onclick="document.getElementById('ads-studio-image-input').click()" class="aspect-square min-h-32 rounded-2xl border-2 border-dashed border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-900/10 text-blue-700 dark:text-blue-300 flex flex-col items-center justify-center gap-2 font-bold"><i data-lucide="image-plus" class="w-8 h-8"></i><span>${isAr ? 'إضافة صور' : 'Add images'}</span></button>` : ''}</div>`;
+}
+
+// After a photo is added or removed, the grid and the "N/3" count beside it are redrawn in place, never by
+// a full render (that would take the keyboard and the scroll position away). The count sits outside the
+// grid, in the step's header row: redrawing the grid alone left it on the old number. Either element is
+// absent on other screens (the v2 builder draws its own photos), and then nothing changes there.
+function refreshAdsStudioCreativePreview() {
+  const wrap = document.getElementById('ads-studio-creative-preview');
+  if (wrap) { wrap.innerHTML = renderAdsStudioCreativePreview(); if (typeof IconQueue !== 'undefined') IconQueue.schedule(wrap); }
+  const count = document.getElementById('ads-studio-creative-count');
+  if (count) count.textContent = `${(Array.isArray(_adsStudioDraft?.creativeImages) ? _adsStudioDraft.creativeImages : []).length}/3`;
 }
 
 function onAdsStudioCreativeSelected(input) {
@@ -2908,8 +2919,7 @@ async function uploadAdsStudioCreativeFiles(fileList) {
       return;
     }
     draftRef.creativeImages = next;
-    const wrap = document.getElementById('ads-studio-creative-preview');
-    if (wrap) { wrap.innerHTML = renderAdsStudioCreativePreview(); if (typeof IconQueue !== 'undefined') IconQueue.schedule(wrap); }
+    refreshAdsStudioCreativePreview();
   } catch (_) {
     showNotification(adsStudioText('Upload failed', 'تعذر رفع الصورة'), adsStudioText('Please choose another image.', 'يرجى اختيار صورة أخرى.'), 'error');
   }
@@ -2963,8 +2973,7 @@ function removeAdsStudioCreative(index) {
   if (!_adsStudioDraft) return;
   _adsStudioDraft.creativeImages = (Array.isArray(_adsStudioDraft.creativeImages) ? _adsStudioDraft.creativeImages : []).filter((_, i) => i !== Number(index));
   _adsStudioPhotoToken++;
-  const wrap = document.getElementById('ads-studio-creative-preview');
-  if (wrap) { wrap.innerHTML = renderAdsStudioCreativePreview(); if (typeof IconQueue !== 'undefined') IconQueue.schedule(wrap); }
+  refreshAdsStudioCreativePreview();
 }
 
 function renderAdsStudioAudienceStep() {
@@ -3540,13 +3549,19 @@ async function saveAdsStudioDraftOnce(closeAfter = true, stabilityAttempt = 0) {
     }
     return null;
   }
-  // The echo installed the new server version: the next save must build on it.
-  _adsStudioEditingBaseline = Number(findVisibleAdsStudioCampaign(id)?._lastModified) || 0;
   const current = findVisibleAdsStudioCampaign(id);
   // Network completion must not overwrite fields typed while this save was in
   // flight, and must never resurrect a draft after an auth/session reset.
+  const sameUser = saveUserId === String(state.currentUser?.id || '');
   const sameSaveContext = _adsStudioDraft === draftAtSaveStart
-    && saveUserId === String(state.currentUser?.id || '');
+    && sameUser;
+  // The echo installed the new server version: the next save of THIS request must build on it, also when
+  // it was opened again while the save was on its way (from the copy this save painted). Another request
+  // opened meanwhile (Close, then Edit on its card) keeps its own open-time version: given this one's, its
+  // next Save met a false "changed on another device" conflict and was reloaded, its edits lost.
+  if (sameSaveContext || (sameUser && _adsStudioEditingId === String(id))) {
+    _adsStudioEditingBaseline = Number(current?._lastModified) || 0;
+  }
   if (!sameSaveContext) return null;
   _adsStudioEditingId = id;
   _adsStudioNewDraftId = '';
@@ -3557,6 +3572,11 @@ async function saveAdsStudioDraftOnce(closeAfter = true, stabilityAttempt = 0) {
       ...liveDraft,
       creativeImages: Array.isArray(liveDraft?.creativeImages) ? liveDraft.creativeImages.slice(0, 3) : payload.creativeImages
     };
+    // The echo is the lean copy: _mediaOmitted/_photoCount describe the photos IT left out. The builder
+    // holds its photos itself, so the markers never come along; kept, they let a draft whose last photo
+    // was removed pass the photo check (adsStudioValidateStep) on the old count.
+    delete _adsStudioDraft._mediaOmitted;
+    delete _adsStudioDraft._photoCount;
   }
   // A customer can continue typing while a slow mobile upload is in flight.
   // Save the newest revision before closing or submitting; after three rapid
@@ -3665,10 +3685,16 @@ async function submitAdsStudioCampaignOnce(id) {
       return false;
     }
     showNotification(adsStudioText('Sent for review', 'تم الإرسال للمراجعة'), adsStudioText('Your team can now review this campaign.', 'يمكن للفريق الآن مراجعة هذه الحملة.'), 'success');
-    _adsStudioDraft = null;
-    _adsStudioEditingId = _adsStudioNewDraftId = '';
-    _adsStudioEditingBaseline = 0;
-    _adsStudioConfirmationChecked = false;
+    // The builder closes only when the request just sent is the one open in it ("Save & submit", or its
+    // own card's Submit): it can no longer be edited. A Submit pressed on another request's card (My ads,
+    // Home) leaves the draft being written, unsaved text and photos included, under "Not sent yet", as a
+    // delete does; clearing it unconditionally threw that draft away.
+    if (String(campaign.id || '') === String(_adsStudioEditingId || _adsStudioNewDraftId || '')) {
+      _adsStudioDraft = null;
+      _adsStudioEditingId = _adsStudioNewDraftId = '';
+      _adsStudioEditingBaseline = 0;
+      _adsStudioConfirmationChecked = false;
+    }
     _adsStudioActiveTab = 'campaigns';
     try { updateUrlParams({ tab: 'campaigns' }, true); } catch (_) {}
     render();
