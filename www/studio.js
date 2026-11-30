@@ -4391,6 +4391,7 @@ const _social = {
   forUser: '',
   loading: false,
   loadedAt: 0,
+  reloadAfter: false,  // a forced reload asked for during a load: runs when it ends
   error: '',
   settings: null,
   rules: [],
@@ -4425,6 +4426,13 @@ function captureSocialStudioContext() {
 
 function socialStudioContextIsCurrent(context) {
   return context.generation === _socialSessionGeneration && context.identity === getAuthMeIdentity();
+}
+
+// The flags (loading, availableBusy, busy) belong to the request generation that set them, as in 15i: a
+// request of the same generation always clears its own, even when the access changed under it (a live-sync
+// grant changes getAuthMeIdentity() with no reset); its answer is still dropped.
+function socialStudioGenerationIsCurrent(context) {
+  return context.generation === _socialSessionGeneration;
 }
 
 async function socialApi(path, options = {}, extra = {}) {
@@ -4491,6 +4499,7 @@ function resetSocialStudioState() {
   _social.forUser = '';
   _social.loading = false;
   _social.loadedAt = 0;
+  _social.reloadAfter = false;
   _social.error = '';
   _social.settings = null;
   _social.rules = [];
@@ -4520,7 +4529,9 @@ async function socialStudioEnsureLoaded(force = false) {
   const uid = String(state.currentUser?.id || '');
   if (!uid) return;
   if (_social.forUser !== uid) { resetSocialStudioState(); _social.forUser = uid; }
-  if (_social.loading) return;
+  // A forced reload asked for during a load (socialRefreshNow after a save) runs when it ends: a save draws
+  // before it writes, so that load may have read the old data. Plain draws never queue one.
+  if (_social.loading) { if (force) _social.reloadAfter = true; return; }
   if (!force && _social.loadedAt && Date.now() - _social.loadedAt < SOCIAL_REFRESH_MS) return;
   const context = captureSocialStudioContext();
   _social.loading = true;
@@ -4538,8 +4549,10 @@ async function socialStudioEnsureLoaded(force = false) {
     _social.error = failed ? socialErrorDetail(failed.reason, 'Some studio data did not load.', 'لم يتم تحميل بعض بيانات الاستوديو.') : '';
     _social.loadedAt = Date.now();
   } finally {
-    if (socialStudioContextIsCurrent(context)) {
+    // A dropped load leaves loadedAt as it was (0, or 30 s old): the draw below loads again.
+    if (socialStudioGenerationIsCurrent(context)) {
       _social.loading = false;
+      if (_social.reloadAfter) { _social.reloadAfter = false; socialRefreshNow(); }
       if (state.currentView === 'ads-studio') { try { render(); } catch (_) {} }
     }
   }
@@ -4726,8 +4739,11 @@ function socialOpenLinkSheet() {
   const context = captureSocialStudioContext();
   _social.linkSheetOpen = true;
   _social.linkOwnerId = _social.linkOwnerId || String(state.currentUser?.id || '');
-  if (_social.availablePages === null && !_social.availableBusy) {
+  // Each open reads again (one read at a time, only on a tap; the server allows 30 a minute): a failed read
+  // or a list from before a page was added on Meta is never kept for the session.
+  if (!_social.availableBusy) {
     _social.availableBusy = true;
+    _social.availablePages = null;
     socialApi('/pages/available').then(res => {
       if (!socialStudioContextIsCurrent(context)) return;
       _social.availablePages = Array.isArray(res?.pages) ? res.pages : [];
@@ -4735,7 +4751,12 @@ function socialOpenLinkSheet() {
       if (!socialStudioContextIsCurrent(context)) return;
       _social.availablePages = [];
       showNotification(socialText('Meta pages unavailable', 'صفحات ميتا غير متاحة'), socialErrorDetail(e, 'Connect Meta on the server first.', 'اربط ميتا على الخادم أولاً.'), 'warning');
-    }).finally(() => { if (socialStudioContextIsCurrent(context)) { _social.availableBusy = false; render(); } });
+    }).finally(() => {
+      if (!socialStudioGenerationIsCurrent(context)) return;
+      _social.availableBusy = false;
+      // an answer dropped by an access change left no list: the open sheet reads again
+      if (_social.linkSheetOpen && _social.availablePages === null) socialOpenLinkSheet(); else render();
+    });
   }
   render();
 }
@@ -4800,7 +4821,7 @@ async function socialLinkPage(metaPageId, platform, igUserId) {
     if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Could not link the page', 'تعذر ربط الصفحة'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
-    if (socialStudioContextIsCurrent(context)) { _social.busy = false; render(); }
+    if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
   }
 }
 
@@ -5162,7 +5183,7 @@ async function socialComposerSave(action) {
     if (!sameDraft() && socialAnswerLost(e)) showNotification(socialText('The answer did not arrive', 'لم يصل الرد'), socialText('The post may have been saved. Check Posts before writing it again.', 'ربما حُفظ المنشور. تحقق من المنشورات قبل كتابته مرة أخرى.'), 'warning');
     else showNotification(socialText('Could not save the post', 'تعذر حفظ المنشور'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
-    if (socialStudioContextIsCurrent(context)) { _social.busy = false; render(); }
+    if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
   }
 }
 
@@ -5274,7 +5295,7 @@ async function socialPublishPost(postId) {
     if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Could not publish', 'تعذر النشر'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
-    if (socialStudioContextIsCurrent(context)) { _social.busy = false; render(); }
+    if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
   }
 }
 
@@ -5327,7 +5348,7 @@ async function socialToggleMaster() {
     if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Could not update', 'تعذر التحديث'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
-    if (socialStudioContextIsCurrent(context)) { _social.busy = false; render(); }
+    if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
   }
 }
 
@@ -5346,7 +5367,7 @@ async function socialToggleRule(ruleId) {
     if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Could not update the rule', 'تعذر تحديث القاعدة'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
-    if (socialStudioContextIsCurrent(context)) { _social.busy = false; render(); }
+    if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
   }
 }
 
@@ -5512,7 +5533,7 @@ async function socialRuleSave() {
     if (!isCurrent() && socialAnswerLost(e)) showNotification(socialText('The answer did not arrive', 'لم يصل الرد'), socialText('The rule may have been saved. Check the rules before writing it again.', 'ربما حُفظت القاعدة. تحقق من القواعد قبل كتابتها مرة أخرى.'), 'warning');
     else showNotification(socialText('Could not save the rule', 'تعذر حفظ القاعدة'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
-    if (socialStudioContextIsCurrent(context)) { _social.busy = false; render(); }
+    if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
   }
 }
 
@@ -5535,7 +5556,7 @@ async function socialRuleDelete() {
     if (!isCurrent()) return;
     showNotification(socialText('Could not delete the rule', 'تعذر حذف القاعدة'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
-    if (socialStudioContextIsCurrent(context)) { _social.busy = false; render(); }
+    if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
   }
 }
 
