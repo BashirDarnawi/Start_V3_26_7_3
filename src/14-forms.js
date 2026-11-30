@@ -4,10 +4,13 @@
 
 // Click outside to close dropdown. CAPTURE phase is required: modal panels stopPropagation
 // inside-clicks, so a bubble listener never fired and the dropdown covered the form on phones.
+// A combobox naming its list in aria-controls (the page Category field) opens it on focus, so
+// the click of that same tap must not close it again.
 document.addEventListener('click', function(e) {
   const dropdowns = document.querySelectorAll('[id$="-dropdown"]');
+  const ownList = e.target?.closest?.('[aria-controls]')?.getAttribute('aria-controls');
   dropdowns.forEach(dropdown => {
-    if (!dropdown.contains(e.target) && !e.target.id.includes('-search')) {
+    if (!dropdown.contains(e.target) && !e.target.id.includes('-search') && dropdown.id !== ownList) {
       dropdown.classList.add('hidden');
     }
   });
@@ -794,8 +797,10 @@ function renderPageCategoryOptions(query) {
       isAr ? 'فئة جديدة' : 'New category'
     ));
   }
+  // Only a row pushed just above stands in for the exact match; an exact spelling pushes none.
+  const offeredAbove = rows.length > 0;
   shown.forEach(item => {
-    if (item.key === typedKey && rows.length) return; // already offered above
+    if (item.key === typedKey && offeredAbove) return; // already offered above
     rows.push(pageCategoryRow(item.label, Security.escapeHtml(item.label), uses(item.count)));
   });
   if (!rows.length) {
@@ -2821,16 +2826,10 @@ function selectCancelOption(value) {
         'undecided': 'bg-gradient-to-r from-slate-500 to-slate-600 text-white shadow-lg shadow-slate-500/30 scale-[1.02]'
       };
       btn.className += ' ' + (gradients[btnValue] || gradients['undecided']);
-      
-      // Update icon and text colors
-      const iconBg = btn.querySelector('span.flex-shrink-0');
-      if (iconBg) iconBg.className = 'flex-shrink-0 w-8 h-8 rounded-lg bg-white/20 flex items-center justify-center';
-      btn.querySelectorAll('i').forEach(i => i.className = i.className.replace(/text-\w+-\d+/g, '') + ' text-white');
-      btn.querySelectorAll('.font-bold').forEach(el => el.className = el.className.replace(/text-slate-\d+/g, '') + ' text-white');
-      btn.querySelectorAll('.text-\\[10px\\]').forEach(el => el.className = el.className.replace(/text-slate-\d+/g, '') + ' text-white/80');
     } else {
       btn.className += ' bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:shadow-md';
     }
+    paintReceiptOption(btn, isSelected, CANCEL_OPTION_LOOKS[btnValue] || CANCEL_OPTION_LOOKS.undecided);
   });
   
   // Show/hide refund status section
@@ -5572,6 +5571,41 @@ function selectRefundStatus(value) {
   if (window.lucide) lucide.createIcons();
 }
 
+// The unselected look of each option's icon box and icon, as 15-modals.js renders it.
+const GREEN_OPTION_LOOK = { box: 'bg-gradient-to-br from-emerald-100 to-teal-200 dark:from-emerald-900/50 dark:to-teal-900/50', icon: 'text-emerald-600 dark:text-emerald-400' };
+const COLLECTION_OPTION_LOOKS = {
+  office: { box: 'bg-gradient-to-br from-blue-100 to-indigo-200 dark:from-blue-900/50 dark:to-indigo-900/50', icon: 'text-blue-600 dark:text-blue-400' },
+  delivery: GREEN_OPTION_LOOK
+};
+const LOST_OPTION_LOOKS = {
+  empty: { box: 'bg-gradient-to-br from-slate-100 to-slate-200 dark:from-slate-700 dark:to-slate-800', icon: 'text-slate-500 dark:text-slate-400' },
+  paid: GREEN_OPTION_LOOK
+};
+const CANCEL_OPTION_LOOKS = {
+  full: { box: 'bg-emerald-100 dark:bg-emerald-900/40', icon: 'text-emerald-600 dark:text-emerald-400' },
+  partial: { box: 'bg-amber-100 dark:bg-amber-900/40', icon: 'text-amber-600 dark:text-amber-400' },
+  forgiven: { box: 'bg-violet-100 dark:bg-violet-900/40', icon: 'text-violet-600 dark:text-violet-400' },
+  undecided: { box: 'bg-slate-100 dark:bg-slate-700', icon: 'text-slate-600 dark:text-slate-400' }
+};
+Object.values(CANCEL_OPTION_LOOKS).forEach(look => Object.assign(look, { sub: 'text-slate-500', selSub: 'text-white/80' }));
+const OPTION_COLOR_CLASS = /^(dark:)?(text-(white|[a-z]+-\d+)(\/\d+)?|bg-\S+|from-\S+|to-\S+)$/;
+
+function swapOptionColors(el, classes) {
+  if (!el) return;
+  el.classList.remove(...[...el.classList].filter(c => OPTION_COLOR_CLASS.test(c)));
+  el.classList.add(...classes.split(' '));
+}
+
+// Selected options paint their inner parts white; deselecting must put the colours back, or the
+// label is left white on a white button. Lucide has swapped each <i> for an <svg> by now, and an
+// svg's className cannot be assigned, so classList is used throughout.
+function paintReceiptOption(btn, selected, look) {
+  swapOptionColors(btn.querySelector('span.w-12, span.flex-shrink-0'), selected ? 'bg-white/20' : look.box);
+  btn.querySelectorAll('svg, i[data-lucide]').forEach(el => swapOptionColors(el, selected ? 'text-white' : look.icon));
+  btn.querySelectorAll('.font-bold').forEach(el => swapOptionColors(el, selected ? 'text-white' : 'text-slate-800 dark:text-slate-200'));
+  btn.querySelectorAll('.text-\\[10px\\]').forEach(el => swapOptionColors(el, selected ? (look.selSub || 'text-white/70') : (look.sub || 'text-slate-500 dark:text-slate-400')));
+}
+
 // Beautiful button selection for Not Paid collection method
 function selectNotPaidCollection(value) {
   const input = document.getElementById('notpaid-collection-value');
@@ -5589,22 +5623,10 @@ function selectNotPaidCollection(value) {
       } else {
         btn.className += ' bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-xl shadow-emerald-500/30 scale-[1.02]';
       }
-      
-      // Update inner elements
-      const iconBg = btn.querySelector('span.w-12');
-      if (iconBg) iconBg.className = 'w-12 h-12 rounded-2xl bg-white/20 flex items-center justify-center shadow-inner';
-      btn.querySelectorAll('i').forEach(i => {
-        i.className = i.className.replace(/text-\w+-\d+/g, '').replace('dark:text-blue-400', '').replace('dark:text-emerald-400', '') + ' text-white';
-      });
-      btn.querySelectorAll('.font-bold').forEach(el => {
-        el.className = el.className.replace(/text-slate-\d+/g, '').replace('dark:text-slate-200', '') + ' text-white';
-      });
-      btn.querySelectorAll('.text-\\[10px\\]').forEach(el => {
-        el.className = el.className.replace(/text-slate-\d+/g, '').replace('dark:text-slate-400', '') + ' text-white/70';
-      });
     } else {
       btn.className += ' bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:shadow-lg';
     }
+    paintReceiptOption(btn, isSelected, COLLECTION_OPTION_LOOKS[btnValue] || COLLECTION_OPTION_LOOKS.office);
   });
   
   // Show/hide delivery person selector based on selection
@@ -5643,21 +5665,10 @@ function selectPaidCollection(value) {
       } else {
         btn.className += ' bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-xl shadow-emerald-500/30 scale-[1.02]';
       }
-
-      const iconBg = btn.querySelector('span.w-12');
-      if (iconBg) iconBg.className = 'w-12 h-12 rounded-2xl bg-white/20 flex items-center justify-center shadow-inner';
-      btn.querySelectorAll('i').forEach(i => {
-        i.className = i.className.replace(/text-\w+-\d+/g, '').replace('dark:text-blue-400', '').replace('dark:text-emerald-400', '') + ' text-white';
-      });
-      btn.querySelectorAll('.font-bold').forEach(el => {
-        el.className = el.className.replace(/text-slate-\d+/g, '').replace('dark:text-slate-200', '') + ' text-white';
-      });
-      btn.querySelectorAll('.text-\\[10px\\]').forEach(el => {
-        el.className = el.className.replace(/text-slate-\d+/g, '').replace('dark:text-slate-400', '') + ' text-white/70';
-      });
     } else {
       btn.className += ' bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:shadow-lg';
     }
+    paintReceiptOption(btn, isSelected, COLLECTION_OPTION_LOOKS[btnValue] || COLLECTION_OPTION_LOOKS.office);
   });
 
   // Show/hide delivery person selector based on selection
@@ -5692,22 +5703,10 @@ function selectLostOption(value) {
       } else {
         btn.className += ' bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-xl shadow-emerald-500/30 scale-[1.02]';
       }
-      
-      // Update inner elements
-      const iconBg = btn.querySelector('span.w-12');
-      if (iconBg) iconBg.className = 'w-12 h-12 rounded-2xl bg-white/20 flex items-center justify-center shadow-inner';
-      btn.querySelectorAll('i').forEach(i => {
-        i.className = i.className.replace(/text-\w+-\d+/g, '').replace('dark:text-slate-400', '').replace('dark:text-emerald-400', '') + ' text-white';
-      });
-      btn.querySelectorAll('.font-bold').forEach(el => {
-        el.className = el.className.replace(/text-slate-\d+/g, '').replace('dark:text-slate-200', '') + ' text-white';
-      });
-      btn.querySelectorAll('.text-\\[10px\\]').forEach(el => {
-        el.className = el.className.replace(/text-slate-\d+/g, '').replace('dark:text-slate-400', '') + ' text-white/70';
-      });
     } else {
       btn.className += ' bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:shadow-lg';
     }
+    paintReceiptOption(btn, isSelected, LOST_OPTION_LOOKS[btnValue] || LOST_OPTION_LOOKS.empty);
   });
   
   if (window.lucide) lucide.createIcons();
