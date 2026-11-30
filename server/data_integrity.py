@@ -25,6 +25,7 @@ _CHECKED_FIELDS: dict[str, tuple[str, ...]] = {
     "ads": (
         "customerId", "receiptId", "mergedReceiptId", "dueReceiptId", "receiptAllocations",
         "dueAllocations", "mergedPaidAllocations", "exchangeRate", "rate",
+        "metaImportState", "paymentStatus",
     ),
 }
 
@@ -91,6 +92,22 @@ def _positive_decimal_if_present(data: Mapping[str, Any], field: str) -> bool:
         return False
 
 
+def _unfinished_meta_import(data: Mapping[str, Any]) -> bool:
+    # The same rule as the ad stop route in main.py and the client's
+    # isMetaAdSetupPending: an ad Meta's automatic import took in that no
+    # person has completed yet (customer and payment).
+    return (
+        str(data.get("metaImportState") or "") == "needs_completion"
+        or str(data.get("paymentStatus") or "").strip().lower() == "pending_setup"
+    )
+
+
+def _neutral_zero(value: Any) -> bool:
+    # The number 0 / 0.0 exactly as import_meta_ad_draft writes it. Text "0",
+    # False or a negative number is not that value.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+
+
 def scan_entity_rows(rows: Iterable[Mapping[str, Any]], issue_limit: int = 200) -> dict[str, Any]:
     records: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     type_counts: Counter[str] = Counter()
@@ -120,7 +137,9 @@ def scan_entity_rows(rows: Iterable[Mapping[str, Any]], issue_limit: int = 200) 
             continue
         type_counts[entity_type] += 1
         try:
-            data = json_loads(row.get("data_json") or "{}") or {}
+            # An empty column is an empty record. A stored null, [], 0, false or "" is
+            # not, so it must reach the shape check below instead of becoming {}.
+            data = json_loads(row.get("data_json") or "{}")
         except Exception:
             issue("error", "invalid_json", entity_type, entity_id, "Record data is not valid JSON")
             continue
@@ -193,7 +212,15 @@ def scan_entity_rows(rows: Iterable[Mapping[str, Any]], issue_limit: int = 200) 
         for receipt_id in _live_ad_receipt_ids(data):
             if receipt_id not in receipts:
                 issue("error", "missing_receipt", "ads", ad_id, "Ad funding references a missing active receipt")
+        # import_meta_ad_draft stores exchangeRate 0.0 for "no rate yet", without
+        # sanitize_json, and completing the draft in the ad form stores a real rate.
+        # That exact zero on an unfinished import is pending work, not damage. A
+        # negative, NaN or text rate on a draft, and a zero on any other ad, is
+        # still reported.
+        unfinished = _unfinished_meta_import(data)
         for rate_field in ("exchangeRate", "rate"):
+            if unfinished and _neutral_zero(data.get(rate_field)):
+                continue
             if not _positive_decimal_if_present(data, rate_field):
                 issue("error", "invalid_exchange_rate", "ads", ad_id, f"{rate_field} must be greater than zero")
 
@@ -219,6 +246,7 @@ def _live_entity_rows(page_size: int = _SCAN_PAGE_SIZE) -> Iterator[dict[str, An
     PostgreSQL jsonb cast refuses) fails its page; the scan then steps one
     row at a time and reads only that row unstripped, so it is still reported
     as invalid_json / non_finite_number instead of failing the whole scan.
+    On SQLite such a row is read unstripped inside its page instead (below).
     """
     with db_conn() as conn:
         dialect = str(conn.engine.dialect.name or "")
@@ -226,6 +254,14 @@ def _live_entity_rows(page_size: int = _SCAN_PAGE_SIZE) -> Iterator[dict[str, An
     for entity_type in types:
         projection = _inline_media_sql_projection(entity_type, dialect)
         stripped = projection[0] if projection else "data_json"
+        if projection and dialect == "sqlite":
+            # SQLite 3.42+ reads JSON5. Where the PostgreSQL cast fails,
+            # json_remove() rewrites NaN as null and a trailing comma or a
+            # single-quoted string as clean JSON, so the page never failed and
+            # such a row passed as healthy. json_valid() accepts strict JSON
+            # only, on every version: any other text is read as stored, and
+            # the checks above report it.
+            stripped = f"CASE WHEN json_valid(data_json) THEN {stripped} ELSE data_json END"
         after_id, mode = "", "page"  # page -> one (stripped) -> raw after a failed read
         while True:
             expression = "data_json" if mode == "raw" else stripped
