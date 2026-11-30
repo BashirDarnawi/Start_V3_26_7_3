@@ -60,7 +60,10 @@ function stopAd(id) {
   
   const customer = state.customers.find(c => c.id === ad.customerId);
   const adAmountUSD = Number(ad.amountUSD) || 0;
-  const currentSpentUSD = Number(ad.spentUSD) || 0;
+  // A Stopped ad with no saved spend (stopped by the old ads-table status dropdown) still holds its whole
+  // budget: getAdSpendUSD reads it as fully spent. As $0 the dialog showed a refund that never happened,
+  // and Update with the prefilled 0.00 released the whole budget.
+  const currentSpentUSD = ad.status === 'Stopped' ? getAdSpendUSD(ad) : (Number(ad.spentUSD) || 0);
   // Prefill Meta's trusted spend but keep it editable: Meta may still charge after a pause and the
   // owner's later statement can be more accurate. The amount saved here is final.
   const metaSpendUSD = metaAdRealSpendUSD(ad);
@@ -477,7 +480,11 @@ async function confirmStopAd(id, source = 'modal') {
   }
   
   const isEditing = ad.status === 'Stopped';
-  const previousSpentUSD = ad.spentUSD || 0;
+  // A Stopped ad with no saved spend was stopped outside this flow (the old ads-table status dropdown): its
+  // funding still holds the whole budget and getAdSpendUSD, like the server, reads it as fully spent. Read
+  // as $0, a correction charged the receipts the new spend AGAIN instead of returning the rest.
+  const unsettledLegacyStop = isEditing && ad.spentUSD === undefined;
+  const previousSpentUSD = isEditing ? getAdSpendUSD(ad) : (ad.spentUSD || 0);
   const previousRemainingUSD = adAmountUSD - previousSpentUSD;
   const newRemainingUSD = adAmountUSD - spentUSD;
   const remainingDifference = newRemainingUSD - previousRemainingUSD;
@@ -498,7 +505,9 @@ async function confirmStopAd(id, source = 'modal') {
 
   // MONEY-MATH: snapshot the funding proportions at the FIRST stop (a low-spend stop shrinks the live
   // allocations): a stop-edit recomputes each share as ORIGINAL share x (new spent / original pool).
-  if (!isEditing && !ad.stopAllocationBaseline) {
+  // An unsettled legacy stop never shrank its rows, so they are still the original shares (the server's
+  // _financial_stop_baseline reads the live rows the same way when no baseline is stored).
+  if ((!isEditing || unsettledLegacyStop) && !ad.stopAllocationBaseline) {
     const snap = (arr) => Array.isArray(arr)
       ? arr.map(a => ({ receiptId: a.receiptId, amountUSD: parseFloat(a.amountUSD) || 0 }))
       : [];
@@ -548,6 +557,27 @@ async function confirmStopAd(id, source = 'modal') {
   const _planDue = _planFor(ad.dueAllocations, _baseline ? _baseline.due : []);
   const _planMerged = _planFor(ad.mergedPaidAllocations, _baseline ? _baseline.merged : []);
 
+  // A rowless legacy debt lives only in the dueAmountToUseUSD mirror (migrateOldDataFormats makes a row for
+  // a linked delivery only): a stop-edit rescales it like a row, as the server re-plans dueLegacy. Only while
+  // its receipt can still carry debt: a canceled one zeroed the mirror but not this baseline.
+  const _legacyDueUSD = parseFloat(ad.dueAmountToUseUSD) || 0;
+  const _legacyDueRid = String(ad.linkedDeliveryReceiptId || ad.receiptId || '');
+  const _legacyDueReceipt = isAdLegacyDueMirrorForReceipt(ad, _legacyDueRid)
+    ? state.receipts.find(r => String(r.id) === _legacyDueRid && !r._deleted
+      && !['Canceled', 'Lost', 'Destroyed'].includes(String(r.status || '')))
+    : null;
+  const _hasDueRows = Array.isArray(ad.dueAllocations) && ad.dueAllocations.length > 0;
+  let _legacyDuePlanUSD = _legacyDueUSD;
+  if (isEditing && remainingDifference !== 0 && _legacyDueReceipt && !_hasDueRows) {
+    if (_baseline && _basePool > 0) {
+      if (!_baseline.due.length) _legacyDuePlanUSD = (_baseline.dueLegacy || 0) * _spentFraction;
+    } else {
+      _legacyDuePlanUSD = remainingDifference > 0
+        ? Math.max(_legacyDueUSD - _legacyDueUSD * adjustFraction, 0)
+        : _legacyDueUSD + _legacyDueUSD * adjustFraction;
+    }
+  }
+
   // MONEY-MATH: a stop-edit that INCREASES spend re-takes the extra from the funding receipts: check each
   // still has that much left (another ad may have used it), or two ads could outspend a receipt.
   // Merged entries mirror the paid pool, so validating _planReceipt covers them.
@@ -581,6 +611,9 @@ async function confirmStopAd(id, source = 'modal') {
         const rid = String(p.alloc.receiptId || '');
         dueIncreaseByReceipt.set(rid, (dueIncreaseByReceipt.get(rid) || 0) + inc);
       }
+    }
+    if (_legacyDuePlanUSD - _legacyDueUSD > 0.0001) {  // the legacy mirror re-takes debt on its own receipt
+      dueIncreaseByReceipt.set(_legacyDueRid, (dueIncreaseByReceipt.get(_legacyDueRid) || 0) + _legacyDuePlanUSD - _legacyDueUSD);
     }
     for (const [rid, inc] of dueIncreaseByReceipt.entries()) {
       const dueUsage = getDeliveryReceiptDueUsage(rid);
@@ -655,14 +688,18 @@ async function confirmStopAd(id, source = 'modal') {
   _applyPlan(_planDue, 'delivery receipt due balance');
   _applyPlan(_planMerged, 'merged receipt balance');
 
+  // Each write of the USD mirror also clears its LYD half, as the server's stop does: readers fall back to
+  // the LYD half once the USD half is zero, so a stale one re-locked the receipt after a stop to $0.
   if (Array.isArray(ad.dueAllocations) && ad.dueAllocations.length > 0) {
     // Keep the legacy dueAmountToUseUSD field in sync with dueAllocations
     ad.dueAmountToUseUSD = Math.round(ad.dueAllocations.reduce((sum, alloc) => sum + (parseFloat(alloc.amountUSD) || 0), 0) * 100) / 100;
+    ad.dueAmountToUseLYD = 0;
   } else if (ad.dueAmountToUseUSD > 0 && !isEditing && newRemainingUSD > 0) {
     // Legacy: Handle ads with dueAmountToUseUSD but no dueAllocations array.
     // Return only this pool's share of the remainder (global apportionment).
     const reductionAmount = Math.min(ad.dueAmountToUseUSD * returnFraction, ad.dueAmountToUseUSD);
     ad.dueAmountToUseUSD = Math.round(Math.max(ad.dueAmountToUseUSD - reductionAmount, 0) * 100) / 100;
+    ad.dueAmountToUseLYD = 0;
 
     if (ad.linkedDeliveryReceiptId) {
       addAuditLog('receipt', ad.linkedDeliveryReceiptId, `Ad ${ad.id} stopped - returned $${reductionAmount.toFixed(2)} to delivery receipt due balance`, { kind: 'usage',
@@ -671,6 +708,16 @@ async function confirmStopAd(id, source = 'modal') {
         spentAmount: spentUSD
       });
     }
+  } else if (Math.abs(_legacyDuePlanUSD - _legacyDueUSD) >= 0.0000001) {
+    const delta = _legacyDuePlanUSD - _legacyDueUSD;
+    ad.dueAmountToUseUSD = Math.round(Math.max(_legacyDuePlanUSD, 0) * 100) / 100;
+    ad.dueAmountToUseLYD = 0;
+    addAuditLog('receipt', _legacyDueRid, `Ad ${ad.id} updated - ${delta > 0 ? 'used additional' : 'returned additional'} $${Math.abs(delta).toFixed(2)} ${delta > 0 ? 'from' : 'to'} delivery receipt due balance`, { kind: 'usage',
+      adId: ad.id,
+      ...(delta > 0 ? { usedAmount: Math.abs(delta) } : { returnedAmount: Math.abs(delta) }),
+      spentAmount: spentUSD,
+      previousSpent: previousSpentUSD
+    });
   }
 
   // Update customer balance

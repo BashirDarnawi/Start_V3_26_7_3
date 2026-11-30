@@ -488,7 +488,8 @@ function renderModal() {
       // stop/reconciliation flow, which updates the receipts too.
       const isStoppedAdEdit = isEdit && String(adData.status || '') === 'Stopped';
       const stoppedPlannedUSD = Math.max(Number(adData.amountUSD) || 0, 0);
-      const stoppedFinalUSD = getFrozenFinalAdSpendUSD(adData) ?? Math.max(Number(adData.spentUSD) || 0, 0);
+      // No saved spend (an old dropdown stop): the whole budget, as getAdSpendUSD reads it, never "$X returned".
+      const stoppedFinalUSD = getFrozenFinalAdSpendUSD(adData) ?? getAdSpendUSD(adData);
       const stoppedCommittedUSD = getAdCommittedFundingTotalUSD(adData);
       const stoppedReturnedUSD = Math.max(stoppedPlannedUSD - stoppedFinalUSD, 0);
 
@@ -2576,6 +2577,11 @@ function getAdMutationFingerprint(action, adId, expectedLastModified, data) {
   }
   if (Array.isArray(stable.topUps)) {
     stable.topUps = stable.topUps.map(row => ({ ...row, date: '' }));
+  }
+  // A budget-growing Save stamps its growth row with the moment of the press: the delta stays, the date
+  // goes, or the retry got a new key and a false "changed on another device" 409.
+  if (Array.isArray(stable.amountAdjustments)) {
+    stable.amountAdjustments = stable.amountAdjustments.map(row => ({ ...row, date: '' }));
   }
   return JSON.stringify({ action, adId, expectedLastModified: expectedLastModified ?? null, data: stable });
 }
