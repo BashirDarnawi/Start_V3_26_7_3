@@ -9644,7 +9644,8 @@ function isRateLimited(endpoint = 'general') {
 
 // Set cooldown from server response
 function setRateLimitCooldown(endpoint, retryAfterSeconds) {
-  const key = endpoint.includes('login') ? 'login' : 'general';
+  // Same test as apiJson's pre-check: /auth/app-login/* has its own server limits, not password login's.
+  const key = String(endpoint || '').includes('/auth/login') ? 'login' : 'general';
   _rateLimitCooldown[key] = {
     until: Date.now() + (retryAfterSeconds * 1000),
     retryAfter: retryAfterSeconds
@@ -12590,11 +12591,13 @@ function _renderAppLoginReturnHTML() {
     </div>`;
 }
 
-function renderAppLoginReturnScreen(user, code, stateToken) {
+function renderAppLoginReturnScreen(user, code, stateToken, consumed) {
   window.__albayanAppLoginReturn = {
     code: String(code),
     state: String(stateToken),
-    name: String((user && user.name) || '')
+    name: String((user && user.name) || ''),
+    // Only a fresh-login tab (session consumed) keeps this screen; a kept session signs out normally.
+    consumed: !!consumed
   };
   const app = document.getElementById('app');
   if (app) {
@@ -12616,7 +12619,7 @@ async function maybeCompleteAppLoginHandoff(user, consumeSession) {
     const code = await apiAppLoginHandoff(request.challenge, request.platform, consumeSession);
     if (!code) throw new Error('No handoff code returned');
     clearPendingAppLoginRequest();
-    renderAppLoginReturnScreen(user, code, request.state);
+    renderAppLoginReturnScreen(user, code, request.state, consumeSession);
     return true;
   } catch (e) {
     console.warn('[AppLogin] handoff failed:', e?.message || e);
@@ -14521,7 +14524,7 @@ async function _handleLogoutOnce() {
   closeSensitiveAuthenticatedUi();
   try {
     if (state.currentUser) {
-      addAuditLog('Logout', state.currentUser.id, `User ${Security.escapeHtml(state.currentUser.name)} logged out`);
+      addAuditLog('Logout', state.currentUser.id, `User ${state.currentUser.name} logged out`);  // views escape on output
     }
     // Stop new sync work now, but keep the identity until pending edits and the logout request
     // settle: a login screen drawn before apiLogout completed let it delete a new session.
@@ -14532,6 +14535,8 @@ async function _handleLogoutOnce() {
     const serverSignedOut = !serverMode || (await apiLogout()) !== false; // apiLogout has its own bounded timeout
 
     advanceServerSessionEpoch();
+    // A manual sync or startup load that finished during the awaits above restarted the poller.
+    stopServerLiveSync();
     cancelPendingRequests();
     discardPendingServerUserUpdates();
     SessionManager.destroySession();
@@ -16657,7 +16662,7 @@ function renderLogin() {
   // SYSTEM-BROWSER APP LOGIN, web side: after a successful handoff the tab
   // shows "return to the app" — keep showing it through any stray re-render
   // instead of dropping the user back onto a login form.
-  if (window.__albayanAppLoginReturn && typeof _renderAppLoginReturnHTML === 'function') {
+  if (window.__albayanAppLoginReturn?.consumed && typeof _renderAppLoginReturnHTML === 'function') {
     return _renderAppLoginReturnHTML();
   }
   // Passkeys only where they work (local mode, secure origin): server mode has no challenge or
@@ -46016,7 +46021,10 @@ async function init() {
     // Restore authenticated user from sessionStorage (more secure than localStorage)
     const session = SessionManager.getSession();
     if (session?.userId) {
-      state.currentUser = state.users.find(u => u.id === session.userId) || null;
+      // Like every local sign-in, refuse a deleted (tombstoned) user and drop their session.
+      const sessionUser = state.users.find(u => u && u.id === session.userId) || null;
+      if (sessionUser?._deleted) SessionManager.destroySession();
+      state.currentUser = sessionUser && !sessionUser._deleted ? sessionUser : null;
     }
     // If a non-admin session exists, always land inside Albayan Manager (hide platform hub for now).
     if (state.currentUser) {

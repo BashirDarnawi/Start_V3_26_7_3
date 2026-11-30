@@ -285,7 +285,8 @@ function isRateLimited(endpoint = 'general') {
 
 // Set cooldown from server response
 function setRateLimitCooldown(endpoint, retryAfterSeconds) {
-  const key = endpoint.includes('login') ? 'login' : 'general';
+  // Same test as apiJson's pre-check: /auth/app-login/* has its own server limits, not password login's.
+  const key = String(endpoint || '').includes('/auth/login') ? 'login' : 'general';
   _rateLimitCooldown[key] = {
     until: Date.now() + (retryAfterSeconds * 1000),
     retryAfter: retryAfterSeconds
@@ -3231,11 +3232,13 @@ function _renderAppLoginReturnHTML() {
     </div>`;
 }
 
-function renderAppLoginReturnScreen(user, code, stateToken) {
+function renderAppLoginReturnScreen(user, code, stateToken, consumed) {
   window.__albayanAppLoginReturn = {
     code: String(code),
     state: String(stateToken),
-    name: String((user && user.name) || '')
+    name: String((user && user.name) || ''),
+    // Only a fresh-login tab (session consumed) keeps this screen; a kept session signs out normally.
+    consumed: !!consumed
   };
   const app = document.getElementById('app');
   if (app) {
@@ -3257,7 +3260,7 @@ async function maybeCompleteAppLoginHandoff(user, consumeSession) {
     const code = await apiAppLoginHandoff(request.challenge, request.platform, consumeSession);
     if (!code) throw new Error('No handoff code returned');
     clearPendingAppLoginRequest();
-    renderAppLoginReturnScreen(user, code, request.state);
+    renderAppLoginReturnScreen(user, code, request.state, consumeSession);
     return true;
   } catch (e) {
     console.warn('[AppLogin] handoff failed:', e?.message || e);

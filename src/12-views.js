@@ -922,7 +922,7 @@ function renderLogin() {
   // SYSTEM-BROWSER APP LOGIN, web side: after a successful handoff the tab
   // shows "return to the app" — keep showing it through any stray re-render
   // instead of dropping the user back onto a login form.
-  if (window.__albayanAppLoginReturn && typeof _renderAppLoginReturnHTML === 'function') {
+  if (window.__albayanAppLoginReturn?.consumed && typeof _renderAppLoginReturnHTML === 'function') {
     return _renderAppLoginReturnHTML();
   }
   // Passkeys only where they work (local mode, secure origin): server mode has no challenge or

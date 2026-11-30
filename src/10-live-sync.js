@@ -1835,7 +1835,7 @@ async function _handleLogoutOnce() {
   closeSensitiveAuthenticatedUi();
   try {
     if (state.currentUser) {
-      addAuditLog('Logout', state.currentUser.id, `User ${Security.escapeHtml(state.currentUser.name)} logged out`);
+      addAuditLog('Logout', state.currentUser.id, `User ${state.currentUser.name} logged out`);  // views escape on output
     }
     // Stop new sync work now, but keep the identity until pending edits and the logout request
     // settle: a login screen drawn before apiLogout completed let it delete a new session.
@@ -1846,6 +1846,8 @@ async function _handleLogoutOnce() {
     const serverSignedOut = !serverMode || (await apiLogout()) !== false; // apiLogout has its own bounded timeout
 
     advanceServerSessionEpoch();
+    // A manual sync or startup load that finished during the awaits above restarted the poller.
+    stopServerLiveSync();
     cancelPendingRequests();
     discardPendingServerUserUpdates();
     SessionManager.destroySession();

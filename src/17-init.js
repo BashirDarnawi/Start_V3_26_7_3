@@ -348,7 +348,10 @@ async function init() {
     // Restore authenticated user from sessionStorage (more secure than localStorage)
     const session = SessionManager.getSession();
     if (session?.userId) {
-      state.currentUser = state.users.find(u => u.id === session.userId) || null;
+      // Like every local sign-in, refuse a deleted (tombstoned) user and drop their session.
+      const sessionUser = state.users.find(u => u && u.id === session.userId) || null;
+      if (sessionUser?._deleted) SessionManager.destroySession();
+      state.currentUser = sessionUser && !sessionUser._deleted ? sessionUser : null;
     }
     // If a non-admin session exists, always land inside Albayan Manager (hide platform hub for now).
     if (state.currentUser) {
