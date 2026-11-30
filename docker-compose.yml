@@ -49,6 +49,12 @@ services:
       # Optional read-only Meta Ads synchronization. Secrets remain server-side.
       ALBAYAN_META_ACCESS_TOKEN: "${ALBAYAN_META_ACCESS_TOKEN:-}"
       ALBAYAN_META_APP_SECRET: "${ALBAYAN_META_APP_SECRET:-}"
+      # "Connect with Facebook" (deploy/README.md). Empty means unset; the OAuth
+      # redirect is built from ALBAYAN_PUBLIC_BASE_URL (albayanhub.com if empty).
+      ALBAYAN_META_APP_ID: "${ALBAYAN_META_APP_ID:-}"
+      ALBAYAN_META_LOGIN_CONFIG_ID: "${ALBAYAN_META_LOGIN_CONFIG_ID:-}"
+      ALBAYAN_META_CONNECTION_KEY: "${ALBAYAN_META_CONNECTION_KEY:-}"
+      ALBAYAN_PUBLIC_BASE_URL: "${ALBAYAN_PUBLIC_BASE_URL:-}"
       ALBAYAN_META_AD_ACCOUNT_IDS: "${ALBAYAN_META_AD_ACCOUNT_IDS:-}"
       ALBAYAN_META_GRAPH_API_VERSION: "${ALBAYAN_META_GRAPH_API_VERSION:-v25.0}"
       ALBAYAN_META_BACKGROUND_SYNC: "${ALBAYAN_META_BACKGROUND_SYNC:-true}"

@@ -8,6 +8,9 @@ WorkingDirectory=/opt/albayan
 
 # Load environment variables (DATABASE_URL, cookie secure, etc.)
 EnvironmentFile=/etc/albayan/albayan.env
+# Print lines reach journald immediately, including the last ones before a crash
+# (same as server/Dockerfile).
+Environment=PYTHONUNBUFFERED=1
 
 # Use a virtualenv installed at /opt/albayan/server/.venv
 ExecStart=/opt/albayan/server/.venv/bin/uvicorn server.main:app --host 127.0.0.1 --port 8000 --limit-concurrency 128 --timeout-graceful-shutdown 5 --no-server-header

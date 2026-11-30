@@ -399,7 +399,10 @@ jobs:
             xcrun simctl spawn "$udid" log show --start "$started" --predicate 'process == "App"' --style compact | tail -n 40
             exit 1
           fi
-          if xcrun simctl spawn "$udid" log show --start "$started" --predicate 'process == "App"' --style compact | grep -q 'UIScene life cycle'; then
+          # Capture first: under pipefail, `log show | grep -q` returns 141 (SIGPIPE)
+          # exactly when grep matched early, which skipped this error branch.
+          app_log="$(xcrun simctl spawn "$udid" log show --start "$started" --predicate 'process == "App"' --style compact || true)"
+          if grep -q 'UIScene life cycle' <<<"$app_log"; then
             echo "::error::iOS refused the app's start-up style (UIScene life cycle is required)."
             exit 1
           fi
