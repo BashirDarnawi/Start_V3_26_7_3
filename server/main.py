@@ -114,6 +114,7 @@ from .company_debt_coverage import (
     company_pool_total_minor,
     company_row_receipt_ids,
     create_company_debt_coverage_router,
+    follow_receipts_after_refund,
     release_company_coverage,
     restore_released_due_baselines,
     return_company_money,
@@ -8271,12 +8272,12 @@ def _financial_validate_ad_plan(
     )
     due = _financial_allocations(ad.get("dueAllocations"), "dueAllocations")
     collection_method = str(ad.get("collectionMethod") or "")
+    # The oldest Driver rows predate linkedDeliveryReceiptId and keep the delivery
+    # receipt in receiptId; a refund folds their mirror into a due row there, and
+    # reading the link alone answered "Invalid entity id". A set link still decides.
     linked = str(
-        (
-            ad.get("linkedDeliveryReceiptId")
-            if collection_method == "driver"
-            else ad.get("receiptId")
-        )
+        (ad.get("linkedDeliveryReceiptId") if collection_method == "driver" else "")
+        or ad.get("receiptId")
         or ""
     )
     if due:
@@ -8483,6 +8484,7 @@ def _ad_mutation_atomic(
             ad_rows = _financial_active_rows(conn, "ads")
             is_topup = body.action == "update" and "topUps" in clean_request and not is_refund and not is_relink
             receipt_reconciliations: list[tuple[str, Any, dict[str, Any], Any]] = []
+            refund_receipt_ids: list[str] = []
             if debt_increase is not None and (is_refund or is_relink or is_topup):
                 raise HTTPException(
                     status_code=400,
@@ -8507,6 +8509,9 @@ def _ad_mutation_atomic(
                 if existing is None:
                     raise HTTPException(status_code=409, detail="Conflict: ad has changed")
                 saved_data = restore_released_due_baselines(existing, _financial_apply_refund(actor, clean_request, existing), locked_receipts, _financial_row_data)
+                # Receipts follow the refund (stop order) BEFORE validation, so an undo fits the receipt it re-grew.
+                locked_receipts = dict(locked_receipts)
+                refund_receipt_ids = follow_receipts_after_refund(conn, actor, actor_id=actor_id, ad_id=ad_id, before=existing, after=saved_data, locked_receipts=locked_receipts, ad_rows=ad_rows, ctx=_COMPANY_DEBT_COVERAGE_CTX, growth_ctx=_unpaid_receipt_growth_ctx())
                 _financial_validate_ad_plan(
                     saved_data,
                     locked_receipts=locked_receipts,
@@ -8627,8 +8632,7 @@ def _ad_mutation_atomic(
             for receipt_id, receipt_row, receipt_data, _validation_row in receipt_reconciliations:
                 _clothes_write_row(conn, receipt_row, receipt_data)
                 updated_receipt_ids.append(receipt_id)
-            if is_refund and existing is not None:
-                updated_receipt_ids += release_company_coverage(conn, actor_id=actor_id, ad_id=ad_id, before=existing, after=saved_data, locked_receipts=locked_receipts, trigger="refund", ctx=_COMPANY_DEBT_COVERAGE_CTX)
+            updated_receipt_ids += refund_receipt_ids  # written by the refund branch above, in this transaction
             if body.action == "create":
                 saved = _insert_entity_in_transaction(conn, "ads", ad_id, saved_data, actor_id)
             else:

@@ -45,7 +45,7 @@ from .schemas import (
     ReceiptCompanyCoverageResponse,
 )
 from .security import new_id
-from .unpaid_receipt_growth import reconcile_unpaid_receipt_debt
+from .unpaid_receipt_growth import _proven_manual_debt_split_minor, reconcile_unpaid_receipt_debt
 
 
 RECEIPT_COMPANY_COVERAGE_COLLECTION = "receiptCompanyCoverages"
@@ -798,13 +798,13 @@ def shrink_grown_receipt_after_release(
     ad_rows: list[Any],
     growth_ctx: dict[str, Any],
 ) -> list[str]:
-    """Let a SERVER-GROWN In-Shop receipt follow the company money a stop returned.
+    """Let a SERVER-GROWN In-Shop receipt follow the company money a stop or a refund returned.
 
     A fully covered ad has no due row, so the ordinary stop reconcile never
     looks at its receipt and the grown amount would only shrink at the next
     restart repair. Same calculation, same transaction, shrink-only: a
     hand-written receipt keeps its amount, and nothing the reconcile refuses
-    (settled, transferred, bad rate, would grow) may fail the stop.
+    (settled, transferred, bad rate, would grow) may fail the stop or refund.
     """
     linked = str(after.get("receiptId") or "")
     if (
@@ -833,6 +833,70 @@ def shrink_grown_receipt_after_release(
         locked_receipts[receipt_id] = validation_row
         updated.append(receipt_id)
     return updated
+
+
+def follow_receipts_after_refund(
+    conn: Any,
+    actor: dict[str, Any],
+    *,
+    actor_id: str,
+    ad_id: str,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    locked_receipts: dict[str, Any],
+    ad_rows: list[Any],
+    ctx: dict[str, Any],
+    growth_ctx: dict[str, Any],
+) -> list[str]:
+    """Book what a refund, a changed refund or its undo does to receipts, in the stop's order.
+
+    A refund used to book only the company money it returned: the In-Shop
+    receipt the server grew for the ad kept the released debt (shown, and
+    collectable, as customer debt) until the next restart repair, while a stop
+    and a delete release it at once. Now the company release, then the same
+    reconcile on the ad's due rows, then the shrink-only helper for an ad left
+    with no due row. It grows a receipt only where the ad's own debt comes back
+    (an undo, a smaller refund) on a receipt the server grew; a hand-written
+    receipt keeps its amount, none drops below what the company still covers,
+    and a receipt the reconcile refuses (settled, transferred, bad rate) leaves
+    the refund as it was. A closed month refuses the whole refund (423).
+    ``locked_receipts`` is updated in place: the caller validates the ad
+    against the receipts as written, so an undo fits the receipt it re-grew.
+    """
+    released = release_company_coverage(
+        conn, actor_id=actor_id, ad_id=ad_id, before=before, after=after,
+        locked_receipts=locked_receipts, trigger="refund", ctx=ctx,
+    )
+    try:
+        linked = str(after.get("receiptId") or "")
+        linked_row = locked_receipts.get(linked) if linked else None
+        grows_back = (
+            bool(linked_row) and not bool(linked_row["deleted"])
+            and _financial_ad_due_usage(after, linked) > _financial_ad_due_usage(before, linked)
+            and _proven_manual_debt_split_minor(growth_ctx["financial_row_data"](linked_row)) is not None
+        )
+        prepared = reconcile_unpaid_receipt_debt(
+            conn, actor, None, after, before,
+            locked_receipts=locked_receipts, ad_rows=ad_rows, ad_id=ad_id, ctx=growth_ctx,
+            allow_derived_growth=grows_back, require_receipt_permission=False,
+        )
+    except HTTPException as error:
+        if error.status_code == 423:
+            raise
+        prepared = []  # not a receipt the server may change: the refund books as before
+    followed: list[str] = []
+    for receipt_id, row, expanded, _validation_row in prepared:
+        covered = _financial_minor(expanded.get("companyCoveredUSD") or 0, "stored companyCoveredUSD")
+        if _financial_minor(expanded.get("amountUSD"), "receipt amount") < covered:
+            continue  # never below what the company still covers (unassigned coverage)
+        saved = growth_ctx["write_row"](conn, row, expanded)
+        locked_receipts[receipt_id] = {**dict(row), "data_json": json_dumps(saved["data"]), "last_modified": saved["lastModified"]}
+        followed.append(receipt_id)
+    followed += shrink_grown_receipt_after_release(
+        conn, actor, ad_id=ad_id, before=before, after=after, released_receipt_ids=released,
+        already_reconciled=followed, locked_receipts=locked_receipts, ad_rows=ad_rows, growth_ctx=growth_ctx,
+    )
+    return list(dict.fromkeys([*released, *followed]))
 
 
 def scan_legacy_link_coverage_gap(
