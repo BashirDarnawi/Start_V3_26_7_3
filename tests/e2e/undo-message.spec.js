@@ -64,9 +64,11 @@ test('the "Collected" message offers Undo; pressing it marks the receipt not col
   // The way back's own message offers nothing further.
   await expect(page.locator('#notification-container').getByRole('button', { name: 'Undo', exact: true })).toHaveCount(0);
 
-  // What the server holds after a reload.
+  // What the server holds after a reload. The reload first paints the device cache, which can still hold
+  // the Collected copy (its write waits 800 ms), so read once the start-up server load has settled.
   await page.reload();
-  await page.waitForFunction(id => !!state.currentUser?.id && state.receipts.some(row => row.id === id), receiptId, { timeout: 30000 });
+  await page.waitForFunction(id => !!state.currentUser?.id && window.__albayanInitSettled === true
+    && !_serverLiveSync.startupLoadPending && state.receipts.some(row => row.id === id), receiptId, { timeout: 30000 });
   expect(await collected(page, receiptId)).toEqual([false, null]);
   expect(errors).toEqual([]);
 });
