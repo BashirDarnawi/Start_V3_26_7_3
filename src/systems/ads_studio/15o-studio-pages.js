@@ -87,8 +87,8 @@ const STUDIO_PG_ANSWERS = Object.freeze([['yes', 'Yes', 'نعم'], ['no', 'No', 
 
 const _studioPg = {
   forUser: '', generation: 0,
-  slots: Object.create(null),   // pages | rules | settings | posts -> {value, loadedAt, failedAt, error, loading}
-  log: null,                    // {filter, rows, next, counters, labels, loadedAt, failedAt, error, loading}
+  slots: Object.create(null),   // pages | rules | settings | posts -> {value, loadedAt, failedAt, error, loading, writes, again}
+  log: null,                    // {filter, rows, next, counters, labels, loadedAt, failedAt, error, loading, older}
   busy: new Map(),              // 'check:<page>' | 'toggle:<rule>' | 'master' | 'save' | 'delete' -> true
   editor: null,                 // the rule draft (studioPgEditorFor)
   link: null,                   // the page-link request draft (studioPgLinkDraft)
@@ -211,8 +211,14 @@ function studioPgScope() {
 }
 
 function studioPgSlot(kind) {
-  if (!_studioPg.slots[kind]) _studioPg.slots[kind] = { value: null, loadedAt: 0, failedAt: 0, error: null, loading: null };
+  if (!_studioPg.slots[kind]) _studioPg.slots[kind] = { value: null, loadedAt: 0, failedAt: 0, error: null, loading: null, writes: 0, again: false };
   return _studioPg.slots[kind];
+}
+
+// A save, switch, delete or check of this list answered and its result is in the slot (studioPgWant
+// sets aside the answer of a read that was already on its way).
+function studioPgWrote(kind) {
+  studioPgSlot(kind).writes++;
 }
 
 function studioPgCleanHealth(raw) {
@@ -303,6 +309,12 @@ function studioPgCleanValue(kind, raw) {
 
 // Starts a read of one list when it is due (fresh for 30 s; a failure waits 30 s unless forced);
 // one read at a time. Resolves when the slot is settled; null when nothing was started.
+// A write of the list that answers while a read is on its way (studioPgWrote) leaves that read's
+// answer out: every write redraws before it is sent, and that draw starts a read once the list is
+// 30 s old, so the read may have seen the list from before the write. Its answer used to replace the
+// list (a new rule gone, a switch flipped back, a deleted rule back for 30 s) and the forced re-read
+// after a save or delete only joined it. Now the slot keeps the write's result and the list is read
+// once more when that read ends; a read with no write during it is used as before.
 function studioPgWant(kind, force = false) {
   const path = STUDIO_PG_READS[kind];
   if (!path || !studioPgScope() || !studioPgServer()) return null;
@@ -311,9 +323,15 @@ function studioPgWant(kind, force = false) {
   const now = Date.now();
   if (!force && ((slot.failedAt && now - slot.failedAt < STUDIO_PG_RETRY_MS) || (slot.loadedAt && now - slot.loadedAt < STUDIO_PG_FRESH_MS))) return null;
   const generation = _studioPg.generation;
+  const writes = slot.writes;
+  slot.again = false;
   const signal = studioReadSignal();
   const promise = studioApi(path, { method: 'GET' }).then(raw => {
     if (generation !== _studioPg.generation) return;
+    if (writes !== slot.writes) {  // a write answered meanwhile: its result stays, the list is read again
+      slot.again = true;
+      return;
+    }
     const value = studioPgCleanValue(kind, raw);
     if (value === null) {
       slot.failedAt = Date.now();
@@ -332,6 +350,10 @@ function studioPgWant(kind, force = false) {
   }).finally(() => {
     if (generation !== _studioPg.generation) return;
     slot.loading = null;
+    if (slot.again) {
+      slot.again = false;
+      studioPgWant(kind, true);
+    }
     studioPgRedraw();
   });
   slot.loading = promise;
@@ -570,7 +592,11 @@ function studioPgCheck(id, button = null) {
   return studioApi(`/api/social-studio/pages/${encodeURIComponent(page.id)}/check`, { method: 'POST', body: {} }).then(raw => {
     if (generation !== _studioPg.generation) return null;
     const health = studioPgCleanHealth(raw && raw.health);
-    if (health) page.health = health;
+    if (health) {
+      // On the page as the list knows it now: a read that landed meanwhile replaced the list this check started from.
+      (studioPgPage(page.id) || page).health = health;
+      studioPgWrote('pages');
+    }
     const notConfigured = !!(raw && raw.errorCode === 'not_configured');
     studioPgNotify(!notConfigured, notConfigured ? studioPgText('Meta is not connected on the server', 'ميتا غير مربوطة على الخادم') : studioPgText('Page checked', 'فُحصت الصفحة'),
       notConfigured ? studioPgText('Nothing was checked. Set up the Meta connection first.', 'لم يُفحص شيء. أعدّ ربط ميتا أولاً.') : (health ? studioPickText(health.labels, 200) : ''));
@@ -837,7 +863,11 @@ function studioPgMaster() {
   return studioApi('/api/social-studio/settings', { method: 'PUT', body: { masterEnabled: next } }).then(raw => {
     if (generation !== _studioPg.generation) return null;
     const clean = studioPgCleanValue('settings', raw);
-    studioPgSlot('settings').value = clean || { ...settings, masterEnabled: next };
+    // An answer it cannot use changes only the switch of the settings as the slot holds them now (a read
+    // that landed meanwhile may be newer than the ones this switch started from).
+    const slot = studioPgSlot('settings');
+    slot.value = clean || { ...(slot.value || settings), masterEnabled: next };
+    studioPgWrote('settings');
     studioPgNotify(true, next ? studioPgText('Auto-reply is on', 'الرد التلقائي مفعّل') : studioPgText('Auto-reply is paused', 'الرد التلقائي متوقف'), '');
     return true;
   }, error => {
@@ -862,7 +892,10 @@ function studioPgRuleToggle(id) {
   return studioApi(`/api/social-studio/rules/${encodeURIComponent(rule.id)}`, { method: 'PATCH', body: { enabled: next } }).then(raw => {
     if (generation !== _studioPg.generation) return null;
     const saved = studioPgCleanRule(raw);
-    Object.assign(rule, saved || { enabled: next });
+    // On the rule as the list knows it now: a read that landed meanwhile replaced the list (and the rule
+    // this switch started from) with what it saw, maybe from before the PATCH.
+    Object.assign(studioPgRule(rule.id) || rule, saved || { enabled: next });
+    studioPgWrote('rules');
     return true;
   }, error => {
     if (generation !== _studioPg.generation) return null;
@@ -1171,6 +1204,7 @@ function studioPgRuleSave() {
       const at = rules.value.rules.findIndex(rule => rule.id === saved.id);
       if (at >= 0) rules.value.rules[at] = saved; else rules.value.rules.push(saved);
     }
+    studioPgWrote('rules');  // before the re-read below, so that read's answer is used
     // Only this draft and its own editor (review loop r4 #37): the owner may have opened another rule
     // (or another section) meanwhile; that draft and screen stay as they are.
     const here = studioPgEditorOnScreen(draft);
@@ -1233,6 +1267,7 @@ function studioPgDeleteConfirm() {
     if (generation !== _studioPg.generation) return null;
     const rules = studioPgSlot('rules');
     if (rules.value) rules.value.rules = rules.value.rules.filter(rule => rule.id !== id);
+    studioPgWrote('rules');
     const here = studioPgEditorOnScreen(draft);  // as a save (review loop r4 #37): only its own editor
     if (_studioPg.editor === draft) _studioPg.editor = null;
     studioPgNotify(true, studioPgText('Rule deleted', 'حُذفت القاعدة'), '');
@@ -1366,7 +1401,7 @@ function renderStudioPgEditor(id) {
 
 function studioPgLogState() {
   studioPgScope();
-  if (!_studioPg.log) _studioPg.log = { filter: '', rows: [], next: null, counters: null, labels: null, loadedAt: 0, failedAt: 0, error: null, loading: null, more: false };
+  if (!_studioPg.log) _studioPg.log = { filter: '', rows: [], next: null, counters: null, labels: null, loadedAt: 0, failedAt: 0, error: null, loading: null, more: false, older: false };
   return _studioPg.log;
 }
 
@@ -1404,7 +1439,26 @@ function studioPgCleanLog(raw) {
   };
 }
 
-// Reads the log (the current filter); more = the next page after the last row shown.
+// The read of the newest rows a draw starts while rows loaded with "Show older" are in the list: the
+// fresh page on top, then the loaded rows below the last row both share (the log is newest first, by
+// created time then id, so a row never moves). Loaded rows above that row that the fresh page lacks
+// have left the list (another outcome under a filter) and go; the rows below stay as read. null when
+// the two share no row (more replies came in than a page holds) or no loaded row is older than the
+// fresh page: the fresh page alone is the list then, with its own "Show older", so no gap is hidden.
+function studioPgLogKeepOlder(rows, fresh) {
+  const freshIds = new Set(fresh.map(row => row.id));
+  let last = -1;
+  rows.forEach((row, index) => { if (freshIds.has(row.id)) last = index; });
+  const older = last < 0 ? [] : rows.slice(last + 1);
+  return older.length ? fresh.concat(older) : null;
+}
+
+// Reads the log (the current filter); more = the next page after the last row shown. A draw reads
+// the newest rows again once they are 30 s old (new replies, fresh counters). That read used to
+// replace the whole list with the newest page, so rows loaded with "Show older" (log.older) vanished
+// and the page jumped; now they stay under the fresh page and "Show older" goes on from the deepest
+// page (studioPgLogKeepOlder). An answer with no next page is the whole list and replaces it. Refresh,
+// a retry and a filter change still start again from the newest rows.
 function studioPgWantLog(force = false, more = false) {
   if (!studioPgScope() || !studioPgServer()) return null;
   const log = studioPgLogState();
@@ -1430,8 +1484,12 @@ function studioPgWantLog(force = false, more = false) {
       return;
     }
     const known = new Set(more ? log.rows.map(row => row.id) : []);
-    log.rows = (more ? log.rows : []).concat(clean.rows.filter(row => !known.has(row.id)));
-    log.next = clean.next;
+    const kept = !more && !force && log.older && clean.next ? studioPgLogKeepOlder(log.rows, clean.rows) : null;
+    log.rows = kept || (more ? log.rows : []).concat(clean.rows.filter(row => !known.has(row.id)));
+    if (!kept) {  // kept: the older rows stay, and "Show older" goes on from the deepest page
+      log.next = clean.next;
+      log.older = more;
+    }
     log.counters = clean.counters;
     log.labels = clean.labels;
     log.windowDays = clean.windowDays;
@@ -1461,6 +1519,7 @@ function studioPgLogFilter(filter) {
   const log = studioPgLogState();
   log.rows = [];
   log.next = null;
+  log.older = false;
   log.loadedAt = 0;
   log.failedAt = 0;
   log.error = null;
@@ -1579,7 +1638,11 @@ function renderStudioPgPosts(postsTab = false) {
   else if (!rows.length) list = `<p class="studio-pg-empty" data-testid="studio-pg-posts-empty">${studioEsc(studioPgText('Nothing here yet.', 'لا شيء هنا بعد.'))}</p>`;
   else list = `<ul class="studio-pg-list" data-testid="studio-pg-posts">${rows.map(renderStudioPgPost).join('')}</ul>`;
   const way = postsTab && studioPgInV2() ? `<button type="button" class="studio-pg-link" data-testid="studio-pg-posts-all" onclick="studioV2Open('replies')">${studioPgIcon('messages-square', 'studio-pg-chip-icon')}<span>${studioEsc(studioPgText('Pages & replies', 'الصفحات والردود'))}</span></button>` : '';
-  const manage = studioPgInV2() ? `<button type="button" class="studio-v2-action studio-pg-small" data-testid="studio-pg-posts-classic" onclick="studioPgPostsClassic()">${studioPgIcon('pencil')}<span>${studioEsc(studioPgText('Write, change or cancel posts in the classic view', 'اكتب المنشورات أو عدّلها أو ألغِها في العرض القديم'))}</span></button>` : '';
+  // The way to the composer wherever this list is drawn: the v2 frame, and the classic Posts and Replies
+  // tabs that hand over to it while /me says v2 but this visit's layout stays classic (15o0; a rollout
+  // switched on mid-visit, a late first /me), where no other control writes posts. "Classic view" works
+  // from either frame; only "Pages & replies" above needs the v2 frame.
+  const manage = typeof studioV2ChooseClassic === 'function' ? `<button type="button" class="studio-v2-action studio-pg-small" data-testid="studio-pg-posts-classic" onclick="studioPgPostsClassic()">${studioPgIcon('pencil')}<span>${studioEsc(studioPgText('Write, change or cancel posts in the classic view', 'اكتب المنشورات أو عدّلها أو ألغِها في العرض القديم'))}</span></button>` : '';
   return `
           <section class="studio-pg-card" data-testid="studio-pg-posts-card" aria-labelledby="studio-pg-posts-title">
             <div class="studio-pg-head">
