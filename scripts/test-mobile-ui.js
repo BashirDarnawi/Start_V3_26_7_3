@@ -6978,6 +6978,10 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   // Review loop r1 #31: a legacy request marked launched by hand (publishStatus, or a Meta id that is not a
   // number) may have run on Meta: no "never showed" full return, no cap, the amount starts empty (the server
   // takes only an explicit amount). A row with no marker at all is still the full return.
+  // Bug hunt b05: a Meta id typed by hand at the old prompt is usually a number, with no ad account. The
+  // desk took it for a desk link: "checking Meta" for ever, a "Check Meta now" the server refuses
+  // (NOT_LINKED) and a final Meta read that never comes. Only an ad account with the id is a desk link
+  // (the server's studio_results.linked_meta_ids).
   const handRow = extra => ({ id: 'r_hand', createdBy: 'c1', status: 'Approved', name: 'Marked by hand', paidMinorUSD: 5000, budgetMinorUSD: 5000, budgetType: 'lifetime', durationDays: 2, startDate: '2025-03-01', endDate: '2025-03-02', _created: 2, _lastModified: 12, ...extra });
   const handView = row => json(`(function () {
     const r = ${JSON.stringify(row)};
@@ -6989,14 +6993,18 @@ check('mobile stylesheet braces are balanced', openBraces === closeBraces,
   const handLive = handView(handRow({ id: 'r_hand1', publishStatus: 'live', metaCampaignId: '' }));
   const handText = handView(handRow({ id: 'r_hand2', publishStatus: '', metaCampaignId: 'abc' }));
   const handNone = handView(handRow({ id: 'r_hand3', publishStatus: '', metaCampaignId: '' }));
+  const handNumber = handView(handRow({ id: 'r_hand4', publishStatus: 'live', metaCampaignId: '120200000000004' }));
   const handCases = [
-    [handLive, handText].every(v => v.stage === 10 && v.variant === '' && v.never === false && v.cap === null && v.refund === ''
-      && String(v.card).includes('data-ready="0"') && !String(v.card).includes('Never linked to Meta') && String(v.card).includes('Marked launched by hand')),
+    [handLive, handText, handNumber].every(v => v.stage === 10 && v.variant === '' && v.never === false && v.cap === null && v.refund === ''
+      && String(v.card).includes('data-ready="0"') && !String(v.card).includes('Never linked to Meta') && String(v.card).includes('Marked launched by hand')
+      && !String(v.card).includes('studio-desk-check-')),
     handNone.stage === 10 && handNone.variant === 'Meta never showed this ad: a full return' && handNone.never === true && handNone.cap === 5000 && handNone.refund === '50.00'
-      && String(handNone.card).includes('Never linked to Meta: the full amount goes back now.') && String(handNone.card).includes('data-ready="1"')
+      && String(handNone.card).includes('Never linked to Meta: the full amount goes back now.') && String(handNone.card).includes('data-ready="1"'),
+    run("studioDeskLinked({ metaCampaignId: '120', metaAdAccountId: 'act_9' })") === true && run("studioDeskLinked({ metaCampaignId: '120', metaAdAccountId: '9' })") === true
+      && run("studioDeskLinked({ metaCampaignId: '120' })") === false && run("studioDeskLinked({ metaCampaignId: 'abc', metaAdAccountId: 'act_9' })") === false
   ];
-  check('Team desk settle: a request marked launched by hand (publishStatus or a non-numeric Meta id) gets no "never showed" full return and no pre-filled amount; one with no marker still returns everything',
-    handCases.every(Boolean), `cases ${failed(handCases)}; ${JSON.stringify({ live: { ...handLive, card: undefined }, text: { ...handText, card: undefined }, none: { ...handNone, card: undefined } })}`);
+  check('Team desk settle: a request marked launched by hand (publishStatus, a non-numeric Meta id, or a numeric one typed without an ad account) gets no "never showed" full return, no pre-filled amount and no "Check Meta now"; one with no marker still returns everything',
+    handCases.every(Boolean), `cases ${failed(handCases)}; ${JSON.stringify({ live: { ...handLive, card: undefined }, text: { ...handText, card: undefined }, number: { ...handNumber, card: undefined }, none: { ...handNone, card: undefined } })}`);
 
   // Review loop r1 #32: an approval is sent for the version the reviewer read. A request withdrawn, edited
   // and sent again while the approve sheet was open (live sync installed the new version) is refused with

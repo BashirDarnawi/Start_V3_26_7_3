@@ -1001,8 +1001,13 @@ function studioDeskPaid(request) {
   return paid || (typeof adsStudioHeldMinorFor === 'function' ? adsStudioHeldMinorFor(request) : 0);
 }
 
+// Linked by the desk: a Meta campaign id AND its ad account (the server's studio_results.linked_meta_ids),
+// the only link the results sync reads and "Check Meta now" accepts. A Meta id typed by hand at the old
+// "Mark launched" prompt has no ad account, even when it is a number: nothing ever reads it, so it is
+// marked by hand (studioDeskHandMarked), never "checking Meta".
 function studioDeskLinked(request) {
-  return /^\d{1,40}$/.test(String((request && request.metaCampaignId) || '').trim());
+  const account = String((request && request.metaAdAccountId) || '').trim().replace(/^act_/, '').trim();
+  return /^\d{1,40}$/.test(String((request && request.metaCampaignId) || '').trim()) && /^\d{1,40}$/.test(account);
 }
 
 // The Meta campaign a request carried once and lost since (an unlink; the server keeps
@@ -1018,9 +1023,9 @@ function studioDeskWasLinked(request) {
   return studioDeskLinked(request) || !!studioDeskLastLinkedId(request) || !!(request && request.everLinked === true);
 }
 
-// A legacy request staff marked launched by hand (a publish marker, or a Meta id that is not a
-// number): it may have run on Meta, so it is never a "never linked" full return (the server's
-// ad_campaign_actions.ever_launched and the `marked` rule of studio_results).
+// A legacy request staff marked launched by hand (a publish marker, or a Meta id typed without an ad
+// account, a number or not): it may have run on Meta, so it is never a "never linked" full return (the
+// server's ad_campaign_actions.ever_launched and the `marked` rule of studio_results).
 function studioDeskHandMarked(request) {
   return !!(String((request && request.publishStatus) || '').trim() || String((request && request.metaCampaignId) || '').trim());
 }
@@ -1106,7 +1111,8 @@ function studioDeskEndedList() {
 }
 
 // One request's display stage for the desk: the server's (the results read, staff view), else a plain
-// guess: linked = "checking Meta", not linked past its end = ended (a full return), else approved.
+// guess: linked by the desk = "checking Meta", not linked past its end = ended (a full return unless it
+// was linked or marked launched by hand, a typed Meta id included), else approved.
 function studioDeskStage(request) {
   const entry = _studioDesk.results.get(String((request && request.id) || ''));
   if (entry && entry.view && entry.view.stage) return entry.view;

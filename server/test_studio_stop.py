@@ -606,7 +606,8 @@ def _desk_ads(owner_id: str) -> dict[str, str]:
         "lapsed": _campaign(owner_id, "lapsed", endDate=passed),  # Launch AND Settle: never linked, past its end
         "running": _campaign(owner_id, "running", endDate=later, metaCampaignId="120200000000101"),
         "ended": _campaign(owner_id, "ended", endDate=passed, metaCampaignId="120200000000102"),  # Settle
-        "unread": _campaign(owner_id, "unread", endDate=passed, metaCampaignId="120200000000103"),  # still "checking Meta"
+        # Linked by the desk (its ad account: what the results sync reads), no read yet: still "checking Meta".
+        "unread": _campaign(owner_id, "unread", endDate=passed, metaCampaignId="120200000000103", metaAdAccountId="act_9876543210"),
         "byhand": _campaign(owner_id, "byhand", endDate=passed, metaCampaignId="made by hand"),  # Settle: marked by hand
         "asked": _campaign(owner_id, "asked", endDate=later, metaCampaignId="120200000000104", stopRequestedAt=read),  # Settle
         "settled": _campaign(owner_id, "settled", endDate=passed, metaCampaignId="120200000000105", settleBasis="final_read"),

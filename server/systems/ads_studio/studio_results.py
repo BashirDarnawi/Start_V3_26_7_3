@@ -40,14 +40,16 @@ Changes Requested 3, Rejected 13, Stopped 11 (``closeReason`` completed; legacy 
 ``closeReason``: spend > 0 and stopped after the end date) or 12. Within Approved:
 
 1. settled (``settleBasis`` written) -> 11;
-2. linked (the request has a ``metaCampaignId``) and checked (a results row for that same Meta
-   campaign with a read Meta answered): Meta's AD-level statuses decide, in the order
+2. linked (the request has a numeric ``metaCampaignId``) and checked (a results row for that same
+   Meta campaign with a read Meta answered): Meta's AD-level statuses decide, in the order
    Running (8) > Meta reviewing (5) > Ended (10) > Meta rejected (6) > Delivery problem (7) >
    Paused (9); nothing of these (e.g. no ads yet) -> 4, the team is still setting it up;
-3. linked but not checked -> 4 "Checking Meta…";
-4. not linked -> 4 with NO Meta-used value; 10 (full return) once the request's end date
-   (Libya calendar) has passed. A legacy request that staff marked launched by hand
-   (``publishStatus``) without a Meta campaign id is 10 without the full-return promise.
+3. linked by the desk (``metaAdAccountId`` with the id, ``linked_meta_ids``: the only link the
+   results sync reads) but not checked -> 4 "Checking Meta…";
+4. not linked, or a Meta id typed by hand without an ad account (the old "Mark launched" prompt:
+   nothing ever reads it, even a number) -> 4 with NO Meta-used value; 10 (full return) once the
+   request's end date (Libya calendar) has passed. A legacy request that staff marked launched by
+   hand (``publishStatus``, or that typed id) is 10 without the full-return promise.
 
 End signals: ad set ``end_time`` or campaign ``stop_time`` passed, campaign DELETED/ARCHIVED, the
 request's end date passed, or a stop was requested. A Meta end time that passed ends delivery on
@@ -381,6 +383,10 @@ REQUEST_FIELDS = (
     # A desk link removed since (ad_campaign_actions._link_history): the stop route and the settle
     # gates still treat the request as launched (ever_launched), so the stage must too.
     "everLinked",
+    # The desk link's ad account: the results sync reads only a request with one AND a Meta campaign
+    # id (linked_meta_ids), so only such a request is "Checking Meta…". A Meta id typed by hand at
+    # the old "Mark launched" prompt (before the desk link, September 2026) has none.
+    "metaAdAccountId",
 )
 
 
@@ -428,8 +434,9 @@ def load_owner_results(conn: Any, owner_id: str, campaign_ids: Any) -> dict[str,
 
 
 # What the results sync (P3-03) and the results routes (P3-04b/c) read of ONE request: the stage
-# fields plus the link (account, the currency the link read) and the settled spend. Never images.
-SYNC_REQUEST_FIELDS = REQUEST_FIELDS + ("metaAdAccountId", "settledSpendMinorUSD", "metaLinkResult")
+# fields (the link's ad account among them) plus the currency the link read and the settled spend.
+# Never images. No field twice: each comes back as one f_<field> column.
+SYNC_REQUEST_FIELDS = REQUEST_FIELDS + ("settledSpendMinorUSD", "metaLinkResult")
 
 
 def load_request(conn: Any, campaign_id: str) -> dict[str, Any] | None:
@@ -595,8 +602,9 @@ def _meta_stage(request: dict[str, Any], results: dict[str, Any], now: datetime,
 def derive_display_stage(request: dict[str, Any], results: dict[str, Any] | None, now: datetime) -> dict[str, Any]:
     """The display stage of one request (PURE: no database, no clock of its own).
 
-    ``request``: the request's data fields (REQUEST_FIELDS); ``results``: its adCampaignResults
-    row (any shape; normalized here) or None; ``now``: an aware time.
+    ``request``: the request's data fields (REQUEST_FIELDS: ``metaAdAccountId`` included, without it
+    no request is "Checking Meta…"); ``results``: its adCampaignResults row (any shape; normalized
+    here) or None; ``now``: an aware time.
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     today = libya_today(now)
@@ -628,13 +636,16 @@ def derive_display_stage(request: dict[str, Any], results: dict[str, Any] | None
         stage, past_end = _meta_stage(request, row, now, end_passed)
         if stage == 10 and row["neverDelivered"]:
             variant = "never_delivered"
-    elif linked:
+    elif linked_meta_ids(request):
+        # Only a desk link (the ad account with the campaign id) is ever read: the results sync and
+        # "Check Meta now" (409 NOT_LINKED otherwise). A Meta id typed by hand has no ad account, so
+        # nothing would ever check it, even when it is a number: it falls to the rules below.
         stage, variant = 4, "checking"
     elif end_passed:
-        # A legacy request that staff marked launched by hand (publishStatus, or a Meta id that
-        # is not a number) did run: it waits for its final amount like any ended ad. Only a
-        # request with no launch marker at all is a full return. A desk link removed since
-        # (everLinked) is settled on that campaign's Meta spend, never a full return.
+        # A legacy request that staff marked launched by hand (publishStatus, or a Meta id typed
+        # without an ad account, a number or not) did run: it waits for its final amount like any
+        # ended ad. Only a request with no launch marker at all is a full return. A desk link
+        # removed since (everLinked) is settled on that campaign's Meta spend, never a full return.
         marked = (str(request.get("publishStatus") or "").strip() or str(request.get("metaCampaignId") or "").strip()
                   or _ever_linked(request))
         stage, variant = 10, ("" if marked else "never_linked")

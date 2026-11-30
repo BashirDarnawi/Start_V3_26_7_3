@@ -296,8 +296,11 @@ def test_stage_mapping_seeded_summary(people, seeded, monkeypatch):
               reviewedBy=staff["id"], reviewHistory=[{"decision": "Changes Requested", "reviewedBy": staff["id"]}])
     _campaign(seeded, owner["id"], ids["unlinked"], status="Approved", startDate="2026-10-10", endDate="2026-10-20",
               approvedBy=staff["id"], paidMinorUSD=3000)
+    # Linked by the desk (the ad account with the id: what the results sync reads), not read yet. An older
+    # request marked live by hand keeps its marker through the link.
     _campaign(seeded, owner["id"], ids["checking"], status="Approved", startDate="2026-10-10", endDate="2026-10-20",
-              metaCampaignId="120200000000002", publishStatus="live", publishedBy=staff["id"])
+              metaCampaignId="120200000000002", metaAdAccountId="act_9876543210", publishStatus="live",
+              publishedBy=staff["id"])
     _campaign(seeded, owner["id"], ids["running"], status="Approved", startDate="2026-10-10", endDate="2026-10-20",
               metaCampaignId=meta, stopRequestedAt="2026-10-15T09:00:00Z")
     _campaign(seeded, owner["id"], ids["ended"], status="Approved", startDate="2026-10-01", endDate="2026-10-14",

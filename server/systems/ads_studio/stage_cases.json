@@ -610,6 +610,54 @@
       "note": "a legacy ad staff marked live by hand did run: no full-return promise"
     },
     {
+      "name": "hand_typed_meta_id_after_end",
+      "now": "2026-10-15T10:00:00Z",
+      "request": {
+        "status": "Approved",
+        "startDate": "2026-10-01",
+        "endDate": "2026-10-14",
+        "publishStatus": "live",
+        "metaCampaignId": "120200000000001"
+      },
+      "results": null,
+      "expect": {
+        "stage": 10,
+        "stageKey": "ended_settling",
+        "nextActor": "albayan",
+        "moneyKey": "paid_settling",
+        "variant": "",
+        "checking": false,
+        "metaUsedMinor": null,
+        "checkedAt": null
+      },
+      "note": "a Meta id typed by hand at the old Mark launched prompt (a number, no ad account) is never read by the results sync: it ran, so it waits for its final amount, never 'Checking Meta…' and never a full return"
+    },
+    {
+      "name": "hand_typed_meta_id_before_end",
+      "now": "2026-10-15T10:00:00Z",
+      "request": {
+        "status": "Approved",
+        "startDate": "2026-10-10",
+        "endDate": "2026-10-20",
+        "publishStatus": "live",
+        "metaCampaignId": "120200000000001"
+      },
+      "results": null,
+      "expect": {
+        "stage": 4,
+        "stageKey": "approved_setup",
+        "nextActor": "albayan",
+        "moneyKey": "paid",
+        "variant": "",
+        "checking": false,
+        "actions": [
+          "ask_to_stop",
+          "ask"
+        ]
+      },
+      "note": "no ad account with the typed id: nothing will check Meta for it, so no 'Checking Meta…' line"
+    },
+    {
       "name": "libya_day_boundary",
       "now": "2026-10-14T22:30:00Z",
       "request": {
@@ -634,7 +682,8 @@
         "status": "Approved",
         "startDate": "2026-10-10",
         "endDate": "2026-10-20",
-        "metaCampaignId": "120200000000001"
+        "metaCampaignId": "120200000000001",
+        "metaAdAccountId": "act_9876543210"
       },
       "results": null,
       "expect": {
@@ -661,7 +710,8 @@
         "status": "Approved",
         "startDate": "2026-10-10",
         "endDate": "2026-10-20",
-        "metaCampaignId": "120200000000001"
+        "metaCampaignId": "120200000000001",
+        "metaAdAccountId": "act_9876543210"
       },
       "results": {
         "campaignId": "cmp_case",
@@ -692,7 +742,8 @@
         "status": "Approved",
         "startDate": "2026-10-10",
         "endDate": "2026-10-20",
-        "metaCampaignId": "120200000000001"
+        "metaCampaignId": "120200000000001",
+        "metaAdAccountId": "act_9876543210"
       },
       "results": {
         "campaignId": "cmp_case",
@@ -1777,7 +1828,8 @@
         "status": "Approved",
         "startDate": "2026-10-10",
         "endDate": "2026-10-20",
-        "metaCampaignId": "120200000000001"
+        "metaCampaignId": "120200000000001",
+        "metaAdAccountId": "act_9876543210"
       },
       "results": {
         "campaignId": "cmp_case",
