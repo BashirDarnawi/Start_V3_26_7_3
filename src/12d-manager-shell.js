@@ -132,8 +132,14 @@ function shellMoreTiles() {
   const isAr = state.language === 'ar';
   const admin = isCurrentUserAdmin();
   const receipts = Array.isArray(state.receipts) ? getVisibleRecords(state.receipts) : [];
-  const pendingDeliveries = receipts.filter(r => ['Needs Delivery', 'In Progress'].includes(String(r?.deliveryStatus || '').trim())).length;
-  const activeAds = (Array.isArray(state.ads) ? getVisibleRecords(state.ads) : []).filter(a => a && a.recordType !== 'receipt' && String(a.status || '') === 'Active').length;
+  // The screens' own rules, so old records count: an unpaid delivery job with no deliveryStatus is
+  // 'Needs Delivery' (getDeliveryRows) and an ad with no status is Active (getFilteredAds).
+  const pendingDeliveries = receipts.filter(r => {
+    const ds = String(r?.deliveryStatus || '').trim();
+    if (ds) return ds === 'Needs Delivery' || ds === 'In Progress';
+    return String(r?.status || '').trim() === 'Not Paid' && String(r?.statusDetail?.notPaidCollection || '').trim() === 'delivery';
+  }).length;
+  const activeAds = (Array.isArray(state.ads) ? getVisibleRecords(state.ads) : []).filter(a => a && a.recordType !== 'receipt' && String(a.status || 'Active') === 'Active').length;
   const pagesCount = (Array.isArray(state.pages) ? getVisibleRecords(state.pages) : []).length;
   const usersCount = (Array.isArray(state.users) ? getVisibleRecords(state.users) : []).length;
   const tiles = [
@@ -375,6 +381,7 @@ function renderCollectView() {
   let rows = shellDebtorRows();
   const totalLyd = rows.reduce((sum, r) => sum + r.dueLyd, 0);
   const overdueCount = rows.filter(r => r.overdue).length;
+  const debtorCount = rows.length;  // the card sums every debtor, so it counts them all too (not the chip's rows)
   if (_collectFilter === 'overdue') rows = rows.filter(r => r.overdue);
   rows.sort((a, b) => _collectFilter === 'oldest'
     ? ((a.oldest || Infinity) - (b.oldest || Infinity))
@@ -386,7 +393,7 @@ function renderCollectView() {
       <div class="hub-card p-4 mb-4">
         <div class="text-[11px] text-slate-500 dark:text-slate-400">${isAr ? 'الرصيد المستحق' : 'Outstanding balance'}</div>
         <div class="mt-1 text-3xl font-black text-slate-900 dark:text-white" dir="ltr">${shellEsc(shellLyd(totalLyd))}</div>
-        <div class="mt-1 text-xs text-slate-500">${isAr ? `${rows.length === 1 ? 'عميل واحد' : `${rows.length} عملاء`} · ${overdueCount} متأخر` : `${rows.length} customer${rows.length === 1 ? '' : 's'} · ${overdueCount} overdue`}</div>
+        <div class="mt-1 text-xs text-slate-500">${isAr ? `${debtorCount === 1 ? 'عميل واحد' : `${debtorCount} عملاء`} · ${overdueCount} متأخر` : `${debtorCount} customer${debtorCount === 1 ? '' : 's'} · ${overdueCount} overdue`}</div>
       </div>
       <div class="flex gap-2 mb-3 overflow-x-auto custom-scrollbar pb-1">
         ${chips.map(([id, label]) => `<button type="button" onclick="collectSetFilter('${id}')" class="touch-target min-h-10 whitespace-nowrap rounded-full px-4 text-sm font-bold ${_collectFilter === id ? 'bg-blue-600 text-white' : 'hub-card text-slate-700 dark:text-slate-200'}">${label}</button>`).join('')}

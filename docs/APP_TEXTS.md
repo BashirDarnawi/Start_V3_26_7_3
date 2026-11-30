@@ -272,13 +272,13 @@ Arabic that the code writes on its own: counted words ("يومان"), parts join
 
 | Arabic | Times | Files |
 |---|---|---|
+| ${debtorCount} عملاء | 1 | 12d-manager-shell.js |
 | ${more} مسودات أخرى | 1 | systems/ads_studio/15j-studio-home.js |
 | ${n} أيام | 1 | systems/ads_studio/15c-ads-studio.js |
 | ${n} نسخ في مدير البيان عليها أموال أو تعديلات فبقيت كما هي — راجعها. | 1 | systems/ads_studio/15c-ads-studio.js |
 | ${n} نسخة في مدير البيان عليها أموال أو تعديلات فبقيت كما هي — راجعها. | 1 | systems/ads_studio/15c-ads-studio.js |
 | ${n} يوماً | 1 | systems/ads_studio/15c-ads-studio.js |
 | ${problems.length} لم تكتمل. | 1 | 13b-merge-tools.js |
-| ${rows.length} عملاء | 1 | 12d-manager-shell.js |
 | ${verbAr} ${amountTxt} إلى ${…} ورصيد العميل | 1 | 16-actions-io.js |
 | ${…} د.ل | 3 | 07-i18n-render-core.js 12a-analytics-profit.js 12b-control-center.js |
 | &lt;div class="text-center mb-8"> &lt;div class="w-16 h-16 rounded-3xl mx-auto mb-4 alb-mark alb-mark-dot flex items-center justify-center"> &lt;span class="text-white text-2xl font-extrabold">A&lt;/span> &lt;/div> &lt;h1 class="text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">Albayan &lt;span class="text-lg font-bold text-slate-400">البيان&lt;/span>&lt;/h1> &lt;p class="text-slate-500 mt-1">${…}&lt;/p> &lt;p class="text-sm text-slate-400 mt-2">${subtitle}&lt;/p> &lt;/div> | 1 | 12-views.js |
