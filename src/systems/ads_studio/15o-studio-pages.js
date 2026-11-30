@@ -515,6 +515,18 @@ function studioPagesClassicDelegate(tab) {
 
 // ------------------------------------------------------------------ Pages (P4-06, J7)
 
+// The name the Pages card shows for one of the owner's rows, '' while this screen has not read it: the
+// help desk (15n studioHelpRelated) titles "Ask about this" and "I did it, tell the team" with it, since
+// its own page list (GET /api/studio/pages) is read with the New ticket form only and names a Meta page
+// by its Facebook row, never by its Instagram one.
+function studioPgPageName(id) {
+  if (!studioPgScope()) return '';
+  const slot = _studioPg.slots.pages;
+  const wanted = String(id || '');
+  const page = slot && Array.isArray(slot.value) ? slot.value.find(item => item.id === wanted) : null;
+  return page ? page.name : '';
+}
+
 function studioPgHealthTone(health) {
   if (health.state === 'ok') return 'ok';
   return health.state === 'connection' ? 'slate' : 'warn';

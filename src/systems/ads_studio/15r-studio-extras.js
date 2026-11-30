@@ -269,7 +269,8 @@ function studioTikTokWantLabel(key, service = null) {
 }
 
 // GET /api/studio/tiktok/requests (the caller's own, newest first): the first page (a reply younger
-// than 30 s is reused; force asks now) or one more page. One read at a time; a failed read waits.
+// than 30 s is reused; force asks now) or one more page. One read at a time; a failed read waits. The
+// unforced re-read of a list holding older pages asks for the rows it holds (15n studioHelpHeldLimit).
 function studioTikTokWant(force = false, more = false) {
   if (!studioTikTokScope() || !studioExtrasServer()) return null;
   const slot = _studioTikTok;
@@ -285,7 +286,8 @@ function studioTikTokWant(force = false, more = false) {
   if (more && !slot.nextCursor) return null;
   const generation = slot.generation;
   const signal = typeof studioReadSignal === 'function' ? studioReadSignal() : null;
-  const url = more ? `/api/studio/tiktok/requests?cursor=${encodeURIComponent(slot.nextCursor)}` : '/api/studio/tiktok/requests';
+  const query = more ? `cursor=${encodeURIComponent(slot.nextCursor)}` : typeof studioHelpHeldLimit === 'function' ? studioHelpHeldLimit(slot, force) : '';
+  const url = `/api/studio/tiktok/requests${query ? `?${query}` : ''}`;
   slot.again = false;
   const promise = studioApi(url, { method: 'GET' }).then(raw => {
     if (generation !== slot.generation) return;

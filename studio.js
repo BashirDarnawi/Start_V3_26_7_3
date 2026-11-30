@@ -12988,6 +12988,16 @@ function studioHelpEmptySlot() {
   return { items: [], nextCursor: null, loadedAt: 0, failedAt: 0, loading: null, again: false, error: null, more: null };
 }
 
+// A list's unforced re-read (these ticket lists, 15r's TikTok requests): past its first page (20 rows) it
+// asks for every row it holds, up to the routes' limit of 50, and the answer replaces rows and cursor: older
+// pages stay, a ticket moved into the list shows in its place or behind "Show more", one moved out goes.
+// Nothing stays hidden, but a list read past 50 rows comes back as its first 50 ("Show more" reads the rest
+// again). Forced reads (Refresh, Try again) start over at page 1.
+function studioHelpHeldLimit(slot, force) {
+  const held = Math.min(slot.items.length, 50);
+  return !force && held > 20 ? `limit=${held}` : '';
+}
+
 // A read of one list slot (the customer's or the staff's): the page, or one more page (cursor).
 function studioHelpReadSlot(slot, path, generationOf, force, more = false) {
   if (slot.loading) {
@@ -13002,7 +13012,8 @@ function studioHelpReadSlot(slot, path, generationOf, force, more = false) {
   if (more && !slot.nextCursor) return null;
   const generation = generationOf();
   const signal = typeof studioReadSignal === 'function' ? studioReadSignal() : null;
-  const url = more ? `${path}${path.includes('?') ? '&' : '?'}cursor=${encodeURIComponent(slot.nextCursor)}` : path;
+  const query = more ? `cursor=${encodeURIComponent(slot.nextCursor)}` : studioHelpHeldLimit(slot, force);
+  const url = query ? `${path}${path.includes('?') ? '&' : '?'}${query}` : path;
   slot.again = false;
   const promise = studioApi(url, { method: 'GET' }).then(raw => {
     if (generation !== generationOf()) return;
@@ -13284,9 +13295,12 @@ function studioHelpRelated(type, id) {
     const label = STUDIO_HELP_PAYMENT_REF_RE.test(wanted) ? wanted : adsStudioText('Payment request', 'طلب دفع');
     return { type: kind, id: wanted, label, category: 'payment', subject: adsStudioText(`About my payment ${label}`, `بخصوص دفعتي ${label}`).slice(0, STUDIO_HELP_SUBJECT_MAX) };
   }
+  // The picker's name, else the Pages card's (15o; Instagram rows are never in the picker); an unknown
+  // name stays out of the subject.
   const page = studioHelpRelatedOptions().find(item => item.type === 'page' && item.id === wanted);
-  const label = page ? page.label : adsStudioText('My page', 'صفحتي');
-  return { type: kind, id: wanted, label, category: 'page', subject: adsStudioText(`About my page: ${label}`, `بخصوص صفحتي: ${label}`).slice(0, STUDIO_HELP_SUBJECT_MAX) };
+  const name = page ? page.label : studioHelpText(typeof studioPgPageName === 'function' ? studioPgPageName(wanted) : '', 160);
+  const subject = name ? adsStudioText(`About my page: ${name}`, `بخصوص صفحتي: ${name}`) : adsStudioText('About my page', 'بخصوص صفحتي');
+  return { type: kind, id: wanted, label: name || adsStudioText('My page', 'صفحتي'), category: 'page', subject: subject.slice(0, STUDIO_HELP_SUBJECT_MAX) };
 }
 
 // "Ask about this" from a request, a payment row or a page card: New ticket, pre-filled.
@@ -13914,7 +13928,11 @@ function studioInboxCleanItem(raw) {
   };
 }
 
-// Reads the first page (a reply younger than a minute is reused; force asks now), or one more page.
+// Reads the first page (a reply younger than a minute is reused; force asks now), or one more page. This
+// route takes no limit: the unforced re-read keeps the older items below a fresh page that ends on one it
+// holds (with the deeper cursor), else starts over. An item that joins the feed below that page stays
+// hidden (one that leaves it stays listed) until a forced read: the Inbox opened again, or 15r's pulse
+// when the unread count moves. Rare: items come in at the top.
 function studioInboxWant(force = false, more = false) {
   if (!studioInboxScope() || !studioHelpServer()) return null;
   if (_studioInbox.loading) {
@@ -13934,14 +13952,21 @@ function studioInboxWant(force = false, more = false) {
   const promise = studioApi(url, { method: 'GET' }).then(raw => {
     if (generation !== _studioInbox.generation) return;
     const items = raw && Array.isArray(raw.items) ? raw.items.map(studioInboxCleanItem).filter(Boolean) : [];
+    const cursor = raw && typeof raw.nextCursor === 'string' && /^\d{1,15}:[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(raw.nextCursor) ? raw.nextCursor : null;
+    let older = [];
     if (more) {
       const seen = new Set(_studioInbox.items.map(item => item.id));
       _studioInbox.items = _studioInbox.items.concat(items.filter(item => !seen.has(item.id)));
     } else {
-      _studioInbox.items = items;
+      const held = _studioInbox.items;
+      const last = items[items.length - 1];
+      const end = !force && cursor && last && held.length > items.length ? held.findIndex(item => item.id === last.id) : -1;
+      const fresh = new Set(items.map(item => item.id));
+      if (end >= 0) older = held.slice(end + 1).filter(item => !fresh.has(item.id));
+      _studioInbox.items = items.concat(older);
       _studioInbox.loadedAt = now;
     }
-    _studioInbox.nextCursor = raw && typeof raw.nextCursor === 'string' && /^\d{1,15}:[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(raw.nextCursor) ? raw.nextCursor : null;
+    if (!older.length) _studioInbox.nextCursor = cursor;
     _studioInbox.unread = raw && Number.isSafeInteger(raw.unreadCount) && raw.unreadCount >= 0 ? raw.unreadCount : _studioInbox.items.filter(item => item.unread).length;
     _studioInbox.seenAt = studioHelpTime(raw && raw.seenAt);
     _studioInbox.failedAt = 0;
@@ -14097,15 +14122,12 @@ function studioStopRequest(id) {
   return request && String(request.status || '') === 'Approved' ? request : null;
 }
 
-// When this ad's stop was asked for, from the request row (the server's marker) or the answer this
-// device got; '' when never.
+// When this ad's stop was asked for, from the answer this device got; '' when none. The caller reads its
+// row's own marker (15c's card does): looking the row up here walked every visible request once per card.
 function studioStopRequestedAt(id) {
   studioStopScope();
-  const wanted = String(id || '');
-  const known = _studioStop.requested.get(wanted);
-  if (known && known.stopRequestedAt) return known.stopRequestedAt;
-  const request = typeof studioDataRequest === 'function' ? studioDataRequest(wanted) : (typeof findVisibleAdsStudioCampaign === 'function' ? findVisibleAdsStudioCampaign(wanted) : null);
-  return request ? studioHelpTime(request.stopRequestedAt) : '';
+  const known = _studioStop.requested.get(String(id || ''));
+  return known && known.stopRequestedAt ? known.stopRequestedAt : '';
 }
 
 function studioStopCleanResult(raw) {
@@ -15178,7 +15200,8 @@ function studioTikTokWantLabel(key, service = null) {
 }
 
 // GET /api/studio/tiktok/requests (the caller's own, newest first): the first page (a reply younger
-// than 30 s is reused; force asks now) or one more page. One read at a time; a failed read waits.
+// than 30 s is reused; force asks now) or one more page. One read at a time; a failed read waits. The
+// unforced re-read of a list holding older pages asks for the rows it holds (15n studioHelpHeldLimit).
 function studioTikTokWant(force = false, more = false) {
   if (!studioTikTokScope() || !studioExtrasServer()) return null;
   const slot = _studioTikTok;
@@ -15194,7 +15217,8 @@ function studioTikTokWant(force = false, more = false) {
   if (more && !slot.nextCursor) return null;
   const generation = slot.generation;
   const signal = typeof studioReadSignal === 'function' ? studioReadSignal() : null;
-  const url = more ? `/api/studio/tiktok/requests?cursor=${encodeURIComponent(slot.nextCursor)}` : '/api/studio/tiktok/requests';
+  const query = more ? `cursor=${encodeURIComponent(slot.nextCursor)}` : typeof studioHelpHeldLimit === 'function' ? studioHelpHeldLimit(slot, force) : '';
+  const url = `/api/studio/tiktok/requests${query ? `?${query}` : ''}`;
   slot.again = false;
   const promise = studioApi(url, { method: 'GET' }).then(raw => {
     if (generation !== slot.generation) return;
