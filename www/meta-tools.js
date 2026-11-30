@@ -598,8 +598,19 @@ const metaFbResultTexts = Object.freeze({
   disconnected: ['Facebook was disconnected. Albayan uses the hosting key again, if one is set.', 'تم فصل فيسبوك. يعود Albayan إلى مفتاح الاستضافة إن وُجد.'],
   app_not_ready: ['Connect is not set up on the server yet (Meta app id and app secret).', 'الربط غير مُعدّ على السيرفر بعد (معرّف تطبيق Meta والسر).'],
   config_missing: ['The Facebook Login configuration id is missing or not valid (5 to 25 digits).', 'معرّف إعداد تسجيل الدخول إلى فيسبوك غير موجود أو غير صالح (من 5 إلى 25 رقماً).'],
-  base_url_invalid: ['The public address of Albayan (ALBAYAN_PUBLIC_BASE_URL) must start with https://.', 'يجب أن يبدأ العنوان العام لـ Albayan (ALBAYAN_PUBLIC_BASE_URL) بـ https://.']
+  base_url_invalid: ['The public address of Albayan (ALBAYAN_PUBLIC_BASE_URL) must start with https://.', 'يجب أن يبدأ العنوان العام لـ Albayan (ALBAYAN_PUBLIC_BASE_URL) بـ https://.'],
+  // A refusal of Save accounts only (never a last result): the list changed after this dialog opened (another
+  // admin's Refresh list or Reconnect). Meta was not asked, so this is not "Meta did not answer".
+  account_not_visible: ['One of the ticked ad accounts is no longer in the list the key can see. Press Refresh list, then save again.', 'أحد الحسابات الإعلانية المختارة لم يعد في القائمة التي يراها المفتاح. اضغط «تحديث القائمة» ثم احفظ مرة أخرى.']
 });
+
+// Connect replaced a stored key it could not read (the encryption key or the app changed), so Meta was not asked
+// to cancel that never-expiring key: the owner removes it by hand. Shown under the last result while it is the
+// last one, and once as a notice after "Use this account".
+const metaFbReplacedKeyStep = Object.freeze([
+  'The previous key could not be read, so Meta was not asked to cancel it. In Meta Business Settings, open System users, choose the system user Albayan used before and remove its keys. If it is the one you just chose, that removes the new key too, so press Connect with Facebook again afterwards.',
+  'تعذّرت قراءة المفتاح السابق، فلم يُطلب من ميتا إلغاؤه. في إعدادات الأعمال على ميتا افتح مستخدمي النظام، واختر مستخدم النظام الذي كان Albayan يستخدمه واحذف مفاتيحه. إن كان هو نفسه الذي اخترته الآن فسيُحذف المفتاح الجديد أيضاً، فاضغط الربط مع فيسبوك مرة أخرى بعد ذلك.'
+]);
 
 function metaFbText(code, isAr) {
   const pair = metaFbResultTexts[code];
@@ -742,9 +753,11 @@ function metaFbFinish() {
     metaAdsRenderModal();
     return null;
   }
-  return metaFbPost('finish', '/finish', { systemUserId: metaFbUi.pick }, () => {
+  return metaFbPost('finish', '/finish', { systemUserId: metaFbUi.pick }, result => {
     metaFbUi.pick = '';
     showNotification(isAr ? 'تم الربط' : 'Connected', metaFbText('connected', isAr), 'success');
+    // The key it replaced could not be read, so Meta was not asked to cancel it: the owner removes it by hand.
+    if (result?.manualStep) showNotification(isAr ? 'خطوة يدوية' : 'One manual step', metaFbReplacedKeyStep[isAr ? 1 : 0], 'warning');
     metaAdsLoadConnection();
   });
 }
@@ -827,6 +840,7 @@ function metaFbConnectionCard(isAr, status) {
     const metaCode = last.metaCode ? ` · ${isAr ? 'رمز Meta' : 'Meta code'} ${String(last.metaCode).replace(/\D/g, '')}` : '';
     const tone = last.ok ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/20 dark:text-emerald-200' : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100';
     parts.push(`<div ${last.ok ? 'role="status"' : 'role="alert"'} data-meta-fb-result="${esc(last.code)}" class="mt-3 rounded-xl border p-3 text-sm ${tone}">${esc(lastText + missing + metaCode)}${when ? `<div class="mt-1 text-xs text-slate-500">${isAr ? 'آخر نتيجة' : 'Last result'}: ${esc(when)}</div>` : ''}</div>`);
+    if (last.previousKeyUnreadable === true) parts.push(`<div role="alert" data-meta-fb-manual-step class="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">${esc(metaFbReplacedKeyStep[isAr ? 1 : 0])}</div>`);
   }
   if (metaFbUi.error) parts.push(`<div role="alert" class="mt-3 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700 dark:border-rose-800 dark:bg-rose-900/20 dark:text-rose-200">${esc(metaFbUi.error)}</div>`);
 

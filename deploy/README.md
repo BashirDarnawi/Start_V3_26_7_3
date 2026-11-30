@@ -104,6 +104,9 @@ ALBAYAN_META_CONNECTION_KEY=...
 Without `ALBAYAN_META_CONNECTION_KEY` the encryption key is derived from the app
 secret, so resetting the app secret in Meta makes the stored key unreadable:
 Albayan then falls back to the hosting key and Meta Sync asks for **Reconnect**.
+Albayan cannot ask Meta to cancel a key it cannot read, so after Reconnect (or
+Disconnect) the result shows the manual step: remove the system user's keys in
+Meta Business Settings.
 While connected, the ad accounts ticked in Meta Sync replace
 `ALBAYAN_META_AD_ACCOUNT_IDS` (no ticks means no account, never "all"). The
 stored key rows are left out of the full backup download and cannot be read or

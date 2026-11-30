@@ -3884,6 +3884,48 @@ async function main() {
     assert.deepEqual(JSON.parse(JSON.stringify(keep.run('[metaFbUi.ticks, metaFbUi.pick, metaFbUi.configDraft, metaFbUi.error, metaFbUi.status]'))), [null, '', '', '', null]);
   });
 
+  // Bug hunt (Connect): Save accounts refused for an account the key no longer sees was shown as "Meta did not
+  // answer", and a Reconnect over a stored key the server could not read said nothing about that old key.
+  await test('Connect with Facebook: an account the key no longer sees asks for Refresh list; a replaced unreadable key names the manual step (English and Arabic)', async () => {
+    for (const language of ['en', 'ar']) {
+      const isAr = language === 'ar';
+      const refused = await metaFbDialog({ language, meta: { configured: true, tokenSource: 'connection' }, fb: metaFbConnected(), routes: {
+        '/api/meta-ads/connection/accounts': () => { throw Object.assign(new Error('Choose only ad accounts that the connected key can see.'), { status: 400, payload: { detail: 'Choose only ad accounts that the connected key can see.', code: 'account_not_visible' } }); }
+      } });
+      refused.sandbox.metaFbToggleAccount('222', true);
+      await refused.sandbox.metaFbSaveAccounts();
+      let html = refused.html();
+      assert.ok(html.includes(isAr ? 'اضغط «تحديث القائمة» ثم احفظ مرة أخرى.' : 'Press Refresh list, then save again.'), html);
+      assert.ok(!html.includes(refused.sandbox.metaFbText('meta_error', isAr)), `${language}: not "Meta did not answer"`);
+      assert.deepEqual(JSON.parse(JSON.stringify(refused.run('metaFbUi.ticks'))), ['111', '222'], 'the unsaved ticks stay for the admin to change');
+
+      const step = isAr ? 'فلم يُطلب من ميتا إلغاؤه' : 'Meta was not asked to cancel it';
+      const flagged = { ok: true, code: 'connected', at: '2026-11-19T10:00:00Z', previousKeyUnreadable: true };
+      html = (await metaFbDialog({ language, fb: metaFbConnected({ lastResult: flagged }) })).html();
+      assert.ok(html.includes('role="alert" data-meta-fb-manual-step') && html.includes(step), html);
+      assert.ok(html.indexOf('data-meta-fb-result="connected"') < html.indexOf('data-meta-fb-manual-step'), 'the step follows the result');
+      html = (await metaFbDialog({ language, fb: metaFbConnected({ lastResult: { ok: true, code: 'connected', at: '2026-11-19T10:00:00Z' } }) })).html();
+      assert.ok(!html.includes('data-meta-fb-manual-step') && !html.includes(step), 'an ordinary Connect has no manual step');
+
+      const choice = { expiresAt: '', candidates: [{ businessId: '9', businessName: 'B', systemUserId: '61002', systemUserName: 'R', role: 'ADMIN' }] };
+      for (const manualStep of ['server text', '']) {
+        const finish = await metaFbDialog({ language, fb: { ...metaFbBase(), choice }, routes: {
+          '/api/meta-ads/connection/finish': () => ({ ok: true, code: 'connected', ...(manualStep ? { manualStep } : {}),
+            status: metaFbConnected({ lastResult: manualStep ? flagged : { ok: true, code: 'connected', at: '' } }) })
+        } });
+        finish.sandbox.metaFbPick('61002');
+        await finish.sandbox.metaFbFinish();
+        const warnings = finish.notes.filter(n => n.type === 'warning');
+        assert.equal(finish.notes[0].type, 'success');
+        assert.equal(warnings.length, manualStep ? 1 : 0, `${language}: a manual-step notice only when the server names one`);
+        if (manualStep) {
+          assert.ok(warnings[0].message.includes(step) && !warnings[0].message.includes('server text'), 'the notice uses its own fixed text');
+          assert.ok(finish.html().includes('data-meta-fb-manual-step'), 'and the card keeps the step under the result');
+        }
+      }
+    }
+  });
+
   await test('Connect with Facebook: no key-like text ever reaches the card, even if a reply carried one', async () => {
     const secret = 'EAAGsecretTOKENvalue123';
     const fb = { ...metaFbConnected(), token: secret, accessToken: secret, ct: secret, nonce: secret, kid: secret,

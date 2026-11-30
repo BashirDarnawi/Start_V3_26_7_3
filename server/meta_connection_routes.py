@@ -351,7 +351,10 @@ def _audit(admin: dict[str, Any], action: str, message: str, metadata: dict[str,
         mc._quiet("an audit row could not be written")
 
 
-def _save_result(code: str, admin: dict[str, Any] | None, *, missing: tuple[str, ...] = (), meta_code: str = "") -> None:
+def _save_result(
+    code: str, admin: dict[str, Any] | None, *, missing: tuple[str, ...] = (), meta_code: str = "",
+    previous_key_unreadable: bool = False,
+) -> None:
     data: dict[str, Any] = {
         "ok": code in ("connected", "choose_system_user", "disconnected"),
         "code": code,
@@ -362,6 +365,8 @@ def _save_result(code: str, admin: dict[str, Any] | None, *, missing: tuple[str,
         data["missingScopes"] = list(missing)
     if meta_code:
         data["metaCode"] = meta_code
+    if previous_key_unreadable:  # "connected" over a key it could not read: /done and the card add the manual step
+        data["previousKeyUnreadable"] = True
     mc.save_record(mc.RESULT_ID, data)
 
 
@@ -381,8 +386,11 @@ def _initial_selection(available: list[dict[str, str]]) -> list[str]:
     return picked
 
 
-def finish_connection(user_token: str, candidate: dict[str, str], user_scopes: list[str], admin: dict[str, Any]) -> dict[str, Any]:
-    """Install the app for the system user, generate its NEW token, check it, store it encrypted."""
+def finish_connection(user_token: str, candidate: dict[str, str], user_scopes: list[str], admin: dict[str, Any]) -> bool:
+    """Install the app for the system user, generate its NEW token, check it, store it encrypted.
+
+    Returns True when it replaced a stored key it could not read: Meta was not asked to cancel that one, so
+    the caller saves the result with that fact and the admin is given the manual step."""
     scope, missing = _scope_plan(user_scopes)
     _require_scopes(scope, missing)
     system_user = candidate["systemUserId"]
@@ -402,6 +410,7 @@ def finish_connection(user_token: str, candidate: dict[str, str], user_scopes: l
     if not new_token:
         raise ConnectError("meta_error", "Meta returned no system-user key.", status=502)
     previous_token = ""
+    previous_unreadable = False
     try:
         reading = inspect_token(new_token)
         if not reading.get("isValid"):
@@ -435,7 +444,12 @@ def finish_connection(user_token: str, candidate: dict[str, str], user_scopes: l
             "pagesCount": pages,
         }
         # The key this one replaces (Reconnect), read uncached right before the save; revoked once saved.
-        previous_token = mc.decrypt_secret(mc.load_record(mc.CONNECTION_ID), mc.CONNECTION_ID) or ""
+        # A record that is there but cannot be opened (another encryption key, a reset app secret, another
+        # app id) still stands for a never-expiring key Meta may keep valid, and the save below overwrites its
+        # only copy: it cannot be revoked, so the admin is told to remove it in Meta (as Disconnect does).
+        previous = mc.load_record(mc.CONNECTION_ID)
+        previous_token = mc.decrypt_secret(previous, mc.CONNECTION_ID) or ""
+        previous_unreadable = bool(previous) and not previous_token
         if mc.save_record(mc.CONNECTION_ID, record) is None:
             raise ConnectError("meta_error", "The key could not be saved. Try again.", status=503)
     except BaseException:
@@ -458,9 +472,10 @@ def finish_connection(user_token: str, candidate: dict[str, str], user_scopes: l
         "scopes": token_scopes,
         "availableAccounts": len(available),
         "selectedAccounts": len(record["selectedAccountIds"]),
-        "previousKeyRevoked": previous_revoked,
+        "previousKeyRevoked": previous_revoked,  # null: no readable key was replaced
+        "previousKeyUnreadable": previous_unreadable,  # true: one was replaced, but Meta was not asked to cancel it
     })
-    return record
+    return previous_unreadable
 
 
 def _check_pending(state: str, admin: dict[str, Any]) -> None:
@@ -515,8 +530,8 @@ def run_callback(admin: dict[str, Any], params: dict[str, str]) -> str:
         if not candidates:
             raise ConnectError("no_system_user", "No system user was found in the Meta business.")
         if len(candidates) == 1:
-            finish_connection(user_token, candidates[0], user_scopes, admin)
-            _save_result("connected", admin)
+            replaced_unreadable = finish_connection(user_token, candidates[0], user_scopes, admin)
+            _save_result("connected", admin, previous_key_unreadable=replaced_unreadable)
             return "connected"
         sealed = mc.encrypt_secret(user_token, mc.CHOICE_ID)
         if sealed is None:
@@ -588,9 +603,13 @@ _TEXTS: dict[str, tuple[str, str]] = {
 }
 
 
-def result_page(code: str) -> HTMLResponse:
+def result_page(code: str, *, previous_key_unreadable: bool = False) -> HTMLResponse:
     english, arabic = _TEXTS.get(code) or _TEXTS["meta_error"]
     esc = html.escape
+    step_en = step_ar = ""
+    if previous_key_unreadable:  # a Connect replaced a key it could not read: the manual step, in each language
+        step_en = f"<p class=\"step\" role=\"alert\">{esc(UNREADABLE_REPLACED_TEXTS[0])}</p>"
+        step_ar = f"<p class=\"step\" role=\"alert\">{esc(UNREADABLE_REPLACED_TEXTS[1])}</p>"
     body = (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
@@ -599,10 +618,11 @@ def result_page(code: str) -> HTMLResponse:
         "<style>body{font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;max-width:36rem;"
         "margin:3rem auto;padding:0 1rem;line-height:1.6;color:#1f2937;background:#f9fafb}"
         "section{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:1.25rem;margin-bottom:1rem}"
+        ".step{background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;padding:.75rem;color:#92400e}"
         "a{color:#1d4ed8;font-weight:600}</style></head><body>"
-        f"<section><h1>{esc(_TITLE[0])}</h1><p data-code=\"{esc(code)}\">{esc(english)}</p>"
+        f"<section><h1>{esc(_TITLE[0])}</h1><p data-code=\"{esc(code)}\">{esc(english)}</p>{step_en}"
         "<p><a href=\"/ads\">Back to Albayan</a></p></section>"
-        f"<section dir=\"rtl\" lang=\"ar\"><h1>{esc(_TITLE[1])}</h1><p>{esc(arabic)}</p>"
+        f"<section dir=\"rtl\" lang=\"ar\"><h1>{esc(_TITLE[1])}</h1><p>{esc(arabic)}</p>{step_ar}"
         "<p><a href=\"/ads\">العودة إلى البيان</a></p></section>"
         "</body></html>"
     )
@@ -664,6 +684,8 @@ def connection_status(admin: dict[str, Any]) -> dict[str, Any]:
             last["missingScopes"] = [str(s) for s in result_row["missingScopes"]]
         if result_row.get("metaCode"):
             last["metaCode"] = re.sub(r"\D", "", str(result_row["metaCode"]))[:10]
+        if result_row.get("previousKeyUnreadable") is True:  # the card shows the manual step under the result
+            last["previousKeyUnreadable"] = True
     return {
         "appReady": mc.app_ready(),
         "loginConfigId": config_id,
@@ -683,6 +705,18 @@ def connection_status(admin: dict[str, Any]) -> dict[str, Any]:
 UNREADABLE_DISCONNECT_TEXT = (
     "The stored key could not be read, so Meta was not asked to cancel it. In Meta Business Settings, "
     "open System users, choose the system user and remove its keys."
+)
+
+# Connect (Reconnect) replaced a stored key it could not read: the same manual step, for the key the new
+# record replaced. Removing a system user's keys in Meta also removes the new key when the admin chose that
+# same system user again, hence the last sentence. (English, Arabic: /done shows both, /finish the English.)
+UNREADABLE_REPLACED_TEXTS = (
+    "The previous key could not be read, so Meta was not asked to cancel it. In Meta Business Settings, open "
+    "System users, choose the system user Albayan used before and remove its keys. If it is the one you just "
+    "chose, that removes the new key too, so press Connect with Facebook again afterwards.",
+    "تعذّرت قراءة المفتاح السابق، فلم يُطلب من ميتا إلغاؤه. في إعدادات الأعمال على ميتا افتح مستخدمي النظام، "
+    "واختر مستخدم النظام الذي كان البيان يستخدمه واحذف مفاتيحه. إن كان هو نفسه الذي اخترته الآن فسيُحذف "
+    "المفتاح الجديد أيضًا، فاضغط الربط مع فيسبوك مرة أخرى بعد ذلك.",
 )
 
 
@@ -810,7 +844,8 @@ def create_connection_router(
             return result_page("not_admin")
         row = mc.load_record(mc.RESULT_ID)
         code = str(row.get("code") or "")
-        return result_page(code if code in RESULT_CODES else "none")
+        unreadable = code == "connected" and row.get("previousKeyUnreadable") is True
+        return result_page(code if code in RESULT_CODES else "none", previous_key_unreadable=unreadable)
 
     @router.post("/finish")
     def connection_finish(
@@ -842,13 +877,18 @@ def create_connection_router(
             if not user_token:
                 mc.delete_record(mc.CHOICE_ID)
                 raise ConnectError("state_expired", "The sign-in can no longer be read. Press Connect with Facebook again.", status=409)
-            finish_connection(user_token, {k: str(candidate.get(k) or "") for k in candidate}, list(choice.get("userScopes") or []), admin)
+            replaced_unreadable = finish_connection(
+                user_token, {k: str(candidate.get(k) or "") for k in candidate}, list(choice.get("userScopes") or []), admin
+            )
         except ConnectError as error:
             if error.code not in ("choose_system_user", "state_invalid"):
                 _save_result(error.code, admin, missing=error.missing, meta_code=error.meta_code)
             return _refusal(error)
-        _save_result("connected", admin)
-        return {"ok": True, "code": "connected", "status": connection_status(admin)}
+        _save_result("connected", admin, previous_key_unreadable=replaced_unreadable)
+        answer: dict[str, Any] = {"ok": True, "code": "connected", "status": connection_status(admin)}
+        if replaced_unreadable:  # the key it replaced could not be opened, so Meta was not asked to revoke it
+            answer["manualStep"] = UNREADABLE_REPLACED_TEXTS[0]
+        return answer
 
     @router.post("/accounts")
     def connection_accounts(
@@ -880,7 +920,10 @@ def create_connection_router(
 
         saved = mc.update_record(mc.CONNECTION_ID, change)
         if state["unknown"]:
-            return _refusal(ConnectError("meta_error", "Choose only ad accounts that the connected key can see."))
+            # Albayan's own check (Meta is not asked): usually a dialog opened before another admin's Refresh list
+            # or Reconnect took the account out of the list. Not meta_error, which the dialog turns into "Meta did
+            # not answer, try again later": a retry would send the same ticks and be refused the same way.
+            return _refusal(ConnectError("account_not_visible", "Choose only ad accounts that the connected key can see."))
         if saved is None:
             return _refusal(ConnectError("meta_error", "The selection could not be saved. Try again.", status=503))
         meta_ads.meta_connection_changed()

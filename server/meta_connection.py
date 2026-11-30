@@ -15,7 +15,7 @@ Rules this module keeps:
   * The plain key is never stored. The record holds AES-256-GCM ciphertext bound (AAD) to the
     record id and the Meta app id, plus harmless facts.
   * On import it installs the logging redaction: httpx request lines and uvicorn's access log
-    never show code, state, tokens or the client secret.
+    never show code, state, tokens, the client secret, the webhook verify token or a media link's sig.
 
 Records (all type metaHealthState): "metaConnect" (key + facts), "metaConnectPending" (hashed OAuth
 state), "metaConnectChoice" (encrypted short-lived user token + system-user candidates),
@@ -525,9 +525,13 @@ def meta_token_present() -> bool:
 # --------------------------------------------------------------------------- logging redaction
 
 CALLBACK_PATH = "/api/meta-ads/connection/callback"
+# Query values that are secrets on any path: the Graph keys, client secret and proof (httpx lines), Connect's
+# code and state, the webhook verify token (hub.verify_token on Meta's GET /api/meta-ads/webhook) and the sig
+# of a Social Studio media link (/api/social-studio/media/...?exp=..&sig=.., a bearer link until it expires).
+# Short names only after a non-word character, so error_code= or config_sig= keep their values.
 SECRET_QUERY_RE = re.compile(
-    r"((?:input_token|access_token|client_secret|appsecret_proof|fb_exchange_token|revoke_token"
-    r"|(?<![A-Za-z0-9_])code|(?<![A-Za-z0-9_])state)=)[^&\s\"'#]*",
+    r"((?:input_token|access_token|client_secret|appsecret_proof|fb_exchange_token|revoke_token|verify_token"
+    r"|(?<![A-Za-z0-9_])code|(?<![A-Za-z0-9_])state|(?<![A-Za-z0-9_])sig)=)[^&\s\"'#]*",
     re.IGNORECASE,
 )
 _CALLBACK_QUERY_RE = re.compile(re.escape(CALLBACK_PATH) + r"\?[^\s\"']*")
@@ -559,7 +563,8 @@ class _SecretQueryRedactor(logging.Filter):
 
 
 class _AccessLogRedactor(logging.Filter):
-    """uvicorn.access: the Connect callback's query string (code, state) is never written."""
+    """uvicorn.access: the Connect callback's query string (code, state) is never written, nor any secret
+    query value on another path (SECRET_QUERY_RE: the webhook verify token, a media link's sig)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:

@@ -10,9 +10,9 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 | | |
 |---|---|
 | Source files read | 49 |
-| Places where a text with an Arabic side is written | 8128 |
-| …of which have their English beside them | 7968 |
-| Different English/Arabic pairs | 6051 |
+| Places where a text with an Arabic side is written | 8131 |
+| …of which have their English beside them | 7971 |
+| Different English/Arabic pairs | 6053 |
 | Arabic texts with no English beside them in the code | 119 (in 160 places) |
 | English texts written with more than one Arabic | 243 |
 

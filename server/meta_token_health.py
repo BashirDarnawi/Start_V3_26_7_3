@@ -94,8 +94,9 @@ EXPECTED_SCOPES = (
 )
 
 # The redaction lives in meta_connection (installed on import, before any Connect exchange): it hides
-# input_token, access_token, client_secret, appsecret_proof, fb_exchange_token, revoke_token, code and
-# state in httpx request lines, and the Connect callback's query string in uvicorn's access log.
+# input_token, access_token, client_secret, appsecret_proof, fb_exchange_token, revoke_token, verify_token,
+# code, state and sig in httpx request lines and uvicorn's access log, and the Connect callback's whole
+# query string in the access log.
 _SECRET_QUERY_RE = meta_connection.SECRET_QUERY_RE
 _redact_text = meta_connection.redact_text
 _SecretQueryRedactor = meta_connection._SecretQueryRedactor
