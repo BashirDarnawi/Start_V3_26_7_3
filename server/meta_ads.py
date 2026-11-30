@@ -370,8 +370,9 @@ def meta_token_source() -> str:
 
 def meta_connection_changed() -> None:
     """The one hook after Connect, Disconnect or an account-selection change: forget the cached
-    view, every Page token and funds reading taken with the old key, and (re)start the worker,
-    which returns early at boot when no key existed then. Never raises."""
+    view, every Page token and funds reading taken with the old key, and (re)start the workers,
+    this module's and the Social Studio scheduler, which both return early at boot when no key
+    existed then. Never raises."""
     try:
         meta_connection.invalidate()
         with _PAGE_TOKEN_LOCK:
@@ -383,6 +384,13 @@ def meta_connection_changed() -> None:
         start_meta_ads_worker()
     except Exception:
         print("[albayan] Meta worker could not be started after a connection change; it starts on the next boot.")
+    try:
+        # Imported lazily because social_studio imports this module.
+        from .systems.ads_studio import social_studio
+
+        social_studio.start_social_studio_worker_after_connect()
+    except Exception:
+        print("[albayan] Social Studio scheduler could not be started after a connection change; it starts on the next boot.")
 
 
 def _backoff_delay_seconds(seconds: Any) -> int:

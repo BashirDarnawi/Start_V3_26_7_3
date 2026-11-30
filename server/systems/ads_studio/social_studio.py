@@ -145,6 +145,7 @@ _PAGE_LINK_LOCK = threading.Lock()  # _page_link_guard: one Meta page is linked 
 _POST_QUOTA_LOCK = threading.Lock()  # _post_quota_guard: a post quota check and the write it allows
 _WORKER_STOP = threading.Event()
 _STOP_JOINED = False  # the stop function ran once since the last start
+_WORKER_WANTED = False  # the app's startup asked for the scheduler and shutdown has not begun (start_social_studio_worker_after_connect)
 _WORKER_THREAD: threading.Thread | None = None
 _WORKER_LOCK = threading.Lock()
 WORKER_INTERVAL_SECONDS = 20
@@ -1426,13 +1427,15 @@ def _publish_post_inner(post_id: str, *, actor_id: str = "", from_scheduler: boo
     errors: list[str] = []
     classes: list[str] = []  # errors[i]'s class
     _current_ids = {str(p) for p in (data.get("pageIds") or [])}
+    # Every page already live on Meta is in results before the first Meta call, ticked or not (an
+    # unticked one is marked removed). Each durable write below and the wrapper's crash write
+    # replace the stored list whole, so a live page the loop had not reached yet used to drop out
+    # of them, and the retry after a kill or an error posted to that page a second time.
     for _prev_id, _prev in previous.items():
-        if _prev_id not in _current_ids:
-            results.append({**_prev, "removed": True})  # unticked, but live on Meta: its id travels with every durable write
+        results.append({**_prev, "removed": _prev_id not in _current_ids})
     for page_id in [str(p) for p in (data.get("pageIds") or [])]:
         if page_id in previous:
-            results.append({**previous[page_id], "removed": False})
-            continue
+            continue  # live since an earlier attempt and already in results: never posted twice
         result = {"pageId": page_id, "metaPostId": "", "error": ""}
         page = ctx["get_entity"](PAGES_TYPE, page_id) if _SAFE_ID_RE.fullmatch(page_id) else None
         if client is None:
@@ -1643,8 +1646,9 @@ def _worker_loop(stop: threading.Event) -> None:
 
 
 def start_social_studio_worker() -> None:
-    global _STOP_JOINED
+    global _STOP_JOINED, _WORKER_WANTED
     _STOP_JOINED = False
+    _WORKER_WANTED = True  # remembered for a server booted without a Meta key: the first Connect starts it
     global _WORKER_THREAD, _WORKER_STOP
     if not _meta.load_meta_ads_config().configured:
         return
@@ -1661,9 +1665,23 @@ def start_social_studio_worker() -> None:
     print("[albayan] Social Studio scheduled publishing enabled.")
 
 
+def start_social_studio_worker_after_connect() -> None:
+    """meta_ads.meta_connection_changed() calls this after Connect, Disconnect or an account change.
+
+    The boot call returns early on a server started without a Meta key. Connect gives the server a
+    key at runtime, and nothing else would start the scheduler before the next restart: due posts
+    stayed ``scheduled``, reply retries and parked replies aged past their windows, and stuck claims
+    and page checks never ran. It starts only where the app's startup asked for the scheduler and
+    shutdown has not begun, so a test or a script that runs the hook never leaves a loop polling
+    the database. Idempotent like the boot call; with no key (Disconnect) it does nothing."""
+    if _WORKER_WANTED:
+        start_social_studio_worker()
+
+
 def stop_social_studio_worker() -> None:
-    global _WORKER_THREAD, _STOP_JOINED
+    global _WORKER_THREAD, _STOP_JOINED, _WORKER_WANTED
     with _WORKER_LOCK:
+        _WORKER_WANTED = False  # shutting down: a Connect landing now must not start a new generation
         thread = _WORKER_THREAD
         if _STOP_JOINED:
             return  # already stopped once; the second hook must not pay the join again
