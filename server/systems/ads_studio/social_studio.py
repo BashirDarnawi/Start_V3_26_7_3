@@ -1967,6 +1967,20 @@ def _skip_actions(value: Any) -> set[str]:
     return {str(kind) for kind in value if str(kind) in _REPLY_ACTIONS} if isinstance(value, list) else set()
 
 
+def _timed_out_patch(outcome: Any, data: dict[str, Any]) -> dict[str, Any]:
+    """``skipActions`` for the actions of this attempt whose send timed out, added to the row's own.
+
+    A timed-out send may have landed (meta_ads._request: the request left the building), so it is
+    never resent (_rule_for_resend) and a DM or public reply among them answers a once-per-person
+    rule (_person_replied_rule_ids). Before bug hunt b23 only a parked reply (_parked_patch) or the
+    stuck sweep wrote it: a plain timeout closed the row with no trace, and the person's next
+    comment got the same reply again. Empty when nothing timed out (a test's plain tuple too)."""
+    timed = set(getattr(outcome, "timed_out", ()) or ())
+    if not timed:
+        return {}
+    return {"skipActions": sorted(_skip_actions(data.get("skipActions")) | timed)}
+
+
 def _without_actions(rule: dict[str, Any], skip: set[str]) -> dict[str, Any]:
     changes: dict[str, Any] = {}
     if "dm" in skip:
@@ -2161,7 +2175,7 @@ def _execute_rule_actions(
         if getattr(error, "code", "") == "authorization":
             refused(getattr(error, "provider_code", ""))
         if getattr(error, "code", "") == "timeout":
-            timed_out.append(kind)  # the send may have landed: never resent (parking's skipActions)
+            timed_out.append(kind)  # the send may have landed: never resent (skipActions)
         if page_problem_reason(error):
             page_reasons.append(page_problem_reason(error))
         code = f" ({error.provider_code})" if getattr(error, "provider_code", "") else ""
@@ -2397,8 +2411,9 @@ def _retry_pending_replies(now: datetime, limit: int = 20) -> int:
                 patch = {"actions": _merge_actions(saved, actions), "error": "; ".join(errors)[:500], "attempts": attempts + 1,
                          "processing": False}
                 if flight:
-                    patch["inFlight"] = []  # the attempt finished: what landed is in actions (r8 #10)
+                    patch["inFlight"] = []  # the attempt finished: what landed is in actions, what may have is in skipActions (r8 #10)
                 patch.update(_outcome_patch(outcome))
+                patch.update(_timed_out_patch(outcome, data))  # a resend that timed out may have landed
                 if data.get("sentAt"):
                     patch.pop("sentAt", None)  # the person's first answer came in an earlier attempt (P4-02 latency)
                 if pending_since is not None:
@@ -2573,8 +2588,9 @@ def process_comment(
     log_data["processing"] = False
     patch: dict[str, Any] = {"actions": actions, "error": log_data["error"], "processing": False}
     patch.update(_outcome_patch(outcome))  # P4-02 sentAt, P4-05 skipped actions and their reason
+    patch.update(_timed_out_patch(outcome, log_data))  # a send that timed out may have landed
     if flight:
-        patch["inFlight"] = []  # the attempt finished: what landed is in actions (r8 #10)
+        patch["inFlight"] = []  # the attempt finished: what landed is in actions, what may have is in skipActions (r8 #10)
     log_data.update(patch)
     kept = _parked_patch(outcome, log_data, rule, datetime.now(timezone.utc))
     if kept:
@@ -2815,6 +2831,28 @@ def _set_page_health(
     return saved.get("data") or {**data, **patch}
 
 
+def _stamp_page_health_check(page_id: str, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """A check ran and proved nothing: stamp ``lastHealthCheckAt`` (and ``updatedAt``) only, the
+    stored health untouched. For a row from before P4-03 (only ``healthy: false``, reason unknown)
+    _set_page_health cannot keep the state, since it refuses an attention without a known reason;
+    writing ``ok`` instead would clear a refusal no read disproved (bug hunt b23). The stamp keeps
+    the page out of the next pass's due list. Returns the page data, or None for an unknown page."""
+    if not _SAFE_ID_RE.fullmatch(str(page_id or "")):
+        return None
+    ctx = _ctx()
+    entity = ctx["get_entity"](PAGES_TYPE, page_id)
+    if not entity or entity.get("deleted"):
+        return None
+    data = entity.get("data") or {}
+    moment = _iso_at(now) if now else _iso_now()
+    patch = {"lastHealthCheckAt": moment, "updatedAt": moment}
+    try:
+        saved = ctx["patch_entity"](PAGES_TYPE, page_id, patch, str(data.get("ownerId") or "") or "system")
+    except HTTPException:
+        return None
+    return saved.get("data") or {**data, **patch}
+
+
 def _page_health_after_meta(page: dict[str, Any], reason: str, *, succeeded: bool, failed_at: datetime | None = None) -> None:
     """After a reply or a publish on ``page``: a per-page refusal marks the page with its reason; a
     success clears a reason a reply can clear (never the staff-set or heuristic ones). A page dict
@@ -2933,7 +2971,12 @@ def check_page_health(page_entity: dict[str, Any], *, now: datetime | None = Non
     gates = capability_gates()
     if not _meta.load_meta_ads_config().configured:
         out["errorCode"] = "not_configured"
-        out["health"] = page_health_view(_set_page_health(page_id, *page_health_state(data), now=moment, touch=True) or data)
+        stored = page_health_state(data)
+        if stored == ("attention", ""):  # a row from before P4-03: the writer refuses it, so stamp only
+            kept = _stamp_page_health_check(page_id, now=moment)
+        else:
+            kept = _set_page_health(page_id, *stored, now=moment, touch=True)
+        out["health"] = page_health_view(kept or data)
         return out
     found: list[str] = []
     global_refusal = False
@@ -3021,15 +3064,22 @@ def check_page_health(page_entity: dict[str, Any], *, now: datetime | None = Non
     # made no Meta call (the channel's public replies are not "on"), failed, or was refused for
     # Albayan's own token proves nothing, and the page keeps its mark (lastHealthCheckAt is stamped
     # all the same, so the daily budget is unchanged).
+    cleared = False  # a read of this check proved the standing reason wrong
     if found:
         reason = found[0]
     elif state == "attention" and (current in REPLY_CLEARED_REASONS or not current) and verified_token and not global_refusal and not out["errorCode"]:
-        reason = ""  # the page token answered: the token, role and permissions are fine again
+        reason, cleared = "", True  # the page token answered: the token, role and permissions are fine again
     elif state == "attention" and current == "webhook_not_subscribed" and webhook_ok:
-        reason = ""  # the subscription is there again
+        reason, cleared = "", True  # the subscription is there again
     else:
         reason = current  # a staff-set or heuristic reason stays until its own clearing; so does an unverified one
-    saved = _set_page_health(page_id, "attention" if reason else "ok", reason, now=moment, touch=True)
+    if state == "attention" and not reason and not cleared:
+        # A row from before P4-03 (healthy: false, reason unknown) that nothing in this check
+        # disproved: it keeps its mark. Writing "ok" here turned it green with no Meta read at all
+        # (the gated default, a failed read: bug hunt b23).
+        saved = _stamp_page_health_check(page_id, now=moment)
+    else:
+        saved = _set_page_health(page_id, "attention" if reason else "ok", reason, now=moment, touch=True)
     out.update({"checked": True, "reason": reason, "health": page_health_view(saved or data)})
     return out
 
@@ -3058,7 +3108,8 @@ def run_page_health_pass(now: datetime | None = None, limit: int = PAGE_HEALTH_P
             print(f"[albayan] Social Studio page check failed ({type(error).__name__}).")
             continue
         out["checked"] += 1
-        out["attention"] += 1 if result.get("reason") else 0
+        # A row from before P4-03 keeps its mark with no known reason: it still needs attention.
+        out["attention"] += 1 if result.get("reason") or (result.get("health") or {}).get("state") == "attention" else 0
     return out
 
 
