@@ -42,7 +42,9 @@ task in Control Center.
 
 When a scheduled backup fails, the next try waits 15 minutes, then 30, 60 and
 so on, never longer than ALBAYAN_BACKUP_INTERVAL_HOURS; one success resets
-this. **Create encrypted backup now** never waits.
+this. **Create encrypted backup now** never waits. A scheduled backup that
+finds another backup still running is not a failure: no error, no alert, no
+wait. The running backup records its own result.
 
 ## 2. Private off-site backup copy
 

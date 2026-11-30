@@ -524,6 +524,23 @@ def _ad_payment_state(row: dict[str, Any]) -> str:
     return "paid"
 
 
+def _ad_needs_setup(row: dict[str, Any]) -> bool:
+    """No customer, no selling amount, or a Meta import nobody has finished.
+
+    The unfinished import is src/13-filters-helpers.js isMetaAdSetupPending, the Ads "Needs
+    setup" list. Old formats are set up: the legacy ``customer`` field names the customer (as
+    main.py and the client's migration read it), and a missing paymentStatus is the legacy
+    isPaid or the historical Paid default (_ad_payment_state), not missing payment setup.
+    The same snapshot already counts those ads as sales.
+    """
+    customer = str(row.get("customerId") or row.get("customer") or "").strip()
+    unfinished_import = (
+        str(row.get("metaImportState") or "").strip().lower() == "needs_completion"
+        or str(row.get("paymentStatus") or "").strip().lower() == "pending_setup"
+    )
+    return not customer or _safe_number(row.get("amountUSD")) <= 0 or unfinished_import
+
+
 def _ad_sale_usd(row: dict[str, Any]) -> float:
     """Status-aware sale value: a stopped ad sold what it spent, not its budget."""
     status = str(row.get("status") or "").strip().lower()
@@ -598,12 +615,7 @@ def _period_snapshot(period: str, conn: Any | None = None) -> dict[str, Any]:
     actual_spend = sum(_ad_actual_spend_usd(row) for row in ads)
     purchase_usd = sum(max(0.0, _safe_number(row.get("amountUSD"))) for row in purchases)
     purchase_cost_lyd = sum(max(0.0, _safe_number(row.get("totalLYD"))) for row in purchases)
-    setup_ads = [
-        row for row in ads
-        if not str(row.get("customerId") or "").strip()
-        or _safe_number(row.get("amountUSD")) <= 0
-        or not str(row.get("paymentStatus") or "").strip()
-    ]
+    setup_ads = [row for row in ads if _ad_needs_setup(row)]
     def _customer_outstanding(row: dict[str, Any]) -> float:
         amount = max(0.0, _safe_number(row.get("amountUSD") if row.get("amountUSD") is not None else row.get("amount")))
         ceiling = max(amount, max(0.0, _safe_number(row.get("debtAmountUSD"))))  # after delivery, amountUSD is the cash collected
@@ -1242,13 +1254,17 @@ def _backup_worker() -> None:
                 if due:
                     try:
                         create_encrypted_backup()
+                    except BackupAlreadyRunning:
+                        # Busy, not failed: no lastBackupError (the Control Center showed it in red), no
+                        # critical alert, no backoff. The dump holding the lease records its own result;
+                        # a lease that never ends still shows as the "overdue" setup task.
+                        print("[albayan] Scheduled backup skipped: another backup is still running")
                     except Exception as exc:
                         with _state_lock:
                             _status["lastBackupError"] = safe_exception_text(exc, 500)
-                            if not isinstance(exc, BackupAlreadyRunning):  # busy is not failed
-                                failures = int(_status.get("backupFailureCount") or 0) + 1
-                                _status["backupFailureCount"] = failures
-                                _status["nextBackupAttemptAt"] = now_ms() + min(interval_ms, _BACKUP_RETRY_BASE_MS * 2 ** min(failures - 1, 20))
+                            failures = int(_status.get("backupFailureCount") or 0) + 1
+                            _status["backupFailureCount"] = failures
+                            _status["nextBackupAttemptAt"] = now_ms() + min(interval_ms, _BACKUP_RETRY_BASE_MS * 2 ** min(failures - 1, 20))
                         _send_alert("backup_failed", "critical", "Albayan encrypted backup failed", {"error": safe_exception_text(exc, 300)})
             metrics = get_metrics()
             minimum_requests = _alert_minimum_requests(metrics)
@@ -1433,6 +1449,17 @@ def create_operations_router(
                 raise HTTPException(status_code=409, detail="Resolve the closing blockers or provide a clear forceReason (at least 10 characters)")
             now = now_ms()
             history = list(existing.get("history") or []) if isinstance(existing, dict) else []
+            # A month closed before round 9 holds its figures only at the record's top level (its "closed"
+            # entry has none) and the unlock kept them there: this close would replace them, so they move
+            # into that entry first. A current record's last close already has its own; nothing changes.
+            previous = existing.get("snapshot") if isinstance(existing, dict) else None
+            if isinstance(previous, dict):
+                for index in range(len(history) - 1, -1, -1):
+                    entry = history[index]
+                    if isinstance(entry, dict) and entry.get("action") == "closed":
+                        if not isinstance(entry.get("snapshot"), dict):
+                            history[index] = {**entry, "snapshot": previous}
+                        break
             history.append({"action": "closed", "at": now, "by": str(user.get("id") or ""), "reason": force_reason,
                             "snapshot": snapshot})  # each close keeps its own numbers; a re-close never erases them
             saved = _save_close_record(period, {

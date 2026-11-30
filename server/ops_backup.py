@@ -17,6 +17,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -103,24 +104,43 @@ def _write_metadata(path: Path, result: dict[str, object]) -> None:
     )
 
 
-def _prune(output_dir: Path, retention_days: int, now: datetime) -> list[str]:
+def _prune(output_dir: Path, retention_days: int, now: datetime) -> tuple[list[str], list[str]]:
+    """Delete backups older than the retention, and partial dumps a failed run left behind.
+
+    Housekeeping after the new backup is verified, one file at a time, like
+    operations._cleanup_old_backups: a file another run removed first is
+    skipped, and one this run cannot delete is reported while the rest are
+    still pruned. Returns (removed names, problems).
+    """
     if retention_days <= 0:
-        return []
-    cutoff = now - timedelta(days=retention_days)
+        return [], []
+    try:
+        cutoff = now - timedelta(days=retention_days)
+    except OverflowError:  # a retention longer than the calendar: nothing is old enough
+        return [], []
     removed: list[str] = []
-    for backup in list(output_dir.glob("albayan-*.dump")) + list(output_dir.glob("albayan-*.sqlite3")):
-        modified = datetime.fromtimestamp(backup.stat().st_mtime, tz=timezone.utc)
+    problems: list[str] = []
+    for backup in [*output_dir.glob("albayan-*.dump"), *output_dir.glob("albayan-*.sqlite3"), *output_dir.glob("albayan-*.partial")]:
+        try:
+            if not backup.is_file():
+                continue
+            modified = datetime.fromtimestamp(backup.stat().st_mtime, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            continue  # gone since the listing (another run pruned it first)
         if modified >= cutoff:
             continue
-        for candidate in (
-            backup,
-            backup.with_suffix(backup.suffix + ".sha256"),
-            backup.with_suffix(backup.suffix + ".json"),
-        ):
-            if candidate.exists():
-                candidate.unlink()
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError as exc:
+            problems.append(f"{backup.name}: {exc.strerror or exc}")
+            continue  # its checksum and metadata keep describing it
+        for sidecar in (backup.with_suffix(backup.suffix + ".sha256"), backup.with_suffix(backup.suffix + ".json")):
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError as exc:
+                problems.append(f"{sidecar.name}: {exc.strerror or exc}")
         removed.append(backup.name)
-    return removed
+    return removed, problems
 
 
 def create_backup(output_dir: Path, retention_days: int = 30) -> dict[str, object]:
@@ -138,30 +158,42 @@ def create_backup(output_dir: Path, retention_days: int = 30) -> dict[str, objec
         if not source.is_file():
             raise RuntimeError(f"SQLite database was not found: {source}")
         final = output_dir / f"albayan-{stamp}.sqlite3"
-        partial = final.with_suffix(final.suffix + ".partial")
-        with closing(sqlite3.connect(str(source))) as source_conn:
-            with closing(sqlite3.connect(str(partial))) as target_conn:
-                source_conn.backup(target_conn)
     elif backend == "postgresql":
         final = output_dir / f"albayan-{stamp}.dump"
-        partial = final.with_suffix(final.suffix + ".partial")
-        command, env = _postgres_args("pg_dump", url)
-        command.extend(["--format", "custom", "--compress", "6", "--no-owner", "--no-acl", "--file", str(partial)])
-        _run(command, env)
     else:
         raise RuntimeError(f"Unsupported database backend: {backend}")
+    partial = final.with_suffix(final.suffix + ".partial")
+
+    try:
+        if backend == "sqlite":
+            with closing(sqlite3.connect(str(source))) as source_conn:
+                with closing(sqlite3.connect(str(partial))) as target_conn:
+                    source_conn.backup(target_conn)
+        else:
+            command, env = _postgres_args("pg_dump", url)
+            command.extend(["--format", "custom", "--compress", "6", "--no-owner", "--no-acl", "--file", str(partial)])
+            _run(command, env)
+    except Exception:
+        partial.unlink(missing_ok=True)  # a failed dump leaves no half-written file piling up on the backup volume
+        raise
 
     try:
         partial.replace(final)
         result = verify_backup(final)
         result.update({"created_at": now.isoformat(), "retention_days": retention_days})
         _write_metadata(final, result)
-        result["pruned"] = _prune(output_dir, retention_days, now)
-        return result
     except Exception:
-        partial.unlink(missing_ok=True)
-        final.unlink(missing_ok=True)
+        # An unverifiable dump, or one whose checksum could not be written, is discarded whole:
+        # no .sha256/.json left describing a file that is gone.
+        for leftover in (partial, final, final.with_suffix(final.suffix + ".sha256"), final.with_suffix(final.suffix + ".json")):
+            leftover.unlink(missing_ok=True)
         raise
+    # Housekeeping only once the new backup is safe: an old file that cannot be removed is reported,
+    # never a reason to delete the backup this run just verified (it used to be, every night).
+    result["pruned"], problems = _prune(output_dir, retention_days, now)
+    if problems:
+        result["prune_errors"] = problems
+    return result
 
 
 def main() -> int:
@@ -179,6 +211,11 @@ def main() -> int:
         else verify_backup(args.path)
     )
     print(json.dumps(result, indent=2, ensure_ascii=True))
+    if result.get("prune_errors"):
+        # The backup is saved and verified; the non-zero exit lets the nightly scheduler report the
+        # old files it could not remove before they fill the volume.
+        print("Backup saved and verified, but some old backups could not be removed (see prune_errors).", file=sys.stderr)
+        return 1
     return 0
 
 

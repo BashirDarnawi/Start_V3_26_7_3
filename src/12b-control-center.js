@@ -126,7 +126,9 @@ function getControlCenterFacts() {
   const receipts = getVisibleRecords(state.receipts || []);
   const setupAds = ads.filter(ad => {
     if (typeof isMetaAdSetupPending === 'function' && isMetaAdSetupPending(ad)) return true;
-    return !String(ad.customerId || '').trim() || Number(ad.amountUSD || 0) <= 0 || !String(ad.paymentStatus || '').trim();
+    // The month close's rule (operations.py _ad_needs_setup): the old "customer" field names the customer, and a
+    // missing paymentStatus is the legacy isPaid or the historical Paid default (getAdPaymentState), not setup work.
+    return !String(ad.customerId || ad.customer || '').trim() || Number(ad.amountUSD || 0) <= 0;
   });
   const unpaidReceipts = receipts.filter(receipt => {
     if (String(receipt.receiptType || '').toUpperCase() === 'TRANSFER_IN') return false;

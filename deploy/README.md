@@ -149,6 +149,12 @@ unencrypted dump, verifies it and deletes dumps older than the retention:
 python -m server.ops_backup backup --output-dir /secure/albayan-backups --retention-days 30
 ```
 
+Deleting old dumps comes last and never costs the new one. If an old dump cannot
+be deleted, the new dump is kept, the printed result lists the problem under
+`prune_errors`, and the command exits with 1 so the scheduler reports it. A
+failed dump leaves no `.partial` file behind; `.partial` files from earlier runs
+are deleted with the old dumps.
+
 Run it every night from the Libyan Spider/Jelastic scheduler. Store the backup
 directory outside the application container (mounted storage or encrypted
 off-site storage), because a container replacement can erase local files.

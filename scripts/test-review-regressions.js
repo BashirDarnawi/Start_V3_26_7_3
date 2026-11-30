@@ -818,6 +818,21 @@ async function main() {
     assert.deepEqual(facts.unpaidReceipts.map(receipt => receipt.id), ['owed', 'zero']);
     assert.equal(facts.attentionCount, 2);
   });
+  // Bug hunt (b19): an ad saved before paymentStatus existed (the legacy isPaid, or neither) or with the old
+  // "customer" field was counted as "needs setup", like the month close on the server (operations.py _ad_needs_setup).
+  await test('Control Center: old-format ads are not "ads need setup"; an unfinished Meta import, no customer or no amount still are', async () => {
+    const { sandbox, state } = controlCenterFixture();
+    state.ads = [
+      { id: 'legacy_customer', customer: 'c1', page: 'p1', amountUSD: 12.34, status: 'Completed', spentUSD: 12.34 },
+      { id: 'legacy_paid', customerId: 'c1', amountUSD: 100, isPaid: true, status: 'Completed' },
+      { id: 'legacy_unpaid', customerId: 'c1', amountUSD: 40, isPaid: false, status: 'Completed' },
+      { id: 'meta_draft', paymentStatus: 'pending_setup', metaImportState: 'needs_completion', amountUSD: 0, status: 'Active' },
+      { id: 'no_customer', amountUSD: 30, paymentStatus: 'paid', status: 'Active' },
+      { id: 'no_amount', customerId: 'c1', amountUSD: 0, paymentStatus: 'paid', status: 'Active' },
+      { id: 'set_up', customerId: 'c1', amountUSD: 20, paymentStatus: 'paid', status: 'Active' }
+    ];
+    assert.deepEqual(sandbox.getControlCenterFacts().setupAds.map(ad => ad.id), ['meta_draft', 'no_customer', 'no_amount']);
+  });
   await test('Control Center: a failing off-site copy, the rolling error rate and every closed month are shown (n=5, 11, 16, 13)', async () => {
     const { sandbox, state, run } = controlCenterFixture();
     state.serverMode = true;
