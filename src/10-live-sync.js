@@ -10,6 +10,7 @@ const _serverLiveSync = {
   startedForUserId: null,
   // Signature of the last delivery-role payload, so identical polls don't
   // force a full re-render every 3s (which snapped dropdowns shut on phones).
+  // Every other install of these lists clears it, or the poll keeps that install for good.
   lastDeliverySig: null,
   deliveryMarks: null,  // { sig, at }: the driver's watermarks (and epochs) at the last complete replace
   // Highest _lastModified seen in a real server response; seeds the delta cursor.
@@ -555,8 +556,8 @@ async function serverLiveSyncOnce() {
   // This guarantees removals (unassigned items) disappear without needing manual refresh.
   if (roleLower === 'delivery') {
     // A full download every ~6 s wasted a phone's data: a tiny watermark read gates it. Replace when the
-    // marks moved, none are recorded (first poll, Refresh, new session/poller/access), the read failed,
-    // or after 60 s (an unassignment or delete lowers no maximum).
+    // marks moved, none are recorded (first poll, Refresh, full load, new session/poller/access), the
+    // read failed, or after 60 s (an unassignment or delete lowers no maximum).
     let marks = null;
     try { marks = await apiGetSyncWatermarks(); } catch (_) {}
     if (_syncAborted()) return { ok: false, skipped: true };

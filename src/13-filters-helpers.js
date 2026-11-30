@@ -4034,11 +4034,16 @@ async function refreshAdsAfterReceiptServerCascade(receipt, { allowPaidLocalFall
     const adsCursorBefore = getServerCollectionCursor('ads');
     const refreshedAds = await apiLoadCollectionAll('ads', { forceRefresh: true });
     if (!Array.isArray(refreshedAds)) throw new Error('Ads refresh returned an invalid response');
+    // Old-format ads read as on every other load (docs/DATA_COMPATIBILITY.md), or the same customer
+    // shows other money and statuses until a full reload. Local only, nothing is written back.
+    normalizeLegacyCollectionRecords('ads', refreshedAds);
     state.ads = refreshedAds;
     // Polls kept running during this paged read: re-read every ad changed
     // since it began, and drop a poll in flight that could raise it again.
     _serverLiveSync.collectionCursors.ads = Math.min(getServerCollectionCursor('ads'), adsCursorBefore);
     _serverLiveSync.pollerEpoch++;
+    // A driver's poll skips a download equal to the payload it installed last: these ads replaced it.
+    _serverLiveSync.lastDeliverySig = null;
     markCollectionDirty('ads');
     return { consistent: true, source: 'server', updated: refreshedAds.length };
   } catch (refreshError) {

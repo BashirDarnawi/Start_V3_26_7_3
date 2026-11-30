@@ -11953,6 +11953,9 @@ async function serverLoadAllData() {
       if (!Array.isArray(state[c])) state[c] = [];
     }
   }
+  // A driver's poll skips a download equal to the payload it installed last, and these lists replaced
+  // it: its next poll replaces them, or a job unassigned meanwhile (manual Sync) stays listed for good.
+  _serverLiveSync.lastDeliverySig = _serverLiveSync.deliveryMarks = null;
 
   deriveDefaultExchangeRateFromHistory();
 
@@ -12662,6 +12665,7 @@ const _serverLiveSync = {
   startedForUserId: null,
   // Signature of the last delivery-role payload, so identical polls don't
   // force a full re-render every 3s (which snapped dropdowns shut on phones).
+  // Every other install of these lists clears it, or the poll keeps that install for good.
   lastDeliverySig: null,
   deliveryMarks: null,  // { sig, at }: the driver's watermarks (and epochs) at the last complete replace
   // Highest _lastModified seen in a real server response; seeds the delta cursor.
@@ -13207,8 +13211,8 @@ async function serverLiveSyncOnce() {
   // This guarantees removals (unassigned items) disappear without needing manual refresh.
   if (roleLower === 'delivery') {
     // A full download every ~6 s wasted a phone's data: a tiny watermark read gates it. Replace when the
-    // marks moved, none are recorded (first poll, Refresh, new session/poller/access), the read failed,
-    // or after 60 s (an unassignment or delete lowers no maximum).
+    // marks moved, none are recorded (first poll, Refresh, full load, new session/poller/access), the
+    // read failed, or after 60 s (an unassignment or delete lowers no maximum).
     let marks = null;
     try { marks = await apiGetSyncWatermarks(); } catch (_) {}
     if (_syncAborted()) return { ok: false, skipped: true };
@@ -20690,8 +20694,20 @@ async function refreshDeliveryDashboard() {
       apiLoadCollectionAll('customers')
     ]);
 
-    if (Array.isArray(receipts)) state.receipts = receipts;
-    if (Array.isArray(customers)) state.customers = customers;
+    // Old shapes read as on every other load (docs/DATA_COMPATIBILITY.md): a raw customer {phone} lost
+    // its Call link, an 'IN-PROGRESS' job its Mark delivered button. Local only, nothing is written back.
+    if (Array.isArray(receipts)) {
+      normalizeLegacyCollectionRecords('receipts', receipts);
+      state.receipts = receipts;
+    }
+    if (Array.isArray(customers)) {
+      normalizeLegacyCollectionRecords('customers', customers);
+      state.customers = customers;
+    }
+    // The poll skips a download equal to the payload it installed last, and these lists replaced it:
+    // forget it, and any marks a poll recorded during these reads, or a job unassigned or deleted right
+    // after this Refresh stays on the list for good.
+    _serverLiveSync.lastDeliverySig = _serverLiveSync.deliveryMarks = null;
 
     markCollectionDirty('receipts');
     markCollectionDirty('customers');
@@ -28494,11 +28510,16 @@ async function refreshAdsAfterReceiptServerCascade(receipt, { allowPaidLocalFall
     const adsCursorBefore = getServerCollectionCursor('ads');
     const refreshedAds = await apiLoadCollectionAll('ads', { forceRefresh: true });
     if (!Array.isArray(refreshedAds)) throw new Error('Ads refresh returned an invalid response');
+    // Old-format ads read as on every other load (docs/DATA_COMPATIBILITY.md), or the same customer
+    // shows other money and statuses until a full reload. Local only, nothing is written back.
+    normalizeLegacyCollectionRecords('ads', refreshedAds);
     state.ads = refreshedAds;
     // Polls kept running during this paged read: re-read every ad changed
     // since it began, and drop a poll in flight that could raise it again.
     _serverLiveSync.collectionCursors.ads = Math.min(getServerCollectionCursor('ads'), adsCursorBefore);
     _serverLiveSync.pollerEpoch++;
+    // A driver's poll skips a download equal to the payload it installed last: these ads replaced it.
+    _serverLiveSync.lastDeliverySig = null;
     markCollectionDirty('ads');
     return { consistent: true, source: 'server', updated: refreshedAds.length };
   } catch (refreshError) {

@@ -2625,6 +2625,9 @@ async function serverLoadAllData() {
       if (!Array.isArray(state[c])) state[c] = [];
     }
   }
+  // A driver's poll skips a download equal to the payload it installed last, and these lists replaced
+  // it: its next poll replaces them, or a job unassigned meanwhile (manual Sync) stays listed for good.
+  _serverLiveSync.lastDeliverySig = _serverLiveSync.deliveryMarks = null;
 
   deriveDefaultExchangeRateFromHistory();
 

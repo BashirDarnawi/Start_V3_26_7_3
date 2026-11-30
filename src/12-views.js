@@ -5007,8 +5007,20 @@ async function refreshDeliveryDashboard() {
       apiLoadCollectionAll('customers')
     ]);
 
-    if (Array.isArray(receipts)) state.receipts = receipts;
-    if (Array.isArray(customers)) state.customers = customers;
+    // Old shapes read as on every other load (docs/DATA_COMPATIBILITY.md): a raw customer {phone} lost
+    // its Call link, an 'IN-PROGRESS' job its Mark delivered button. Local only, nothing is written back.
+    if (Array.isArray(receipts)) {
+      normalizeLegacyCollectionRecords('receipts', receipts);
+      state.receipts = receipts;
+    }
+    if (Array.isArray(customers)) {
+      normalizeLegacyCollectionRecords('customers', customers);
+      state.customers = customers;
+    }
+    // The poll skips a download equal to the payload it installed last, and these lists replaced it:
+    // forget it, and any marks a poll recorded during these reads, or a job unassigned or deleted right
+    // after this Refresh stays on the list for good.
+    _serverLiveSync.lastDeliverySig = _serverLiveSync.deliveryMarks = null;
 
     markCollectionDirty('receipts');
     markCollectionDirty('customers');
