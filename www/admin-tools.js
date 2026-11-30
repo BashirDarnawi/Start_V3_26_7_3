@@ -2282,6 +2282,11 @@ function stopAllPageMerges() {
   if (button) button.textContent = state.language === 'ar' ? 'جارٍ الإيقاف…' : 'Stopping…';
 }
 
+// Both pages have owners and they share none: two customers' pages that only share a name.
+function _pageOwnersDiffer(keepOwners, loseOwners) {
+  return keepOwners.length > 0 && loseOwners.length > 0 && !loseOwners.some(id => keepOwners.includes(id));
+}
+
 // Every (Meta page <- hand-made page) move that is currently possible, flattened
 // out of the groups so a group holding three hand-made rows contributes three.
 function buildAllPageMergeJobs() {
@@ -2293,9 +2298,19 @@ function buildAllPageMergeJobs() {
   jobs.differentOwners = 0;
   for (const group of findPageMergeGroups()) {
     const keepOwners = getPageCustomerIds(group.keepPage).map(String);
+    // An imported Meta page usually starts with no owner, and each merge copies the hand-made
+    // page's owner onto it. Checking only the Meta page would pass customer A's page AND
+    // customer B's page, and the run would then fold B's page into a page that had just become
+    // A's. With no owner on the Meta page, compare against every other owned hand-made page in
+    // the group instead: one that shares no owner with any of them is left to the one-by-one
+    // dialog, and so is its counterpart, since picking which customer gets the Meta page by
+    // list order would be a guess.
+    const groupOwnerSets = keepOwners.length
+      ? [keepOwners]
+      : group.manualPages.map(page => getPageCustomerIds(page).map(String)).filter(ids => ids.length);
     for (const losePage of group.manualPages) {
       const loseOwners = getPageCustomerIds(losePage).map(String);
-      if (keepOwners.length && loseOwners.length && !loseOwners.some(id => keepOwners.includes(id))) {
+      if (groupOwnerSets.some(owners => _pageOwnersDiffer(owners, loseOwners))) {
         jobs.differentOwners += 1;
         continue;
       }
@@ -2423,12 +2438,26 @@ async function runAllPageMerges() {
     if (!closedPeriods) {
       problems.push(isAr ? 'تعذّر التحقق من الأشهر المغلقة، فلم يُدمج شيء. أعد المحاولة.' : 'Could not check which months are closed, so nothing was merged. Try again.');
     }
-    for (const job of closedPeriods ? jobs : []) {
+    // The position in the run, not the success count: after a failed page the next one must
+    // not repeat its number.
+    for (const [index, job] of (closedPeriods ? jobs : []).entries()) {
       if (_mergeAllStopRequested) break;
       if (progress) {
         progress.textContent = isAr
-          ? `جارٍ الدمج ${done + 1} من ${jobs.length}: ${job.name}`
-          : `Merging ${done + 1} of ${jobs.length}: ${job.name}`;
+          ? `جارٍ الدمج ${index + 1} من ${jobs.length}: ${job.name}`
+          : `Merging ${index + 1} of ${jobs.length}: ${job.name}`;
+      }
+      // The owners can change after the jobs were built (an earlier job copied an owner onto
+      // the Meta page, or live sync brought another admin's edit). Check the rule again on the
+      // live pages, right before this page's writes.
+      const livePages = getVisibleRecords(state.pages);
+      const liveKeep = livePages.find(page => String(page.id) === job.keepId);
+      const liveLose = livePages.find(page => String(page.id) === job.loseId);
+      if (liveKeep && liveLose && _pageOwnersDiffer(getPageCustomerIds(liveKeep).map(String), getPageCustomerIds(liveLose).map(String))) {
+        problems.push(isAr
+          ? `«${job.name}»: هذه الصفحة الآن لعميل مختلف عن صفحة Meta «${String(liveKeep.name || '')}»، فلم تُدمج هنا. ادمجها وحدها بعد التأكد من المالك.`
+          : `"${job.name}": this page now belongs to a different customer than the Meta page "${String(liveKeep.name || '')}", so it was not merged here. Merge it on its own after checking the owner.`);
+        continue;
       }
       let result;
       try {

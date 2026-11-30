@@ -38264,13 +38264,33 @@ function selectCustomerDuplicateGroup(groupIndex) {
   if (setCustomerMergePairFromGroup(groupIndex)) renderModal();
 }
 
+// The open dialog's group, found by who is in it, not by its old position. Live sync can remove
+// or reorder an earlier group while the dialog is open (another admin merges or deletes a
+// customer, or edits a phone), and groups[oldIndex] is then another group or none. A customer
+// is in at most one group, so the group holding the kept (or else the archived) record is the
+// one on screen. The stored index is only the fallback when both left every group.
+function resolveCustomerMergeGroupIndex(groups) {
+  const holding = id => (id ? groups.findIndex(group => group.customers.some(customer => String(customer.id) === id)) : -1);
+  const byKeep = holding(String(state.modalData?.keepCustomerId || ''));
+  if (byKeep >= 0) return byKeep;
+  const byDuplicate = holding(String(state.modalData?.duplicateCustomerId || ''));
+  if (byDuplicate >= 0) return byDuplicate;
+  return Math.max(0, Math.min(Number(state.modalData?.duplicateGroupIndex) || 0, Math.max(0, groups.length - 1)));
+}
+
+// A choice that cannot be applied re-draws the dialog, so the selects never show a pair that
+// state.modalData (what Merge sends) does not hold.
 function selectCustomerMergeKeep(customerId) {
   if (!isCurrentUserAdmin() || state.activeModal !== 'customer-merge') return;
   const groups = findDuplicateCustomerGroups(state.customers);
-  const group = groups[Number(state.modalData?.duplicateGroupIndex) || 0];
-  if (!group) return;
+  const groupIndex = resolveCustomerMergeGroupIndex(groups);
+  const group = groups[groupIndex];
   const keepId = String(customerId || '');
-  if (!group.customers.some(customer => String(customer.id) === keepId)) return;
+  if (!group || !group.customers.some(customer => String(customer.id) === keepId)) {
+    renderModal();
+    return;
+  }
+  state.modalData.duplicateGroupIndex = groupIndex;
   state.modalData.keepCustomerId = keepId;
   state.modalData.duplicateCustomerId = pickCustomerMergeDuplicate(group, keepId, state.modalData?.duplicateCustomerId);
   state.modalData.idempotencyKey = Security.generateSecureId('customer-merge');
@@ -38280,9 +38300,14 @@ function selectCustomerMergeKeep(customerId) {
 function selectCustomerMergeDuplicate(customerId) {
   if (!isCurrentUserAdmin() || state.activeModal !== 'customer-merge') return;
   const groups = findDuplicateCustomerGroups(state.customers);
-  const group = groups[Number(state.modalData?.duplicateGroupIndex) || 0];
+  const groupIndex = resolveCustomerMergeGroupIndex(groups);
+  const group = groups[groupIndex];
   const duplicateId = String(customerId || '');
-  if (!group || duplicateId === String(state.modalData?.keepCustomerId || '') || !group.customers.some(customer => String(customer.id) === duplicateId)) return;
+  if (!group || duplicateId === String(state.modalData?.keepCustomerId || '') || !group.customers.some(customer => String(customer.id) === duplicateId)) {
+    renderModal();
+    return;
+  }
+  state.modalData.duplicateGroupIndex = groupIndex;
   state.modalData.duplicateCustomerId = duplicateId;
   state.modalData.idempotencyKey = Security.generateSecureId('customer-merge');
   renderModal();
@@ -38502,15 +38527,14 @@ function renderModal() {
     case 'customer-merge': {
       const isArMerge = state.language === 'ar';
       const duplicateGroups = findDuplicateCustomerGroups(state.customers);
-      const selectedGroupIndex = Math.max(0, Math.min(
-        Number(state.modalData?.duplicateGroupIndex) || 0,
-        Math.max(0, duplicateGroups.length - 1)
-      ));
+      const selectedGroupIndex = resolveCustomerMergeGroupIndex(duplicateGroups);
       const selectedGroup = duplicateGroups[selectedGroupIndex];
       if (!isCurrentUserAdmin() || !selectedGroup) {
         modalContent = `<h2 id="customer-merge-title" tabindex="-1" class="text-center py-8 text-slate-500">${isArMerge ? 'لا توجد مجموعة تكرار متاحة.' : 'No duplicate group is available.'}</h2>`;
         break;
       }
+      // Written back, so the select handlers and the group list agree with what is drawn.
+      state.modalData.duplicateGroupIndex = selectedGroupIndex;
       const groupCustomers = selectedGroup.customers;
       const recommendedKeep = getRecommendedCustomerToKeep(groupCustomers);
       let keepCustomerId = String(state.modalData?.keepCustomerId || recommendedKeep?.id || '');
@@ -38518,6 +38542,10 @@ function renderModal() {
         keepCustomerId = String(recommendedKeep?.id || groupCustomers[0]?.id || '');
       }
       const duplicateCustomerId = pickCustomerMergeDuplicate(selectedGroup, keepCustomerId, state.modalData?.duplicateCustomerId);
+      // A pair the dialog had to pick again (its group changed underneath it) is a new request.
+      if (String(state.modalData.keepCustomerId || '') !== keepCustomerId || String(state.modalData.duplicateCustomerId || '') !== duplicateCustomerId) {
+        state.modalData.idempotencyKey = Security.generateSecureId('customer-merge');
+      }
       state.modalData.keepCustomerId = keepCustomerId;
       state.modalData.duplicateCustomerId = duplicateCustomerId;
       const keepCustomer = groupCustomers.find(customer => String(customer.id) === keepCustomerId);
@@ -41376,6 +41404,15 @@ async function handleModalSubmit() {
       }
       const keepCustomerId = String(state.modalData?.keepCustomerId || '');
       const duplicateCustomerId = String(state.modalData?.duplicateCustomerId || '');
+      // Merge sends state.modalData's pair. If the selects show another pair, the admin reviewed
+      // records that would not be merged: re-draw (which also clears the confirmation) instead.
+      const shownKeepId = String(document.getElementById('customer-merge-keep')?.value || '');
+      const shownDuplicateId = String(document.getElementById('customer-merge-duplicate')?.value || '');
+      if ((shownKeepId && shownKeepId !== keepCustomerId) || (shownDuplicateId && shownDuplicateId !== duplicateCustomerId)) {
+        renderModal();
+        showNotification(isArMerge ? 'راجع الاختيار' : 'Check the choice', isArMerge ? 'تغيّر السجلان المعروضان. راجع السجلين مرة أخرى ثم ادمج.' : 'The records on screen changed. Check both records again, then merge.', 'warning');
+        return;
+      }
       const keepCustomer = state.customers.find(customer => customer && !customer._deleted && String(customer.id) === keepCustomerId);
       const duplicateCustomer = state.customers.find(customer => customer && !customer._deleted && String(customer.id) === duplicateCustomerId);
       if (!keepCustomer || !duplicateCustomer || keepCustomerId === duplicateCustomerId) {
