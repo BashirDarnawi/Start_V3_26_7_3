@@ -731,9 +731,10 @@ function renderModal() {
                       // A Meta-linked ad's budget is Meta's real planned total (read-only), so the
                       // customer's debt never drifts from what Meta runs.
                       const metaBudgetRaw = metaAdAutoBudgetUSD(adData);
-                      // ...EXCEPT below money already reserved on this ad's receipts: locked lower, the
-                      // funding<=budget guard refused EVERY save. Stay manual and say why.
-                      const committedUSD = getAdCommittedFundingTotalUSD(adData);
+                      // ...EXCEPT below money already reserved on this ad's receipts (company money too, as the
+                      // server's guard counts it): locked lower, the funding<=budget guard refused EVERY save.
+                      // Stay manual and say why.
+                      const committedUSD = getAdCommittedFundingTotalUSD(adData) + getAdCompanyCoveredUSD(adData);
                       const metaBudgetBlocked = metaBudgetRaw > 0 && committedUSD > metaBudgetRaw + 0.005;
                       const metaBudget = metaBudgetBlocked ? 0 : metaBudgetRaw;
                       const budgetValue = metaBudget > 0
@@ -3738,9 +3739,12 @@ async function handleModalSubmit() {
       
       // Receipt funding can cover some/all of the budget, but can never redefine
       // or exceed it. Any unfunded remainder is customer debt until payment.
+      // Company money already on the ad funds the budget too (the server counts
+      // it); a legacy budget under it still saves while no customer funding is added.
       if (isUnpaidDriver) {
-        const fundedTotal = dueAmountToUseUSD + mergedTotal;
-        if (fundedTotal > amountUSD + 0.005) {
+        const customerFundedUSD = dueAmountToUseUSD + mergedTotal;
+        const fundedTotal = customerFundedUSD + (isEdit ? getAdCompanyCoveredUSD(state.modalData) : 0);
+        if (customerFundedUSD > 0.005 && fundedTotal > amountUSD + 0.005) {
           showNotification(
             isArSubAd ? 'تنبيه' : 'Validation',
             isArSubAd

@@ -182,6 +182,8 @@ from .financial_core import (
     _financial_refund_lyd_fields,
     _financial_rowless_driver_gap,
     _financial_rows_from_allocation_map,
+    _financial_shop_debt_link,
+    _financial_unfunded_spend_is_debt,
     _financial_usd,
 )
 from .entity_projection import (
@@ -7605,23 +7607,26 @@ def _financial_derive_ad(
             # An unrelated edit from an older client may omit the new transient
             # input. Preserve the already-saved independent budget instead of
             # collapsing it back to the allocation total. A legacy broken $0
-            # row can still be repaired by supplying allocation rows.
+            # row is repaired from its funding, company money included.
             existing_budget_minor = _financial_minor(
                 existing.get("amountUSD"), "existing driver ad budget"
             )
             amount_minor = (
-                existing_budget_minor if existing_budget_minor > 0 else allocated_minor
+                existing_budget_minor if existing_budget_minor > 0 else allocated_minor + company_minor
             )
         else:
-            # Backward compatibility for allocation-only create requests made
-            # by clients predating driverBudgetUSD.
-            amount_minor = allocated_minor
+            # Backward compatibility for allocation-only requests made by
+            # clients predating driverBudgetUSD: the budget is the funding.
+            amount_minor = allocated_minor + company_minor
         if amount_minor <= 0:
             raise HTTPException(
                 status_code=400,
                 detail="driverBudgetUSD must be greater than zero",
             )
-        if allocated_minor > amount_minor:
+        # Company money on the ad funds this budget too (else a covered ad's delivery could not settle: 409).
+        # A budget lowered under it keeps its own refusal; one already under it takes no customer rows.
+        assert_budget_keeps_company_funds(existing, amount_minor, company_minor)
+        if allocated_minor > max(amount_minor - company_minor, 0):
             raise HTTPException(
                 status_code=400,
                 detail="Driver ad allocations cannot exceed the ad budget",
@@ -7686,7 +7691,7 @@ def _financial_derive_ad(
         and _financial_ad_payment_status(existing) == "not_paid"
         and str(existing.get("collectionMethod") or "") == "in_shop"
         and not _financial_allocations(existing.get("dueAllocations"), "stored dueAllocations")
-        and not str(existing.get("receiptId") or "")
+        and not _financial_shop_debt_link(existing)  # "" too for a receiptId an older edit stamped with its own paid row
     ):
         # Canceling/loss of the linked unpaid receipt releases its due row but
         # deliberately keeps the original ad debt.  A later ordinary edit must
@@ -7714,7 +7719,7 @@ def _financial_derive_ad(
             _financial_minor(row["amountUSD"], "shop receipt allocation")
             for row in paid_allocations
         )
-        if paid_minor > amount_minor:
+        if paid_minor > max(amount_minor - company_minor, 0):  # company money funds the kept debt too, as for Driver ads
             raise HTTPException(
                 status_code=400,
                 detail="In Shop paid funding cannot exceed the ad amount",
@@ -7780,7 +7785,7 @@ def _financial_derive_ad(
             "linkedDeliveryReceiptId": linked_id
             if payment_status == "not_paid" and collection_method == "driver"
             else "",
-            "receiptId": linked_id if linked_id else (paid_ids[0] if paid_ids else ""),
+            "receiptId": linked_id if linked_id else (paid_ids[0] if paid_ids and payment_status == "paid" else ""),  # a Not Paid ad's paid row is no debt link
             "dueAmountToUseUSD": _financial_usd(due_minor),
             "hasMergedPaidFunds": bool(paid_allocations)
             if payment_status == "not_paid" and collection_method == "driver"
@@ -8180,7 +8185,7 @@ def _financial_apply_relink(
         result["mergedPaidAllocations"] = []
         result["hasMergedPaidFunds"] = False
         result["linkedDeliveryReceiptId"] = ""
-        result["receiptId"] = linked_id if linked_id else (paid_ids[0] if paid_ids else "")
+        result["receiptId"] = linked_id if linked_id else (paid_ids[0] if paid_ids and payment_status == "paid" else "")  # as _financial_derive_ad
     result["isPaid"] = payment_status == "paid"
     result["paymentStatus"] = payment_status
 
@@ -8757,7 +8762,14 @@ def _financial_apply_stop(ad: dict[str, Any], spent_minor: int) -> dict[str, Any
         # Company money above the real spend goes back to the company; the
         # caller books it (release_company_coverage) in the same transaction.
         ad, company_minor = return_company_money(ad, spent_minor), spent_minor
-    if pool_total > 0 and spent_minor > pool_total + company_minor:  # coverage alone (receipt canceled) must not cap the real spend
+    baseline_payment = str(baseline.get("paymentStatus") or "")
+    payment_status = (
+        baseline_payment
+        if baseline_payment in {"paid", "not_paid", "wont_pay"}
+        else _financial_ad_payment_status(ad)
+    )
+    if pool_total > 0 and spent_minor > pool_total + company_minor and not _financial_unfunded_spend_is_debt(ad, payment_status):
+        # Neither coverage alone (receipt canceled) nor a Not Paid budget's partial funding caps the real spend.
         raise HTTPException(status_code=409, detail="Spent amount exceeds the ad's funding baseline")
     customer_spent = max(spent_minor - company_minor, 0)  # only the customer's pools shrink on a stop
     is_mixed_shop_debt = (
@@ -8802,12 +8814,6 @@ def _financial_apply_stop(ad: dict[str, Any], spent_minor: int) -> dict[str, Any
         if plan[("due", receipt_id)] > 0
     ]
     result = dict(ad)
-    baseline_payment = str(baseline.get("paymentStatus") or "")
-    payment_status = (
-        baseline_payment
-        if baseline_payment in {"paid", "not_paid", "wont_pay"}
-        else _financial_ad_payment_status(result)
-    )
     result["paymentStatus"] = payment_status
     result["isPaid"] = payment_status == "paid"
     result["stopAllocationBaseline"] = baseline

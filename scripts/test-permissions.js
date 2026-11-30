@@ -3117,10 +3117,27 @@ check('an automatic Meta budget never traps an ad whose receipts reserve more', 
   // made every save fail the funding<=budget guard with no way to raise the
   // locked field — the only escape was releasing reserved receipt credit.
   const modalSource = fs.readFileSync(path.join(__dirname, '..', 'src', '15-modals.js'), 'utf8');
-  assert(modalSource.includes('const committedUSD = getAdCommittedFundingTotalUSD(adData);'), 'the ad budget ignores already-reserved receipt money');
+  // Company money on the ad is reserved funding too: the server's Driver
+  // funding<=budget guard counts it, so it must open the hatch as well.
+  assert(modalSource.includes('const committedUSD = getAdCommittedFundingTotalUSD(adData) + getAdCompanyCoveredUSD(adData);'), 'the ad budget ignores already-reserved receipt or company money');
   assert(modalSource.includes('const metaBudgetBlocked = metaBudgetRaw > 0 && committedUSD > metaBudgetRaw + 0.005;'), 'the budget lock has no reserved-funding escape hatch');
   assert(modalSource.includes('const metaBudget = metaBudgetBlocked ? 0 : metaBudgetRaw;'), 'a conflicting Meta budget still locks the field');
   assert(modalSource.includes('is lower than the money already reserved'), 'the conflict is not explained to the user');
+});
+
+check('company money already on a Driver ad counts against its budget before saving', () => {
+  // The server refuses a Not Paid + Driver save whose customer rows exceed
+  // the budget minus company money already on the ad (a covered ad's
+  // delivery could otherwise never settle). The form checks the same before
+  // sending, and lets a legacy budget under its company money save while no
+  // customer funding is added, as the server does.
+  const modalSource = fs.readFileSync(path.join(__dirname, '..', 'src', '15-modals.js'), 'utf8');
+  assert(modalSource.includes('const customerFundedUSD = dueAmountToUseUSD + mergedTotal;'), 'the Driver save check lost its customer funding total');
+  assert(modalSource.includes('const fundedTotal = customerFundedUSD + (isEdit ? getAdCompanyCoveredUSD(state.modalData) : 0);'), 'the Driver save check ignores company money on the ad');
+  assert(modalSource.includes('if (customerFundedUSD > 0.005 && fundedTotal > amountUSD + 0.005) {'), 'the Driver save check traps a legacy budget under its company money');
+  const covered = { companyFundingAllocations: [{ receiptId: 'r1', amountUSD: 30 }, { receiptId: 'r2', amountUSD: '0.10' }], companyDirectCoverageUSD: 5.25 };
+  assert(Math.abs(sandbox.getAdCompanyCoveredUSD(covered) - 35.35) < 1e-9, 'company money on the ad is not read as the server reads it');
+  assert(sandbox.getAdCompanyCoveredUSD(null) === 0, 'a new ad must carry no company money');
 });
 
 check('a stale customer confirmation never looks current beside new Meta numbers', () => {

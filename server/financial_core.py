@@ -5,7 +5,8 @@ so settlement logic has a focused home. Every function operates on plain
 dicts — no database, no request context — and mirrors the frontend's money
 readers. main.py imports these names back; the moved functions behave exactly
 as before. Some functions are NEW here rather than moved:
-_financial_rowless_driver_gap and the trusted-rate LYD mirror helpers
+_financial_rowless_driver_gap, _financial_unfunded_spend_is_debt,
+_financial_shop_debt_link and the trusted-rate LYD mirror helpers
 (_financial_trusted_rate, _financial_legacy_lyd_due_minor,
 _financial_unpriced_lyd_due, _financial_refund_lyd_fields); see their
 docstrings.
@@ -507,3 +508,43 @@ def _financial_rowless_driver_gap(ad: dict[str, Any], receipt_id: str) -> int:
         + _financial_ad_direct_coverage(ad)
     )
     return max(target_minor - funded, 0)
+
+
+def _financial_unfunded_spend_is_debt(ad: dict[str, Any], payment_status: str) -> bool:
+    """True when final spend above an ad's funding is simply customer debt.
+
+    The stop/reconciliation funding cap exists for Paid ads: their rows ARE
+    the budget, so spend above them was funded by nobody (409). A Not Paid
+    Driver ad's budget is independent of its receipt funding by design (it
+    may be only partly funded), and a Not Paid In Shop ad whose unpaid
+    receipt was canceled keeps its original debt beside its paid rows.
+    Capping either at its funding refused the real spend, so staff had to
+    under-report it, while the same Driver ad with NO funding stopped at any
+    spend. The stop plan still spends every funded cent and never draws a
+    pool past its baseline; the rest stays owed on the ad. ``payment_status``
+    is the one the stop saves, so a stop that records a Paid ad keeps the cap.
+    """
+    return payment_status == "not_paid" and str(ad.get("collectionMethod") or "") in {"driver", "in_shop"}
+
+
+def _financial_shop_debt_link(ad: dict[str, Any]) -> str:
+    """The unpaid receipt a Not Paid In Shop ad still owes through receiptId.
+
+    Canceling that receipt clears receiptId but keeps the ad's debt, and the
+    edit path keeps that debt and the paid rows only while receiptId is
+    empty. Older edits stamped receiptId with the ad's own first PAID
+    receipt, so the next edit fell through to the plain unpaid branch and was
+    refused (400 "This unpaid ad cannot use receipt funding"). A receiptId
+    naming one of the ad's own paid rows, with no due row and no legacy due
+    mirror for it, is that stamp and not a debt link: answer "" so the row
+    heals on its next edit. Any other receiptId is returned unchanged.
+    """
+    receipt_id = str(ad.get("receiptId") or "")
+    if (
+        receipt_id
+        and _financial_allocation_map(ad.get("receiptAllocations")).get(receipt_id, 0) > 0
+        and not any(_financial_allocation_map(ad.get("dueAllocations")).values())
+        and _financial_ad_due_usage(ad, receipt_id) == 0
+    ):
+        return ""
+    return receipt_id
