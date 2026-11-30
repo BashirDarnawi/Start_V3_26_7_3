@@ -6992,6 +6992,11 @@ def _receipt_transfer_atomic(
     source_id = validate_entity_id(body.sourceReceiptId)
     target_customer_id = validate_entity_id(body.targetCustomerId)
     target_receipt_id = validate_entity_id(body.targetReceiptId)
+    # The new receipt lands on the target customer and the reply names it: the same scope as a receipt typed by hand,
+    # and a driver (who does choose the customer here) only its own jobs' customers. Checked before the lock (own connections).
+    _refuse_unseen_customer_reference(actor, "receipts", {"customerId": target_customer_id})
+    if str(actor.get("role") or "").lower() == "delivery" and not _delivery_customer_is_referenced(target_customer_id, actor_id):
+        raise HTTPException(status_code=403, detail="You cannot use a customer you do not have access to")
     idem = sanitize_str(body.idempotencyKey, 120)
     note = sanitize_str(str(body.note or ""), 500)
     request_hash = _financial_request_hash(
@@ -11428,7 +11433,7 @@ def get_collection_item(
 
 
 def _refuse_unseen_customer_reference(user: dict[str, Any], collection: str, data: Any, existing_data: dict[str, Any] | None = None) -> None:
-    refuse_unseen_customer_reference(user, collection, data, existing_data, get_entity=get_entity)  # server/store_guards.py
+    refuse_unseen_customer_reference(user, collection, data, existing_data, get_entity=get_entity, clean_text=sanitize_str)  # server/store_guards.py
 
 
 @app.post("/api/collections/{collection}", response_model=EntityResponse)

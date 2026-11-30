@@ -90,7 +90,7 @@ def refuse_oversized_record(data: Any) -> None:
 
 def refuse_unseen_customer_reference(
     user: dict[str, Any], collection: str, data: Any, existing_data: dict[str, Any] | None = None,
-    *, get_entity: Callable[[str, str], dict[str, Any] | None],
+    *, get_entity: Callable[[str, str], dict[str, Any] | None], clean_text: Callable[[str], str],
 ) -> None:
     """An account LIMITED to its own customers (customers.viewOwn, no customers.view) may hang a receipt
     or an ad only on a customer of its own.
@@ -99,7 +99,11 @@ def refuse_unseen_customer_reference(
     customer whose id the account knew (pages list them), and the reply named that customer. Admins,
     accounts with customers.view, drivers (who never choose the customer) and receipts/ads-only roles
     with no customer grant at all (they work from the customerName stamp, by design) are not affected;
-    an unchanged link on an edit and a customer that does not exist yet (drafts save in either order) pass."""
+    an unchanged link on an edit and a customer that does not exist yet (drafts save in either order) pass.
+
+    The id is judged as the write will STORE it: ``clean_text`` is the cleaning every write applies to
+    the record first (main.sanitize_str). Read as sent, " <id>", "<id>\\n" or "<<id>>" did not look like
+    an id, so this guard stepped aside, and that cleaning then stored the hidden customer's exact id."""
     if collection not in {"receipts", "ads"} or not isinstance(data, dict):
         return
     if str(user.get("role") or "").lower() in {"admin", "delivery"} or user_has_permission(user, "customers", "view"):
@@ -107,9 +111,13 @@ def refuse_unseen_customer_reference(
     if "viewOwn" not in _load_permissions(user.get("permissions_json")).get("customers", []):
         return
     customer_id = data.get("customerId")
-    # Only a well-formed id is looked up (the regular validation refuses the rest with 400; a lone
-    # surrogate here could not even be sent to the database: an unhandled 500 found by fuzzing).
-    if not isinstance(customer_id, str) or not _SAFE_ENTITY_ID_RE.fullmatch(customer_id):
+    if not isinstance(customer_id, str):
+        return  # the regular validation refuses a customerId that is not text (400)
+    customer_id = clean_text(customer_id)
+    # Only a well-formed id is looked up. One still malformed after the cleaning is refused by the regular
+    # validation (400) and a blank one links no customer; the cleaning has also dropped lone surrogates,
+    # which could not even be sent to the database (an unhandled 500 found by fuzzing).
+    if not _SAFE_ENTITY_ID_RE.fullmatch(customer_id):
         return
     if customer_id == str((existing_data or {}).get("customerId") or "").strip():
         return
