@@ -3611,10 +3611,10 @@ function refreshAdTempReceiptOptions() {
     ...receipts.map(r => {
       // Calculate available credit in USD (reuse the usage computed during the
       // shop filter above; the driver path's map is empty, so it falls back).
+      // Both methods count the edited ad's own share as available to it, as the
+      // due panel and Save do (a Driver ad's own D# read "$0.00 available").
       const dueUsage = dueUsageById.get(String(r.id)) || getDeliveryReceiptDueUsage(r);
-      const availableUSD = isShop
-        ? getAdDueReceiptEffectiveAvailableUSD(r, dueUsage)
-        : Math.max(Number(dueUsage.remainingDueUSD) || 0, 0);
+      const availableUSD = getAdDueReceiptEffectiveAvailableUSD(r, dueUsage);
       const reusableInfo = isShop
         ? getReusableUnpaidShopReceiptInfo(r, customerId, dueUsage, mixedShortfallUSD)
         : { eligible: false, totalDebtUSD: Number(dueUsage.totalDueUSD) || 0, usedDebtUSD: Number(dueUsage.usedDueUSD) || 0 };

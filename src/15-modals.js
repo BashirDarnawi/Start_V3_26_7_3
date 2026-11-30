@@ -3388,7 +3388,14 @@ async function handleModalSubmit() {
       // A live debt the company covered in full settles with no receipt (the server allows it).
       const coveredSettle = isPaid && getAdCompanyCoveredUSD(state.modalData) > 0 && getAdPaymentState(state.modalData) === 'not_paid'
         && !adIsTerminalForEdit(state.modalData) && getOriginalUnpaidAdBudgetUSD() <= 0;
-      if (isPaid && allocations.length === 0 && !coveredSettle) {
+      // ...and stays a Paid ad with company rows and no receipt row, so its later edits (a link, a date)
+      // need none either: the server takes an empty list while company money is on the ad. A Paid ad
+      // that still holds customer receipt rows must keep one (emptying them would shrink its budget).
+      const companyOnlyPaidEdit = isPaid && isEdit && getAdPaymentState(state.modalData) === 'paid'
+        && getAdCompanyCoveredUSD(state.modalData) > 0
+        && _relinkNormalizePool(state.modalData?.receiptAllocations).length === 0;
+      const noReceiptNeeded = coveredSettle || companyOnlyPaidEdit;
+      if (isPaid && allocations.length === 0 && !noReceiptNeeded) {
         showNotification(isArSubAd ? 'تنبيه' : 'Validation', isArSubAd ? 'الرجاء ربط وصل واحد على الأقل لتمويل هذا الإعلان.' : 'Please link at least one receipt to fund this ad.', 'error');
         return;
       }
@@ -3406,7 +3413,7 @@ async function handleModalSubmit() {
           totalAllocated += allocAmount;
         }
 
-        if (totalAllocated <= 0 && !coveredSettle) {
+        if (totalAllocated <= 0 && !noReceiptNeeded) {
           showNotification(isArSubAd ? 'تنبيه' : 'Validation', isArSubAd ? 'إجمالي مبلغ التخصيص يجب أن يكون أكبر من صفر.' : 'Total allocation amount must be greater than zero.', 'error');
           return;
         }
@@ -3578,11 +3585,11 @@ async function handleModalSubmit() {
             receipt => receipt && !receipt._deleted && String(receipt.id || '') === String(linkedReceiptId)
           );
           
-          // Validate: check if the amount exceeds available credit
+          // Validate: check if the amount exceeds available credit. Both methods add back this ad's own
+          // saved due on the receipt (as the form and the server's exclude_ad_id do): Driver read the bare
+          // remaining credit, so an unchanged edit of a D# the ad itself used up was refused.
           const dueUsage = getDeliveryReceiptDueUsage(linkedReceiptId);
-          const effectiveAvailable = collectionMethod === 'in_shop'
-            ? getAdDueReceiptEffectiveAvailableUSD(selectedDueReceipt, dueUsage)
-            : Math.max(Number(dueUsage.remainingDueUSD) || 0, 0);
+          const effectiveAvailable = getAdDueReceiptEffectiveAvailableUSD(selectedDueReceipt, dueUsage);
           unpaidReceiptEffectiveAvailableUSD = effectiveAvailable;
           
           if (dueAmountToUseUSD > effectiveAvailable + 0.005) {
@@ -3665,15 +3672,10 @@ async function handleModalSubmit() {
           const usageStats = getReceiptUsageStats(receipt);
           let remaining = usageStats.remainingUSD || 0;
           // Editing: add back what this ad already merged from this receipt (as the paid path), ONCE
-          // per receipt, so re-saving the same amount passes.
+          // per receipt, so re-saving the same amount passes. Same reader as the form: In Shop paid rows
+          // live only in receiptAllocations next to a stored [] mirror, and `[] || rows` added back nothing.
           if (isEdit && state.modalData?.id) {
-            const existingAd = state.ads.find(a => a.id === state.modalData.id);
-            const src = existingAd?.mergedPaidAllocations || existingAd?.receiptAllocations;
-            if (Array.isArray(src)) {
-              remaining += src
-                .filter(a => String(a.receiptId) === rid)
-                .reduce((sum, a) => sum + (parseFloat(a.amountUSD) || 0), 0);
-            }
+            remaining += getEditingAdExistingAllocationUSD(rid, 'merged');
           }
           if (plannedTotal > remaining + 0.0001) {
             showNotification(
@@ -3945,8 +3947,10 @@ async function handleModalSubmit() {
           }
         });
         
+        // Compare with the rows this save stores: a Not Paid ad's paid rows are the merged ones
+        // (`allocations` is emptied for it), so a link-only edit logged "-> 0 allocation(s)".
         const oldAllocations = oldAd.receiptAllocations || [];
-        const newAllocations = allocations || [];
+        const newAllocations = finalAllocations || [];
         if (Security.stableJson(oldAllocations) !== Security.stableJson(newAllocations)) {  // key order is not a change
           changes.push({
             field: 'Receipt Funding',
@@ -3982,7 +3986,7 @@ async function handleModalSubmit() {
           if (!adSaved) return;
         }
         showNotification(state.language === 'ar' ? 'تم التحديث' : 'Updated', state.language === 'ar' ? 'تم تحديث الإعلان بنجاح' : 'Ad updated successfully', 'success');
-        addLog('update', 'ad', submitData.id, `Updated ad with ${allocations.length} receipt link(s)`);
+        addLog('update', 'ad', submitData.id, `Updated ad with ${finalAllocations.length} receipt link(s)`);
       } else {
         let savedAd;
         if (isServerModeEnabled()) {
@@ -4007,7 +4011,7 @@ async function handleModalSubmit() {
           savedAd = state.ads.find(row => row && String(row.id) === String(ad.id)) || ad;
         }
         showNotification(state.language === 'ar' ? 'تمت الإضافة' : 'Success', state.language === 'ar' ? 'تم إنشاء الإعلان بنجاح' : 'Ad created successfully', 'success');
-        addLog('create', 'ad', savedAd.id, `Created ad with ${allocations.length} receipt link(s)`);
+        addLog('create', 'ad', savedAd.id, `Created ad with ${finalAllocations.length} receipt link(s)`);
         
         if (isPaid && allocations.length > 0) {
           for (const alloc of allocations) {
