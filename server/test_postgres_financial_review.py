@@ -34,7 +34,12 @@ SCENARIOS = ("refund", "company_budget", "debt_growth", "concurrent_funding",
              "ad_delete_vs_receipt_coverage", "ad_delete_vs_stop",
              "legacy_compatibility", "legacy_backfills",
              "campaign_submit_serialisation", "campaign_withdraw_vs_approve", "campaign_approval_self_release",
-             "campaign_submit_vs_sibling_approval", "studio_privacy_scrub")
+             "campaign_submit_vs_sibling_approval", "studio_privacy_scrub",
+             # u1#3: pricing an old LYD-only ad debt (POST /api/ads/{id}/legacy-lyd-debt) against the writers
+             # that lock the same rows, and a month close (server/test_bug_hunt_unpriced_lyd_debt.py).
+             "legacy_lyd_debt_commit_vs_stop", "legacy_lyd_debt_commit_vs_settle", "legacy_lyd_debt_commit_vs_cancel",
+             "legacy_lyd_debt_commit_vs_unsettle", "legacy_lyd_debt_commit_vs_coverage", "legacy_lyd_debt_period_lock")
+LEGACY_LYD_DEBT_PREFIX = "legacy_lyd_debt_"
 
 
 def _guarded_url(raw: str) -> URL:
@@ -150,6 +155,23 @@ def test_postgres_child_drops_inherited_database_and_worker_overrides(monkeypatc
     env = _child_environment(url, f"albayan_fin_review_{uuid.uuid4().hex}")
     assert not {"DATABASE_URL", "PGHOSTADDR", "PGSERVICE", "ALBAYAN_META_ACCESS_TOKEN"}.intersection(env)
     assert env["ALBAYAN_META_BACKGROUND_SYNC"] == env["ALBAYAN_BACKUP_ENABLED"] == "false"
+
+
+def test_every_old_lyd_debt_race_is_a_scenario_here():
+    """CI's PostgreSQL job runs this file only: each race the u1#3 module defines must be listed above.
+
+    Read from the module's source, never imported: in this parent process an import would
+    bind server.main to the job's own DATABASE_URL instead of a disposable schema.
+    """
+    import ast
+
+    tree = ast.parse((ROOT / "server" / "test_bug_hunt_unpriced_lyd_debt.py").read_text(encoding="utf-8"))
+    defined = next(
+        ast.literal_eval(node.value) for node in tree.body
+        if isinstance(node, ast.Assign) and any(getattr(target, "id", "") == "PG_SCENARIOS" for target in node.targets)
+    )
+    listed = tuple(name[len(LEGACY_LYD_DEBT_PREFIX):] for name in SCENARIOS if name.startswith(LEGACY_LYD_DEBT_PREFIX))
+    assert listed == defined and len(defined) == 6, (listed, defined)
 
 
 def _concurrent_funding(t, actors) -> None:
@@ -823,6 +845,9 @@ def _run_scenario(scenario: str) -> None:
             elif scenario == "studio_privacy_scrub":  # P1-16: anonymisation vs a reply-log write, both orders
                 from server import test_studio_privacy as privacy
                 privacy.postgres_scrub_race()
+            elif scenario.startswith(LEGACY_LYD_DEBT_PREFIX):  # imported only here, on the disposable schema
+                from server import test_bug_hunt_unpriced_lyd_debt as old_lyd_debt
+                old_lyd_debt.postgres_race_scenario(scenario[len(LEGACY_LYD_DEBT_PREFIX):])
             else:
                 _concurrent_funding(t, actors)
             assert get_engine() is engine, "Financial scenario changed its database target"

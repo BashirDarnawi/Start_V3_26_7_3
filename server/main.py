@@ -94,6 +94,7 @@ from .receipt_references import (
 )
 from .ad_final_spend import confirm_final_ad_spend, final_spend_audit_metadata
 from .financial_relink_baseline import settled_relink_stop_baseline
+from .legacy_lyd_debt import create_legacy_lyd_debt_router, record_receipt_cancel_trail, refuse_lyd_rate_patch, refuse_unpriced_lyd_debt, refuse_unpriced_lyd_edit, settle_lyd_figure_after_edit
 from .ad_delete import batch_ad_receipt_ids as _batch_ad_receipt_ids, delete_ad_atomic as _delete_ad_atomic, release_batch_ads_for_delete as _release_batch_ads_for_delete
 from .unpaid_receipt_growth import (
     UNPAID_RECEIPT_DEBT_INCREASE_FIELD as _UNPAID_RECEIPT_DEBT_INCREASE_FIELD,
@@ -176,10 +177,12 @@ from .financial_core import (
     _financial_clear_changed_remaining_confirmation,
     _financial_confirmed_remaining_minor,
     _financial_destroyed_receipt_create_error,
+    _financial_drop_orphaned_lyd_twin,
     _financial_due_total,
     _financial_legacy_due_receipt_id,
     _financial_legacy_lyd_due_minor,
     _financial_minor,
+    _financial_note_lyd_figure_cleared,
     _financial_outgoing,
     _financial_proportional_plan,
     _financial_rate,
@@ -1280,9 +1283,9 @@ def audit(user_id: Optional[str], action: str, resource_type: str, resource_id: 
 # Audit log retention: keep 365 days / 500,000 rows by default (the UI promises "keeps last 1 year")
 AUDIT_LOG_RETENTION_DAYS = read_env_int("ALBAYAN_AUDIT_LOG_RETENTION_DAYS", 365)   # the UI promises "keeps last 1 year"
 AUDIT_LOG_MAX_RECORDS = read_env_int("ALBAYAN_AUDIT_LOG_MAX_RECORDS", 500000)
-# Money-history actions are never auto-deleted (closing a month, unlocking it, imports, restores, company money, Ads Studio lifecycle and staff tests; P1-04).
+# Money-history actions are never auto-deleted (closing a month, unlocking it, imports, restores, company money, old LYD ad debts priced or released, Ads Studio lifecycle and staff tests; P1-04).
 # 'stop' is kept for every record type on purpose: agency ad stops reconcile spend too (privacy.html: 'stopping advertisements').
-_AUDIT_KEEP_ACTIONS = "('close','unlock','cleanup','import','restore','company_coverage','wallet_release','review','studio_setting','collision_repair','stop','withdraw','publish_status','stop_request','settle_override','contact_link','subscribe_smoke_test','ig_read_test','check_comments')"
+_AUDIT_KEEP_ACTIONS = "('close','unlock','cleanup','import','restore','company_coverage','legacyLydDebt','wallet_release','review','studio_setting','collision_repair','stop','withdraw','publish_status','stop_request','settle_override','contact_link','subscribe_smoke_test','ig_read_test','check_comments')"
 
 
 def cleanup_old_audit_logs():
@@ -2262,6 +2265,8 @@ def patch_entity(
             if not isinstance(data, dict):
                 data = {}
             old_data = dict(data)
+            if entity_type == "ads":
+                refuse_lyd_rate_patch(old_data, upd)  # u1#3, on the locked row: a trusted rate would silently price an LYD-only debt
             if entity_type == "ads" and ad_photo_actor is not None:
                 enforce_ad_photo_mutation_permissions(
                     upd, old_data,
@@ -8480,6 +8485,7 @@ def _ad_mutation_atomic(
             elif is_relink:
                 if existing is None:
                     raise HTTPException(status_code=409, detail="Conflict: ad has changed")
+                refuse_unpriced_lyd_debt(existing)  # u1#3: a relink zeroed it, a settle-relink forgave it
                 _relink_labels = {}
                 for _rid, _rrow in (locked_receipts or {}).items():
                     if not _rrow:
@@ -8556,6 +8562,7 @@ def _ad_mutation_atomic(
                             prepared_request["endDate"] = _iso_utc(base_end + timedelta(days=extension_days))
                         except (OverflowError, ValueError):
                             raise HTTPException(status_code=400, detail="Invalid top-up extension")
+                refuse_unpriced_lyd_edit(existing, prepared_request)  # u1#3: the edit detached or guessed it; Paid / Won't Pay settle all of it
                 saved_data = _financial_derive_ad(
                     actor,
                     prepared_request,
@@ -8564,6 +8571,7 @@ def _ad_mutation_atomic(
                     ad_rows=ad_rows,
                     current_ad_id=ad_id if existing else None,
                 )
+                settle_lyd_figure_after_edit(existing, saved_data, actor=actor, ad_id=ad_id, audit=lambda *a: audit(*a, conn=conn))  # backstop on the saved row: refuse, or clear a figure Paid/Won't Pay settles or a trip back would revive
                 if is_topup:
                     saved_data["initialAmountUSD"] = _financial_usd(base_minor)
 
@@ -8712,7 +8720,7 @@ def _financial_apply_stop(ad: dict[str, Any], spent_minor: int) -> dict[str, Any
             used = min(capacity, remaining_spent)
             plan[(kind, receipt_id)] = used
             remaining_spent -= used
-        if remaining_spent > 0:
+        if remaining_spent > 0 and not _financial_unfunded_spend_is_debt(ad, payment_status):  # else owed on the ad, as the check above says
             raise HTTPException(
                 status_code=409,
                 detail="Spent amount exceeds the ad's funding baseline",
@@ -8841,6 +8849,7 @@ def _ad_stop_atomic(
                 # An unfinished Meta import has no customer or budget yet: say so
                 # instead of failing later with a raw "Invalid entity id".
                 raise HTTPException(status_code=409, detail="Complete this imported Meta ad (customer and payment) before stopping it")
+            refuse_unpriced_lyd_debt(ad)  # u1#3: the stop zeroed an LYD-only debt no trusted rate prices (server/legacy_lyd_debt.py)
             plan = _financial_apply_stop(ad, int(body.spentMinorUSD))
             plan = confirm_final_ad_spend(
                 plan,
@@ -8909,6 +8918,7 @@ def _financial_release_canceled_due(
     ad_rows: list[Any],
     *,
     postgres: bool,
+    actor: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     affected = [
         row
@@ -8944,6 +8954,7 @@ def _financial_release_canceled_due(
         if legacy_due_receipt_id == receipt_id or is_shop_link:
             ad["dueAmountToUseUSD"] = 0.0
             ad["dueAmountToUseLYD"] = 0.0
+            ad.pop("refundDueLegacyLYD", None)  # u1#3: an undo must not bring the debt back beside the canceled receipt
         if is_shop_link:
             ad["receiptId"] = ""
         baseline = ad.get("stopAllocationBaseline")
@@ -8971,6 +8982,7 @@ def _financial_release_canceled_due(
             ]
         assert_financial_period_open("ads", _financial_row_data(ad_row), conn=conn)  # closed month: 423, not a silent rewrite
         assert_financial_period_open("ads", ad, conn=conn)
+        record_receipt_cancel_trail(_financial_row_data(ad_row), ad, receipt_id=receipt_id, actor=actor, ad_id=str(discovered["id"]), audit=lambda *a: audit(*a, conn=conn))  # u1#3: a cleared old LYD figure stays in the history and the audit log
         saved.append(_clothes_write_row(conn, ad_row, ad))
     return saved
 
@@ -9192,6 +9204,8 @@ def _financial_reclassify_ad_for_paid_receipt(
     result["receiptSettledAt"] = _iso_utc()
     result["receiptSettledBy"] = actor_id
     result["lastUpdated"] = _iso_utc()
+    _financial_drop_orphaned_lyd_twin(ad, result)  # u1#3: the baseline share a live LYD twin mirrored is paid now
+    _financial_note_lyd_figure_cleared(ad, result, "receipt_paid")  # u1#3: whichever line cleared a twin, the history keeps it
     return result
 
 
@@ -9392,6 +9406,7 @@ def _financial_prepare_unpaid_receipt_ad_updates(
                 status_code=409,
                 detail="A receipt funding a finished or refunded ad must remain paid",
             )
+        refuse_unpriced_lyd_debt(ad, unsettle_receipt_id=receipt_id, receipt_row=lambda rid: _clothes_lock_row(conn, "receipts", rid, postgres=False), ad_id=ad_id)  # u1#3, names the ad
         due_map = _financial_allocation_map(ad.get("dueAllocations"))
         if any(rid != receipt_id for rid in due_map):
             raise HTTPException(
@@ -9689,7 +9704,7 @@ def _financial_patch_receipt_atomic(
             )
             if canceled_due_source:
                 _financial_release_canceled_due(
-                    conn, receipt_id, ad_rows, postgres=postgres
+                    conn, receipt_id, ad_rows, postgres=postgres, actor=actor
                 )
                 ad_rows = _financial_active_rows(conn, "ads")
             # Use the canonical commitment reader, not the broad historical UI
@@ -13939,6 +13954,12 @@ app.include_router(
         ctx=_COMPANY_DEBT_COVERAGE_CTX,
     )
 )
+app.include_router(create_legacy_lyd_debt_router(  # POST /api/ads/{id}/legacy-lyd-debt (server/legacy_lyd_debt.py, u1#3)
+    current_user_dependency=current_user, require_same_origin=require_same_origin, ctx={**_COMPANY_DEBT_COVERAGE_CTX,
+    "financial_receipt_ids": _financial_receipt_ids, "financial_lock_receipts": _financial_lock_receipts,
+    "financial_active_rows": _financial_active_rows, "ad_funding_markers": AD_FUNDING_MUTATION_COLLECTION,
+    "validate_ad_plan": lambda *a, **k: _financial_validate_ad_plan(*a, **k), "apply_stop": lambda *a, **k: _financial_apply_stop(*a, **k),
+    "reclassify_paid": lambda *a, **k: _financial_reclassify_ad_for_paid_receipt(*a, **k)}))
 
 
 _WALLET_PAYMENTS_CTX = {

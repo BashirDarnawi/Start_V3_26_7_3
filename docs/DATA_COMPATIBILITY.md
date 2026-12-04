@@ -34,6 +34,38 @@ No production records were accessed or changed to develop these improvements.
   completion that took 1 Jan 1970 as its end date gets end = start again, as
   an import of an ad with no end stores it. Its start date and a completed
   ad's dates are never changed.
+- `server/legacy_lyd_debt.py` handles an old unpaid ad whose debt on a receipt
+  is recorded only in dinars (`dueAmountToUseLYD`) with no exchange rate the
+  server trusts. Every reader counts that figure as $0, so the stop, relink, an
+  ordinary edit, the unsettle and a generic rate edit refuse (409) instead of
+  erasing or silently pricing it. `POST /api/ads/{id}/legacy-lyd-debt` quotes and
+  then commits one audited step: a person types the rate and the figure becomes
+  one dollar row capped at the ad's unfunded spend, or it is released when
+  nothing of it can be owed (receipt canceled, spend already funded) or when an
+  Admin, or a user who can edit both ads and receipts, records why it cannot be
+  booked. Company coverage of that receipt which no ad holds (receipt coverage
+  could not see the unpriced figure) pays its share first, as the ad's company
+  row with its own ledger line, as it did for an ad priced all along; the whole
+  dollar row, company share included, must still fit what the receipt has
+  left. A receipt cancel clears it, and customer-level company coverage leaves
+  it out until it is priced. An edit that marks the ad Paid or Won't Pay
+  settles or writes off the whole debt, so it clears the figure too; no edit
+  turns a dinar figure no reader counts (one an older edit left on a Paid or
+  Won't Pay ad, or detached from its receipt) back into money at the rate it
+  copies from a receipt, or into a live debt again: it is cleared instead.
+  A stop made before 2026-07-23 that froze such a debt in dollars left
+  the dinar figure behind as a harmless twin; a settle, delivery completion or
+  receipt coverage that consumes that frozen share drops the twin too. On the
+  server, the route, an edit, a receipt cancel and these twin drops keep the
+  figure in the ad's edit history (an "Old LYD Debt" change; a cancel or a twin
+  drop also names its cause). The route, an edit and a receipt cancel also
+  write a `legacyLydDebt` audit row, never auto-deleted; a twin drop writes
+  none, because it releases no debt (the stop baseline already holds it in
+  dollars). These clearings leave no history entry: a delivery completion
+  that books a Driver ad's unfunded spend from the collected cash (the
+  settle's existing conversion, which records those dollars as paid funding),
+  a re-stop or relink of a twin (its stop baseline already holds the debt in
+  dollars), and, in local mode, a receipt cancel or a settle's twin drop.
 - Frontend normalization runs on supported older records before rendering,
   using the existing persistence compatibility rules rather than a second
   independent financial migration system.
@@ -93,6 +125,8 @@ client bundles together; a pre-feature client needs a page/app reload once.
   cursors, repeated backfills and closed-period controls.
 - `server/test_financial_compatibility.py`: derived financial readers and old
   row edit/coverage action round-trips.
+- `server/test_bug_hunt_unpriced_lyd_debt.py`: old LYD-only ad debts with no
+  trusted rate, each case paired with the same ad priced at a real rate.
 - `server/test_meta_legacy_compatibility.py`: old failed image archives and
   page placeholders, with all external responses mocked.
 - `scripts/test-legacy-data.js`: legacy browser normalization and refresh rules.

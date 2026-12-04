@@ -255,8 +255,8 @@ function stopAd(id) {
       }
     });
     
-    // Focus on input
-    setTimeout(() => spentInput.focus(), 100);
+    // Focus on input, unless a question box opened meanwhile (the old-debt rate, u1#3): it keeps the focus.
+    setTimeout(() => { if (!document.getElementById('app-ask')) spentInput.focus(); }, 100);
   }
 }
 
@@ -342,7 +342,8 @@ function completeAdStopAttempt(attempt) {
   }
 }
 
-async function confirmStopAd(id, source = 'modal') {
+// oldDebtRetry: the one automatic re-stop after the old-debt dialog (u1#3); it never opens the dialog again.
+async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   const isAr = state.language === 'ar';
   const storedAd = state.ads.find(a => a.id === id);
   if (!storedAd) return;
@@ -449,6 +450,17 @@ async function confirmStopAd(id, source = 'modal') {
         if (window.lucide) lucide.createIcons();
         return true;
       } catch (error) {
+        // u1#3: an old LYD debt blocks it; the dialog (opened from this Save) resolves it, then one re-stop, new key.
+        if (!oldDebtRetry && isOldLydDebtRefusal(error)) {
+          const live = document.getElementById(submitButtonId);
+          if (live) { live.disabled = false; try { live.focus(); } catch (_) {} }
+          if (await resolveAdOldLydDebt(storedAd.id, { force: true })) {
+            completeAdStopAttempt(attempt);
+            const fresh = state.ads.find(a => a.id === id), modal = document.getElementById('stop-ad-modal');
+            if (modal && fresh) modal.dataset.v = String(fresh._lastModified);
+            return await confirmStopAd(id, source, true);
+          }
+        }
         const conflict = isVersionConflict409(error);
         let conflictText = isAr ? 'تم تغيير هذا الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة.' : 'This ad changed on another device. Refresh the data, then try again.';
         if (conflict) {  // reload the ad; an open Stop modal is rebuilt from it while it can still be stopped
@@ -478,7 +490,14 @@ async function confirmStopAd(id, source = 'modal') {
     })();
     return await attempt.promise;
   }
-  
+
+  // u1#3, local mode as the server: an old LYD-only debt is priced or released in the dialog before a stop.
+  if (getAdUnpricedLydDebtReceiptId(storedAd)) {
+    if (!oldDebtRetry && await resolveAdOldLydDebt(id, { force: true })) return await confirmStopAd(id, source, true);
+    showNotification(isAr ? 'تعذر الحفظ' : 'Ad Not Saved', _serverRefusalText(OLD_LYD_DEBT_REFUSAL), 'error');
+    return;
+  }
+
   const isEditing = ad.status === 'Stopped';
   // A Stopped ad with no saved spend was stopped outside this flow (the old ads-table status dropdown): its
   // funding still holds the whole budget and getAdSpendUSD, like the server, reads it as fully spent. Read

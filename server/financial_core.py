@@ -9,7 +9,10 @@ _financial_rowless_driver_gap, _financial_unfunded_spend_is_debt,
 _financial_shop_debt_link, _financial_ad_holds_due_promise,
 _financial_topup_base_end and the trusted-rate LYD mirror helpers
 (_financial_trusted_rate, _financial_legacy_lyd_due_minor,
-_financial_unpriced_lyd_due, _financial_refund_lyd_fields); see their
+_financial_unpriced_lyd_due, _financial_unpriced_lyd_debt and its parts
+_financial_unpriced_lyd_figure / _financial_lyd_twin_anchored,
+_financial_lyd_figure_live, _financial_drop_orphaned_lyd_twin,
+_financial_note_lyd_figure_cleared, _financial_refund_lyd_fields); see their
 docstrings.
 """
 
@@ -330,6 +333,170 @@ def _financial_unpriced_lyd_due(ad: dict[str, Any]) -> bool:
     )
 
 
+def _financial_unpriced_lyd_figure(ad: dict[str, Any]) -> str:
+    """Receipt id of a Not Paid Driver/In-Shop ad's LYD-only figure no trusted rate prices, else "".
+
+    The figure alone, whether or not a stop baseline twins it (see
+    _financial_unpriced_lyd_debt). Never raises: junk reads as no figure.
+    """
+    try:
+        if (
+            not isinstance(ad, dict)
+            or _financial_ad_payment_status(ad) != "not_paid"
+            or str(ad.get("collectionMethod") or "") not in {"driver", "in_shop"}
+            or not _financial_unpriced_lyd_due(ad)
+        ):
+            return ""
+        return _financial_legacy_due_receipt_id(ad)
+    except (HTTPException, TypeError, ValueError, ArithmeticError):
+        return ""
+
+
+def _financial_lyd_twin_anchored(ad: dict[str, Any], receipt_id: str) -> bool:
+    """Does the ad's stored stop baseline hold this receipt's share in USD (a due row or dueLegacy)?
+
+    A stop made before 2026-07-23 froze an LYD-only debt in USD there and left the
+    live dueAmountToUseLYD behind as its twin, not a second debt. Junk baseline
+    money reads as anchored, so it never turns a row into a guarded debt.
+    """
+    baseline = ad.get("stopAllocationBaseline") if isinstance(ad, dict) else None
+    if not isinstance(baseline, dict) or not receipt_id:
+        return False
+    try:
+        return _financial_allocation_map(baseline.get("due")).get(receipt_id, 0) > 0 or (
+            str(baseline.get("dueLegacyReceiptId") or receipt_id) == receipt_id
+            and _financial_minor(baseline.get("dueLegacy"), "stop baseline legacy due") > 0
+        )
+    except (HTTPException, TypeError, ValueError, ArithmeticError):
+        return True
+
+
+def _financial_unpriced_lyd_debt(ad: dict[str, Any]) -> str:
+    """Receipt id of a Not Paid ad's LYD-only debt that no trusted rate prices, else "" (u1#3).
+
+    The writers that re-plan funding (stop, relink, edit, unsettle) used to zero or
+    detach this figure, its only record. They now refuse while this returns a
+    receipt, until POST /api/ads/{id}/legacy-lyd-debt (server/legacy_lyd_debt.py)
+    prices it into a dollar row or releases it. A stop made before 2026-07-23 that
+    already froze the debt in USD in its baseline left the live LYD as a twin of
+    that baseline, not a second debt: no match. Pure and never raises: junk money
+    fields (text, negative, boolean) read as no match, so one corrupt legacy row can
+    only ever affect itself.
+    """
+    receipt_id = _financial_unpriced_lyd_figure(ad)
+    return "" if not receipt_id or _financial_lyd_twin_anchored(ad, receipt_id) else receipt_id
+
+
+def _financial_lyd_figure_live(ad: dict[str, Any]) -> bool:
+    """Is the ad's dueAmountToUseLYD money that something counts or guards (u1#3)?
+
+    Either the due reader counts it (no due row, a $0 USD mirror, a receipt to
+    count it on and a trusted rate: _financial_ad_due_usage's legacy branch), or
+    it is the unpriced debt the funding writers refuse over
+    (_financial_unpriced_lyd_debt). A figure that is neither (left on a Paid or
+    Won't Pay ad, detached from its receipt by an older edit, or shadowed by due
+    rows that speak for the money) is no debt any reader sees, and no ordinary
+    edit may turn it into one (legacy_lyd_debt.settle_lyd_figure_after_edit).
+    Never raises: junk reads as not live.
+    """
+    if not isinstance(ad, dict):
+        return False
+    if _financial_unpriced_lyd_debt(ad):
+        return True
+    try:
+        return (
+            bool(_financial_legacy_due_receipt_id(ad))
+            and not _financial_allocation_map(ad.get("dueAllocations"))
+            and _financial_minor(ad.get("dueAmountToUseUSD"), "stored due allocation") == 0
+            and _financial_legacy_lyd_due_minor(ad) > 0
+        )
+    except (HTTPException, TypeError, ValueError, ArithmeticError):
+        return False
+
+
+def _financial_drop_orphaned_lyd_twin(before: dict[str, Any], after: dict[str, Any]) -> None:
+    """Zero ``after``'s live LYD twin when this write consumed the baseline share it twins (u1#3).
+
+    A settle (or a delivery completion, even one that books no cash) moves a twin's
+    frozen baseline share into the baseline's paid pool, and a receipt coverage of
+    a rowless Driver ad lowers it: the twin then mirrors nothing, and kept it reads
+    as a second, unpriced debt that refuses the ad's next stop. Writers call this
+    on the row they are about to save; a figure that was no twin is left alone.
+    """
+    receipt_id = _financial_unpriced_lyd_figure(before)
+    if (
+        receipt_id
+        and _financial_lyd_twin_anchored(before, receipt_id)
+        and not _financial_lyd_twin_anchored(after, receipt_id)
+        and _financial_unpriced_lyd_figure(after) == receipt_id
+    ):
+        after["dueAmountToUseLYD"] = 0.0
+
+
+OLD_LYD_DEBT_FIELD = "Old LYD Debt"  # the edit-history field of every record of the figure (u1#3)
+OLD_LYD_DEBT_REASON_FIELD = "Old LYD Debt Release Reason"
+# Why a write other than the old-debt route or an ordinary edit cleared the figure. Stored in English; the
+# history viewer shows each in Arabic (_EDIT_HISTORY_AR, src/13-filters-helpers.js): keep the two in step.
+LYD_FIGURE_CAUSES = {
+    "receipt_closed": "Receipt canceled or lost",
+    "receipt_paid": "Receipt paid; a stop had already kept this debt in dollars",
+    "company_coverage": "Covered by the company; a stop had already kept this debt in dollars",
+}
+
+
+def _financial_note_lyd_figure_cleared(
+    before: dict[str, Any], after: dict[str, Any], cause: str, *, actor_name: str = ""
+) -> int:
+    """Keep in ``after``'s edit history the old dinar figure this write cleared; its cents, else 0 (u1#3).
+
+    docs/DATA_COMPATIBILITY.md: the figure stays in the ad's edit history. The old-debt
+    route and an ordinary edit record their own clearing (server/legacy_lyd_debt.py);
+    a receipt cancel ("receipt_closed") and the twin drops of a settle or delivery
+    completion ("receipt_paid") or a receipt coverage ("company_coverage") call this on
+    the row they are about to save. It appends an "Old LYD Debt" change ("50.00 LYD" to
+    "0.00 LYD") and its cause, by ``actor_name`` or "System". The figure is the LYD-only
+    mirror no trusted rate prices (_financial_unpriced_lyd_figure) or, for the cancel,
+    an active refund's stash of it. A twin drop records only a twin, whichever line of
+    the writer cleared it (a settle that funds the ad in full flips it Paid and clears
+    the mirror itself). A priced mirror the readers counted went with its receipt like
+    a due row and is not this figure. Never raises: junk reads as nothing cleared.
+    """
+    if not isinstance(before, dict) or not isinstance(after, dict) or cause not in LYD_FIGURE_CAUSES:
+        return 0
+    try:
+        receipt_id = _financial_unpriced_lyd_figure(before)
+        if (
+            receipt_id
+            and (cause == "receipt_closed" or _financial_lyd_twin_anchored(before, receipt_id))
+            and _financial_minor(after.get("dueAmountToUseLYD"), "stored due allocation") == 0
+        ):
+            lyd = _financial_minor(before.get("dueAmountToUseLYD"), "stored due allocation")
+        elif (
+            cause == "receipt_closed"
+            and str(before.get("refundType") or "None") in {"Full", "Partial"}
+            and _financial_minor(after.get("refundDueLegacyLYD"), "stored refund legacy due") == 0
+        ):
+            lyd = _financial_minor(before.get("refundDueLegacyLYD"), "stored refund legacy due")
+        else:
+            return 0
+    except (HTTPException, TypeError, ValueError, ArithmeticError):
+        return 0
+    if lyd <= 0:
+        return 0
+    history = list(after.get("editHistory")) if isinstance(after.get("editHistory"), list) else []
+    history.append({
+        "editedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "editedBy": " ".join(str(actor_name or "").split())[:120] or "System",
+        "changes": [
+            {"field": OLD_LYD_DEBT_FIELD, "from": f"{Decimal(lyd) / Decimal(100):.2f} LYD", "to": "0.00 LYD"},
+            {"field": OLD_LYD_DEBT_REASON_FIELD, "from": "—", "to": LYD_FIGURE_CAUSES[cause]},
+        ],
+    })
+    after["editHistory"] = history
+    after["editCount"] = len(history)
+    return lyd
+
+
 def _financial_refund_lyd_fields(
     existing: dict[str, Any], *, folded: bool, refund_active: bool, releases_all: bool
 ) -> dict[str, Any]:
@@ -396,9 +563,26 @@ def _financial_ad_holds_due_promise(ad: dict[str, Any], receipt_id: str) -> bool
     The baselines are read exactly like the paid-settle discovery and the
     bounded startup scan read them. Discovery only: a frozen baseline is not
     committed money, so no balance or capacity reader may count it.
+
+    An LYD-only debt no trusted rate prices (_financial_unpriced_lyd_debt), and a
+    Full/Partial refund's stash of one (refundDueLegacyLYD), lean on the receipt
+    too although the readers count them as $0: a canceled receipt carries no debt
+    at any rate, so the cancel may clear them without guessing a rate (u1#3).
     """
     if _financial_ad_due_usage(ad, receipt_id) > 0:
         return True
+    if receipt_id and _financial_unpriced_lyd_debt(ad) == receipt_id:
+        return True
+    try:
+        if (
+            str(ad.get("refundType") or "None") in {"Full", "Partial"}
+            and receipt_id
+            and _financial_legacy_due_receipt_id(ad) == receipt_id
+            and _financial_minor(ad.get("refundDueLegacyLYD"), "stored refund legacy due") > 0
+        ):
+            return True
+    except HTTPException:
+        pass  # a junk stash is no money and never blocks the cancel
     stop_baseline = ad.get("stopAllocationBaseline")
     if isinstance(stop_baseline, dict):
         if _financial_allocation_map(stop_baseline.get("due")).get(receipt_id, 0) > 0:

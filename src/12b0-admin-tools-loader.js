@@ -3,6 +3,7 @@
 // when an Admin session renders, a bilingual loading/retry card meanwhile; every
 // cross-bundle call is typeof-guarded. Redraws on arrival only once init() settles
 // (its last render() draws an earlier one; before, render() drew the sign-in form).
+// The old LYD-debt dialog (16b, u1#3) ships here too: every session may load it.
 
 let _adminToolsBundlePromise = null;
 let _adminToolsBundleState = 'unloaded'; // 'loading' | 'ready' | 'failed'
@@ -28,6 +29,17 @@ function _adminToolsBundleUrl() {
 
 function adminToolsBundleReady() {
   return typeof renderControlCenterView === 'function' && typeof showPageMergeDialog === 'function' && typeof renderProfitabilityPanel === 'function';
+}
+
+// u1#3: the one way startup code reaches the old-debt dialog. 'price' | 'release' once the ad changed, else false.
+async function resolveAdOldLydDebt(adId, options = {}) {
+  const ad = (state.ads || []).find(row => row && !row._deleted && String(row.id) === String(adId));
+  if (!ad || (!options.force && !getAdUnpricedLydDebtReceiptId(ad)) || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) return false;
+  try { await ensureAdminToolsLoaded(); } catch (_) {}
+  if (typeof resolveAdOldLydDebtNow === 'function') return resolveAdOldLydDebtNow(adId, options);
+  const isAr = state.language === 'ar';
+  showNotification(isAr ? 'لم يُحفظ الدين القديم' : 'Old Debt Not Saved', isAr ? 'تعذر تحميل نافذة الدين القديم. تحقق من الاتصال ثم أعد المحاولة.' : "Couldn't load the old debt window. Check your connection and try again.", 'error');
+  return false;
 }
 
 // Views whose HTML changes once the bundle exists (merge buttons, Control Center).

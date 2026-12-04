@@ -5226,6 +5226,8 @@ function getCustomerCoverableAdDebt(customerId, statsIndex = null) {
       || String(ad.receiptId || '').trim()
       || String(ad.linkedDeliveryReceiptId || '').trim()
     )) return;
+    // u1#3: an old LYD-only debt's dollars are unknown until it is priced ("old_lyd_debt_needs_rate").
+    if (getAdUnpricedLydDebtReceiptId(ad)) return;
     // Only FINAL spend is coverable (server FINAL_AD_STATUSES): a running ad's budget is not spend yet.
     if (!['stopped', 'completed', 'canceled', 'cancelled', 'lost'].includes(String(ad.status || '').trim().toLowerCase())) return;
     // STATUS-AWARE spend (getAdSpendUSD) — the same number the customer
@@ -6384,6 +6386,11 @@ const _EDIT_HISTORY_AR = { __proto__: null, Customer: 'العميل', Page: 'ا�
   'Payment Status': 'حالة الدفع', 'Delivery Status': 'حالة التوصيل', 'Ad Status': 'حالة الإعلان', 'Start Date': 'تاريخ البداية',
   'End Date': 'تاريخ النهاية', 'Serial Number': 'رقم الوصل', 'Phone Number': 'رقم الهاتف', Payments: 'الدفعات',
   'Receipt Funding': 'تمويل الوصولات', 'Funding Receipt': 'وصل التمويل', 'Ad Links': 'روابط الإعلان',
+  'Old LYD Debt': 'الدين القديم بالدينار', 'Old LYD Debt Release Reason': 'سبب إسقاط الدين القديم',
+  // Why a receipt cancel or a twin drop cleared the old figure (server/financial_core.py LYD_FIGURE_CAUSES).
+  'Receipt canceled or lost': 'أُلغي الوصل أو فُقد',
+  'Receipt paid; a stop had already kept this debt in dollars': 'دُفع الوصل؛ وكان إيقاف سابق قد حفظ هذا الدين بالدولار',
+  'Covered by the company; a stop had already kept this debt in dollars': 'غطّته الشركة؛ وكان إيقاف سابق قد حفظ هذا الدين بالدولار',
   paid: 'مدفوع', not_paid: 'غير مدفوع', payment: 'الدفعات', allocation: 'التخصيصات', link: 'الروابط' };
 function _editHistoryFieldLabel(field) {
   const text = _adEditHistoryText(field, 'Field');
@@ -6397,6 +6404,11 @@ function _editHistoryValueText(value, field) {
   if (state.language !== 'ar') return text;
   if (text === 'None' || text === 'N/A') return '—';
   if (/Status|Method/.test(field)) return trMethod(trStatus(_EDIT_HISTORY_AR[text] || text));
+  if (field === 'Old LYD Debt') {
+    return text.replace(/; ([\d.,]+) USD recorded/g, '؛ سُجّل $1 $').replace(/; ([\d.,]+) USD covered by the company/g, '؛ غطّت الشركة $1 $')
+      .replace(/ LYD/g, ' د.ل').replace(/ USD/g, ' $');
+  }
+  if (field === 'Old LYD Debt Release Reason') return _EDIT_HISTORY_AR[text] || text;  // a reason a person typed stays as typed
   return text.replace(/(\d+) (payment|allocation|link)\(s\)/g, (_, count, word) => `${_EDIT_HISTORY_AR[word]}: ${count}`);
 }
 
@@ -7330,6 +7342,13 @@ function isVersionConflict409(error) {
 function describe409(error, conflictText) {
   if (isVersionConflict409(error)) return conflictText;
   const detail = String(error?.message || '');
+  // u1#3: an unsettle refusal names the ad that blocks it after its text (an id this device knows: with its customer).
+  const named = /^(A receipt funding an ad that owes another receipt must remain paid|This ad's old LYD debt has no usable exchange rate[^:]*): ([\s\S]+)$/.exec(detail);
+  if (named) {
+    const ad = (state.ads || []).find(row => row && !row._deleted && String(row.id) === named[2]);
+    const customer = ad && (state.customers || []).find(row => row && String(row.id) === String(ad.customerId || ''));
+    return `${describe409({ status: 409, message: named[1] }, conflictText)} ${state.language === 'ar' ? 'إعلان' : 'Ad'}: ${named[2]}${customer?.name ? ` (${customer.name})` : ''}`;
+  }
   if (/destroyed receipt is locked/i.test(detail)) {
     return state.language === 'ar'
       ? 'هذا الوصل تالف ورقمه مقفول — لا يمكن تغييره. احذف السجل إذا أردت تحرير الرقم.'
@@ -7598,6 +7617,15 @@ async function saveRefund() {
   const refundStatus = document.getElementById('refund-status').value;
   const amountUSD = parseFloat(ad.amountUSD) || 0;
   const refundActive = ['Full', 'Partial'].includes(String(ad.refundType || ''));
+  // u1#3, local mode: a new refund priced an old LYD debt at today's rate (a guess); the dialog prices it first.
+  if (!isServerModeEnabled() && refundType !== 'None' && !refundActive && getAdUnpricedLydDebtReceiptId(ad)) {
+    const isAr = state.language === 'ar', done = await resolveAdOldLydDebt(adId, { force: true });
+    if (done) closeModal();
+    showNotification(isAr ? 'تعذر حفظ الاسترجاع' : 'Refund Not Saved', !done ? _serverRefusalText(OLD_LYD_DEBT_REFUSAL) : isAr
+      ? `${done === 'release' ? 'أُسقط الدين القديم' : 'سُجّل الدين القديم'}. افتح الاسترجاع مرة أخرى لاسترجاع هذا الإعلان.`
+      : `The old debt is now ${done === 'release' ? 'released' : 'recorded'}. Open Refund again to refund this ad.`, done ? 'info' : 'error');
+    return;
+  }
   // Local mode refunds from what the ad still holds (a stopped ad's spend, not its budget). A server save sends
   // the typed amount capped at the budget as before: the server applies that rule itself.
   const effectiveUSD = getAdRefundEffectiveUSD(ad);

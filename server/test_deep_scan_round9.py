@@ -140,7 +140,7 @@ def test_audit_cleanup_keeps_money_history_and_records_itself():
 def test_retention_defaults_match_the_ui_promise():
     assert main.AUDIT_LOG_RETENTION_DAYS >= 365
     assert main.AUDIT_LOG_MAX_RECORDS >= 500_000
-    for action in ("close", "unlock", "company_coverage", "cleanup"):
+    for action in ("close", "unlock", "company_coverage", "cleanup", "legacyLydDebt"):  # legacyLydDebt: u1#3
         assert f"'{action}'" in main._AUDIT_KEEP_ACTIONS
 
 

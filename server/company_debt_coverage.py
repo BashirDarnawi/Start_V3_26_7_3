@@ -28,11 +28,14 @@ from .financial_core import (
     _financial_ad_general_usage,
     _financial_ad_payment_status,
     _financial_allocation_map,
+    _financial_drop_orphaned_lyd_twin,
     _financial_legacy_due_receipt_id,
     _financial_minor,
+    _financial_note_lyd_figure_cleared,
     _financial_outgoing,
     _financial_rowless_driver_gap,
     _financial_rows_from_allocation_map,
+    _financial_unpriced_lyd_debt,
     _financial_usd,
 )
 from .meta_ads import _rate_limit_or_429
@@ -164,6 +167,9 @@ def _move_coverage_baselines(
             if legacy_id == receipt_id:
                 next_baseline["dueLegacy"] = _financial_usd(legacy - (moved_minor - from_rows))
             updated["stopAllocationBaseline"] = next_baseline
+    # u1#3: a rowless Driver twin's live LYD mirrored the share just covered; left behind it would read as a debt.
+    _financial_drop_orphaned_lyd_twin(source, updated)
+    _financial_note_lyd_figure_cleared(source, updated, "company_coverage")  # the ad's history keeps the figure
 
 
 def plan_company_debt_coverage(
@@ -443,6 +449,8 @@ def coverable_ad_debt_detail(
         or str(ad.get("linkedDeliveryReceiptId") or "").strip()
     ):
         return ("rowless_legacy_ad_charged_to_its_linked_receipt", 0)
+    if _financial_unpriced_lyd_debt(ad):  # u1#3: its dollars are unknown until the office prices it (legacy-lyd-debt)
+        return ("old_lyd_debt_needs_rate", 0)
     status = str(ad.get("status") or "").strip().lower()
     if status in {"pending", "paused"}:
         return (f"ad_{status}_has_not_spent_yet", 0)
@@ -670,6 +678,70 @@ def restore_released_due_baselines(
         if not tied:
             raise HTTPException(status_code=409, detail=UNTIED_RETURN_REFUSAL)
     return updated
+
+
+def unassigned_coverage_minor(
+    receipt: dict[str, Any] | None, receipt_id: str, ad_rows: Iterable[Any], row_data: Callable[[Any], dict[str, Any]]
+) -> int:
+    """Company coverage of a receipt that no ad's company row holds yet (``unassignedAmountMinorUSD``, as it stands).
+
+    The receipt's companyCoveredUSD minus every live ad's company row on it. Junk
+    reads as 0: nothing is assigned from coverage this cannot measure.
+    """
+    if not isinstance(receipt, dict) or receipt.get("companyCoveredUSD") is None or not receipt_id:
+        return 0
+    try:
+        covered = _financial_minor(receipt.get("companyCoveredUSD"), "stored companyCoveredUSD")
+        assigned = 0
+        for row in ad_rows:
+            data = row_data(row)
+            if str(data.get("recordType") or "") != "receipt":
+                assigned += _financial_allocation_map(data.get("companyFundingAllocations")).get(receipt_id, 0)
+    except HTTPException:
+        return 0
+    return max(covered - assigned, 0)
+
+
+def record_coverage_assignment(
+    conn: Any,
+    *,
+    actor_id: str,
+    ad_id: str,
+    customer_id: str,
+    receipt_id: str,
+    amount_minor: int,
+    trigger: str,
+    ctx: dict[str, Any],
+) -> None:
+    """Book coverage a receipt already had landing on one of its ads later, as its company row.
+
+    Receipt coverage cannot see an old LYD-only ad debt without a rate, so the
+    company's money for that share stays unassigned on the receipt. When the debt
+    is priced (server/legacy_lyd_debt.py) the share becomes the ad's company row,
+    as the coverage would have made it. No company money moves: the signed ledger
+    value is 0 and companyCoveredUSD stays; this line names the ad that holds it.
+    """
+    record = {
+        "recordType": "companyDebtCoverage",
+        "entryType": "assign",
+        "trigger": trigger,
+        "receiptId": receipt_id,
+        "adId": ad_id,
+        "customerId": customer_id,
+        "amountMinorUSD": 0,
+        "assignedMinorUSD": int(amount_minor),
+        "assignedUSD": _financial_usd(int(amount_minor)),
+        "reason": "Company coverage left unassigned on the receipt now funds this ad",
+        "actorId": actor_id,
+        "coveredAt": ctx["iso_utc"](),
+        "allocations": [{"adId": ad_id, "amountMinorUSD": int(amount_minor)}],
+        "customerPayment": False,
+        "countsAsCustomerRevenue": False,
+        "source": "company_funds",
+    }
+    ctx["insert_entity_in_transaction"](
+        conn, RECEIPT_COMPANY_COVERAGE_COLLECTION, new_id("receiptCompanyCoverage"), record, actor_id
+    )
 
 
 def release_company_coverage(

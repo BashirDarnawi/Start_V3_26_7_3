@@ -58,7 +58,8 @@
       "12a-analytics-profit.js",
       "12b-control-center.js",
       "12b1-permission-text-ar.js",
-      "13b-merge-tools.js"
+      "13b-merge-tools.js",
+      "16b-old-lyd-debt.js"
     ],
     "meta-tools.js": [
       "15d-meta-ads.js"

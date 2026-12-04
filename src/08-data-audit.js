@@ -247,6 +247,85 @@ function _localLegacyDueMinor(ad) {
   return _localFundingMinor(lyd / rate);
 }
 
+// u1#3: the receipt of an old Not Paid Driver/In-Shop debt kept ONLY in dueAmountToUseLYD, no trusted rate, else ''.
+// Stop, relink, edit, unsettle refuse (R1) until the dialog (16b) prices or releases it. Twin of _financial_unpriced_lyd_debt.
+const OLD_LYD_DEBT_REFUSAL = "This ad's old LYD debt has no usable exchange rate; the office must set its rate on the ad first";
+function _oldLydRateTrusted(raw) {  // _financial_trusted_rate: not blank, junk, 1, <= 0.001 or > 1000
+  const text = typeof raw === 'number' ? String(raw) : typeof raw === 'string' ? raw.trim() : '';
+  const rate = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(text) ? Number(text) : NaN;
+  return Number.isFinite(rate) && rate > 0.001 && rate <= 1000 && rate !== 1;
+}
+function _oldLydRowsMap(rows) {  // _financial_allocation_map: rows without a receipt are skipped, junk amounts throw
+  const map = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const rid = row && typeof row === 'object' && !Array.isArray(row) ? String(row.receiptId || '') : '';
+    if (rid) map.set(rid, (map.get(rid) || 0) + _localFundingMinor(row.amountUSD));
+  }
+  return map;
+}
+function _oldLydFigureReceiptId(ad) {  // _financial_unpriced_lyd_figure: the figure, twin or not
+  try {
+    if (!ad || typeof ad !== 'object' || getAdPaymentState(ad) !== 'not_paid' || !ad.dueAmountToUseLYD
+        || !['driver', 'in_shop'].includes(String(ad.collectionMethod || '')) || _oldLydRateTrusted(ad.exchangeRate)) return '';
+    // The server reads 'pending_setup' by isPaid alone (getAdPaymentState calls it not paid).
+    if (String(ad.paymentStatus ?? '').trim().toLowerCase().replace(/[‘’']/g, '').replace(/[\s-]+/g, '_')
+      .replace(/_+/g, '_') === 'pending_setup' && ad.isPaid !== false) return '';
+    const rid = _legacyDueReceiptIdForAd(ad);
+    if (!rid || _oldLydRowsMap(ad.dueAllocations).size || _localFundingMinor(ad.dueAmountToUseUSD) !== 0
+        || _localFundingMinor(ad.dueAmountToUseLYD) <= 0) return '';
+    return rid;
+  } catch (_) {
+    return '';
+  }
+}
+// _financial_lyd_twin_anchored: a stop before 2026-07-23 froze the debt in USD in its baseline, so the LYD is its twin.
+function _oldLydTwinAnchored(ad, rid) {
+  const base = ad && ad.stopAllocationBaseline;
+  if (!rid || !base || typeof base !== 'object' || Array.isArray(base)) return false;
+  try {
+    return (_oldLydRowsMap(base.due).get(rid) || 0) > 0
+      || (String(base.dueLegacyReceiptId || rid) === rid && _localFundingMinor(base.dueLegacy) > 0);
+  } catch (_) {
+    return true;  // junk baseline money never turns a row into a guarded debt
+  }
+}
+function getAdUnpricedLydDebtReceiptId(ad) {
+  const rid = _oldLydFigureReceiptId(ad);
+  return rid && !_oldLydTwinAnchored(ad, rid) ? rid : '';
+}
+// _financial_lyd_figure_live: the due reader counts the LYD (no due row, $0 USD mirror, a receipt, a trusted rate), or it is that debt.
+function _oldLydFigureLive(ad) {
+  try {
+    if (getAdUnpricedLydDebtReceiptId(ad)) return true;
+    if (!_legacyDueReceiptIdForAd(ad) || _oldLydRowsMap(ad.dueAllocations).size || _localFundingMinor(ad.dueAmountToUseUSD) !== 0
+        || !_oldLydRateTrusted(ad.exchangeRate)) return false;
+    return Math.floor(_localFundingMinor(ad.dueAmountToUseLYD) / Number(String(ad.exchangeRate).trim()) + 0.5) > 0;
+  } catch (_) {
+    return false;
+  }
+}
+// _financial_drop_orphaned_lyd_twin: a write that consumed the baseline share drops the twin it mirrored.
+function _dropOrphanedLydTwin(before, after) {
+  const rid = _oldLydFigureReceiptId(before);
+  if (rid && _oldLydTwinAnchored(before, rid) && !_oldLydTwinAnchored(after, rid) && _oldLydFigureReceiptId(after) === rid) {
+    after.dueAmountToUseLYD = 0;
+  }
+}
+function isOldLydDebtRefusal(error) {
+  return error?.status === 409 && String(error?.message || '').startsWith(OLD_LYD_DEBT_REFUSAL);
+}
+function oldLydDebtError() {
+  return Object.assign(new Error(OLD_LYD_DEBT_REFUSAL), { status: 409 });
+}
+// The ad an unsettle refusal names (the server's _ad_label): its title, else its Meta name, else its id.
+function _oldLydAdLabel(ad) {
+  for (const key of ['title', 'metaAdName']) {
+    const label = typeof ad?.[key] === 'string' ? ad[key].split(/\s+/).filter(Boolean).join(' ').slice(0, 120) : '';
+    if (label) return label;
+  }
+  return String(ad?.id || '');
+}
+
 // Legacy debt rows kept the promise in dueAmountToUseUSD/LYD. Its receipt: a Driver ad's
 // linkedDeliveryReceiptId (oldest rows: receiptId), an In-Shop ad's receiptId; balance readers honor
 // that fallback like settlement does. A zero-amount link is provenance only, never money.
@@ -477,6 +556,7 @@ function planLocalReceiptPaidAdUpdates(receiptId, nextReceipt = null) {
       lastUpdated: now,
       _lastModified: getMonotonicTime()
     });
+    _dropOrphanedLydTwin(ad, next);  // u1#3, as the server's settle cascade
     const plan = { index, data: next };
     plans.push(plan);
     plannedById.set(String(ad.id || ''), next);
@@ -535,6 +615,14 @@ function planLocalReceiptDebtAdUpdates(receiptId, nextReceipt = null) {
     if (['Stopped', 'Canceled', 'Completed', 'Lost'].includes(String(ad.status || ''))
         || (ad.refundType && String(ad.refundType) !== 'None')) {
       throw new Error('A receipt funding a finished or refunded ad must remain paid');
+    }
+    // u1#3, as the server: an old LYD debt on another open receipt stays there, else it is priced first; both name the ad.
+    const oldDebtRid = getAdUnpricedLydDebtReceiptId(ad);
+    if (oldDebtRid) {
+      const held = (state.receipts || []).find(row => row && String(row.id) === oldDebtRid);
+      const open = held && !held._deleted && !['Canceled', 'Lost', 'Destroyed'].includes(String(held.status || ''))
+        && String(held.deliveryStatus || '') !== 'Canceled';
+      throw new Error(`${oldDebtRid !== rid && open ? 'A receipt funding an ad that owes another receipt must remain paid' : OLD_LYD_DEBT_REFUSAL}: ${_oldLydAdLabel(ad)}`);
     }
     const due = _localFundingMap(ad.dueAllocations);
     for (const key of due.keys()) {
@@ -1744,6 +1832,8 @@ const _SERVER_REFUSAL_AR = [
   ['Collected amount far exceeds the delivery debt', 'المبلغ المحصّل أكبر بكثير من دين التوصيل. تأكد من المبلغ (ربما أصفار زائدة) أو اطلب تأكيد المكتب.', 'The collected amount is far above the delivery debt. Check the amount (extra zeros?) or ask the office to confirm.'],
   ['Linked ad debt has no usable exchange rate', 'دين الإعلان المرتبط بهذا الوصل ليس له سعر صرف صالح، فلا يمكن احتساب المبلغ المحصّل. اطلب من المكتب تحديد سعر صرف الوصل ثم أعد المحاولة.', "The ad debt linked to this receipt has no usable exchange rate, so the collected cash cannot be counted. Ask the office to set the receipt's exchange rate, then try again."],
   ['Delivery debt has no usable exchange rate', 'دين هذا الوصل مسجّل بالدولار بلا سعر صرف صالح، فلا يمكن احتساب المبلغ المحصّل. اطلب من المكتب تحديد سعر صرف الوصل ثم أعد المحاولة.', "This receipt's debt is recorded in dollars with no usable exchange rate, so the collected cash cannot be counted. Ask the office to set the receipt's exchange rate, then try again."],
+  // u1#3 (stop, relink, edit, unsettle; describe409 adds the ad an unsettle names). The dialog's rows: 16b.
+  ["This ad's old LYD debt has no usable exchange rate", 'على هذا الإعلان دين قديم بالدينار بلا سعر صرف. يجب أن يفتح من يملك صلاحية تعديل الإعلانات الإعلانَ ويختار «تحديد سعر الدين القديم»، ثم أعد المحاولة.', 'This ad still owes an old debt in dinars that has no exchange rate. Someone who can edit ads must open the ad and choose Set old debt rate, then try again.'],
   ['An accepted delivery job cannot move back', 'التوصيل المقبول لا يعود إلى «بحاجة توصيل»؛ ألغِه أو احذف المهمة.'],
   ['A finished delivery job keeps its driver', 'التوصيل المنتهي يبقى مع سائقه ولا يُحوَّل إلى سائق آخر.'],
   [/^(Assign an|deliveryPersonId must be an) active delivery user.*/, 'اختر سائق توصيل نشطاً.']

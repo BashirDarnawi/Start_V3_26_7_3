@@ -7720,6 +7720,85 @@ function _localLegacyDueMinor(ad) {
   return _localFundingMinor(lyd / rate);
 }
 
+// u1#3: the receipt of an old Not Paid Driver/In-Shop debt kept ONLY in dueAmountToUseLYD, no trusted rate, else ''.
+// Stop, relink, edit, unsettle refuse (R1) until the dialog (16b) prices or releases it. Twin of _financial_unpriced_lyd_debt.
+const OLD_LYD_DEBT_REFUSAL = "This ad's old LYD debt has no usable exchange rate; the office must set its rate on the ad first";
+function _oldLydRateTrusted(raw) {  // _financial_trusted_rate: not blank, junk, 1, <= 0.001 or > 1000
+  const text = typeof raw === 'number' ? String(raw) : typeof raw === 'string' ? raw.trim() : '';
+  const rate = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(text) ? Number(text) : NaN;
+  return Number.isFinite(rate) && rate > 0.001 && rate <= 1000 && rate !== 1;
+}
+function _oldLydRowsMap(rows) {  // _financial_allocation_map: rows without a receipt are skipped, junk amounts throw
+  const map = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const rid = row && typeof row === 'object' && !Array.isArray(row) ? String(row.receiptId || '') : '';
+    if (rid) map.set(rid, (map.get(rid) || 0) + _localFundingMinor(row.amountUSD));
+  }
+  return map;
+}
+function _oldLydFigureReceiptId(ad) {  // _financial_unpriced_lyd_figure: the figure, twin or not
+  try {
+    if (!ad || typeof ad !== 'object' || getAdPaymentState(ad) !== 'not_paid' || !ad.dueAmountToUseLYD
+        || !['driver', 'in_shop'].includes(String(ad.collectionMethod || '')) || _oldLydRateTrusted(ad.exchangeRate)) return '';
+    // The server reads 'pending_setup' by isPaid alone (getAdPaymentState calls it not paid).
+    if (String(ad.paymentStatus ?? '').trim().toLowerCase().replace(/[‘’']/g, '').replace(/[\s-]+/g, '_')
+      .replace(/_+/g, '_') === 'pending_setup' && ad.isPaid !== false) return '';
+    const rid = _legacyDueReceiptIdForAd(ad);
+    if (!rid || _oldLydRowsMap(ad.dueAllocations).size || _localFundingMinor(ad.dueAmountToUseUSD) !== 0
+        || _localFundingMinor(ad.dueAmountToUseLYD) <= 0) return '';
+    return rid;
+  } catch (_) {
+    return '';
+  }
+}
+// _financial_lyd_twin_anchored: a stop before 2026-07-23 froze the debt in USD in its baseline, so the LYD is its twin.
+function _oldLydTwinAnchored(ad, rid) {
+  const base = ad && ad.stopAllocationBaseline;
+  if (!rid || !base || typeof base !== 'object' || Array.isArray(base)) return false;
+  try {
+    return (_oldLydRowsMap(base.due).get(rid) || 0) > 0
+      || (String(base.dueLegacyReceiptId || rid) === rid && _localFundingMinor(base.dueLegacy) > 0);
+  } catch (_) {
+    return true;  // junk baseline money never turns a row into a guarded debt
+  }
+}
+function getAdUnpricedLydDebtReceiptId(ad) {
+  const rid = _oldLydFigureReceiptId(ad);
+  return rid && !_oldLydTwinAnchored(ad, rid) ? rid : '';
+}
+// _financial_lyd_figure_live: the due reader counts the LYD (no due row, $0 USD mirror, a receipt, a trusted rate), or it is that debt.
+function _oldLydFigureLive(ad) {
+  try {
+    if (getAdUnpricedLydDebtReceiptId(ad)) return true;
+    if (!_legacyDueReceiptIdForAd(ad) || _oldLydRowsMap(ad.dueAllocations).size || _localFundingMinor(ad.dueAmountToUseUSD) !== 0
+        || !_oldLydRateTrusted(ad.exchangeRate)) return false;
+    return Math.floor(_localFundingMinor(ad.dueAmountToUseLYD) / Number(String(ad.exchangeRate).trim()) + 0.5) > 0;
+  } catch (_) {
+    return false;
+  }
+}
+// _financial_drop_orphaned_lyd_twin: a write that consumed the baseline share drops the twin it mirrored.
+function _dropOrphanedLydTwin(before, after) {
+  const rid = _oldLydFigureReceiptId(before);
+  if (rid && _oldLydTwinAnchored(before, rid) && !_oldLydTwinAnchored(after, rid) && _oldLydFigureReceiptId(after) === rid) {
+    after.dueAmountToUseLYD = 0;
+  }
+}
+function isOldLydDebtRefusal(error) {
+  return error?.status === 409 && String(error?.message || '').startsWith(OLD_LYD_DEBT_REFUSAL);
+}
+function oldLydDebtError() {
+  return Object.assign(new Error(OLD_LYD_DEBT_REFUSAL), { status: 409 });
+}
+// The ad an unsettle refusal names (the server's _ad_label): its title, else its Meta name, else its id.
+function _oldLydAdLabel(ad) {
+  for (const key of ['title', 'metaAdName']) {
+    const label = typeof ad?.[key] === 'string' ? ad[key].split(/\s+/).filter(Boolean).join(' ').slice(0, 120) : '';
+    if (label) return label;
+  }
+  return String(ad?.id || '');
+}
+
 // Legacy debt rows kept the promise in dueAmountToUseUSD/LYD. Its receipt: a Driver ad's
 // linkedDeliveryReceiptId (oldest rows: receiptId), an In-Shop ad's receiptId; balance readers honor
 // that fallback like settlement does. A zero-amount link is provenance only, never money.
@@ -7950,6 +8029,7 @@ function planLocalReceiptPaidAdUpdates(receiptId, nextReceipt = null) {
       lastUpdated: now,
       _lastModified: getMonotonicTime()
     });
+    _dropOrphanedLydTwin(ad, next);  // u1#3, as the server's settle cascade
     const plan = { index, data: next };
     plans.push(plan);
     plannedById.set(String(ad.id || ''), next);
@@ -8008,6 +8088,14 @@ function planLocalReceiptDebtAdUpdates(receiptId, nextReceipt = null) {
     if (['Stopped', 'Canceled', 'Completed', 'Lost'].includes(String(ad.status || ''))
         || (ad.refundType && String(ad.refundType) !== 'None')) {
       throw new Error('A receipt funding a finished or refunded ad must remain paid');
+    }
+    // u1#3, as the server: an old LYD debt on another open receipt stays there, else it is priced first; both name the ad.
+    const oldDebtRid = getAdUnpricedLydDebtReceiptId(ad);
+    if (oldDebtRid) {
+      const held = (state.receipts || []).find(row => row && String(row.id) === oldDebtRid);
+      const open = held && !held._deleted && !['Canceled', 'Lost', 'Destroyed'].includes(String(held.status || ''))
+        && String(held.deliveryStatus || '') !== 'Canceled';
+      throw new Error(`${oldDebtRid !== rid && open ? 'A receipt funding an ad that owes another receipt must remain paid' : OLD_LYD_DEBT_REFUSAL}: ${_oldLydAdLabel(ad)}`);
     }
     const due = _localFundingMap(ad.dueAllocations);
     for (const key of due.keys()) {
@@ -9217,6 +9305,8 @@ const _SERVER_REFUSAL_AR = [
   ['Collected amount far exceeds the delivery debt', 'المبلغ المحصّل أكبر بكثير من دين التوصيل. تأكد من المبلغ (ربما أصفار زائدة) أو اطلب تأكيد المكتب.', 'The collected amount is far above the delivery debt. Check the amount (extra zeros?) or ask the office to confirm.'],
   ['Linked ad debt has no usable exchange rate', 'دين الإعلان المرتبط بهذا الوصل ليس له سعر صرف صالح، فلا يمكن احتساب المبلغ المحصّل. اطلب من المكتب تحديد سعر صرف الوصل ثم أعد المحاولة.', "The ad debt linked to this receipt has no usable exchange rate, so the collected cash cannot be counted. Ask the office to set the receipt's exchange rate, then try again."],
   ['Delivery debt has no usable exchange rate', 'دين هذا الوصل مسجّل بالدولار بلا سعر صرف صالح، فلا يمكن احتساب المبلغ المحصّل. اطلب من المكتب تحديد سعر صرف الوصل ثم أعد المحاولة.', "This receipt's debt is recorded in dollars with no usable exchange rate, so the collected cash cannot be counted. Ask the office to set the receipt's exchange rate, then try again."],
+  // u1#3 (stop, relink, edit, unsettle; describe409 adds the ad an unsettle names). The dialog's rows: 16b.
+  ["This ad's old LYD debt has no usable exchange rate", 'على هذا الإعلان دين قديم بالدينار بلا سعر صرف. يجب أن يفتح من يملك صلاحية تعديل الإعلانات الإعلانَ ويختار «تحديد سعر الدين القديم»، ثم أعد المحاولة.', 'This ad still owes an old debt in dinars that has no exchange rate. Someone who can edit ads must open the ad and choose Set old debt rate, then try again.'],
   ['An accepted delivery job cannot move back', 'التوصيل المقبول لا يعود إلى «بحاجة توصيل»؛ ألغِه أو احذف المهمة.'],
   ['A finished delivery job keeps its driver', 'التوصيل المنتهي يبقى مع سائقه ولا يُحوَّل إلى سائق آخر.'],
   [/^(Assign an|deliveryPersonId must be an) active delivery user.*/, 'اختر سائق توصيل نشطاً.']
@@ -23646,6 +23736,7 @@ function handleSmartSystemClick(systemId) {
 // when an Admin session renders, a bilingual loading/retry card meanwhile; every
 // cross-bundle call is typeof-guarded. Redraws on arrival only once init() settles
 // (its last render() draws an earlier one; before, render() drew the sign-in form).
+// The old LYD-debt dialog (16b, u1#3) ships here too: every session may load it.
 
 let _adminToolsBundlePromise = null;
 let _adminToolsBundleState = 'unloaded'; // 'loading' | 'ready' | 'failed'
@@ -23671,6 +23762,17 @@ function _adminToolsBundleUrl() {
 
 function adminToolsBundleReady() {
   return typeof renderControlCenterView === 'function' && typeof showPageMergeDialog === 'function' && typeof renderProfitabilityPanel === 'function';
+}
+
+// u1#3: the one way startup code reaches the old-debt dialog. 'price' | 'release' once the ad changed, else false.
+async function resolveAdOldLydDebt(adId, options = {}) {
+  const ad = (state.ads || []).find(row => row && !row._deleted && String(row.id) === String(adId));
+  if (!ad || (!options.force && !getAdUnpricedLydDebtReceiptId(ad)) || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) return false;
+  try { await ensureAdminToolsLoaded(); } catch (_) {}
+  if (typeof resolveAdOldLydDebtNow === 'function') return resolveAdOldLydDebtNow(adId, options);
+  const isAr = state.language === 'ar';
+  showNotification(isAr ? 'لم يُحفظ الدين القديم' : 'Old Debt Not Saved', isAr ? 'تعذر تحميل نافذة الدين القديم. تحقق من الاتصال ثم أعد المحاولة.' : "Couldn't load the old debt window. Check your connection and try again.", 'error');
+  return false;
 }
 
 // Views whose HTML changes once the bundle exists (merge buttons, Control Center).
@@ -29899,6 +30001,8 @@ function getCustomerCoverableAdDebt(customerId, statsIndex = null) {
       || String(ad.receiptId || '').trim()
       || String(ad.linkedDeliveryReceiptId || '').trim()
     )) return;
+    // u1#3: an old LYD-only debt's dollars are unknown until it is priced ("old_lyd_debt_needs_rate").
+    if (getAdUnpricedLydDebtReceiptId(ad)) return;
     // Only FINAL spend is coverable (server FINAL_AD_STATUSES): a running ad's budget is not spend yet.
     if (!['stopped', 'completed', 'canceled', 'cancelled', 'lost'].includes(String(ad.status || '').trim().toLowerCase())) return;
     // STATUS-AWARE spend (getAdSpendUSD) — the same number the customer
@@ -31057,6 +31161,11 @@ const _EDIT_HISTORY_AR = { __proto__: null, Customer: 'العميل', Page: 'ا�
   'Payment Status': 'حالة الدفع', 'Delivery Status': 'حالة التوصيل', 'Ad Status': 'حالة الإعلان', 'Start Date': 'تاريخ البداية',
   'End Date': 'تاريخ النهاية', 'Serial Number': 'رقم الوصل', 'Phone Number': 'رقم الهاتف', Payments: 'الدفعات',
   'Receipt Funding': 'تمويل الوصولات', 'Funding Receipt': 'وصل التمويل', 'Ad Links': 'روابط الإعلان',
+  'Old LYD Debt': 'الدين القديم بالدينار', 'Old LYD Debt Release Reason': 'سبب إسقاط الدين القديم',
+  // Why a receipt cancel or a twin drop cleared the old figure (server/financial_core.py LYD_FIGURE_CAUSES).
+  'Receipt canceled or lost': 'أُلغي الوصل أو فُقد',
+  'Receipt paid; a stop had already kept this debt in dollars': 'دُفع الوصل؛ وكان إيقاف سابق قد حفظ هذا الدين بالدولار',
+  'Covered by the company; a stop had already kept this debt in dollars': 'غطّته الشركة؛ وكان إيقاف سابق قد حفظ هذا الدين بالدولار',
   paid: 'مدفوع', not_paid: 'غير مدفوع', payment: 'الدفعات', allocation: 'التخصيصات', link: 'الروابط' };
 function _editHistoryFieldLabel(field) {
   const text = _adEditHistoryText(field, 'Field');
@@ -31070,6 +31179,11 @@ function _editHistoryValueText(value, field) {
   if (state.language !== 'ar') return text;
   if (text === 'None' || text === 'N/A') return '—';
   if (/Status|Method/.test(field)) return trMethod(trStatus(_EDIT_HISTORY_AR[text] || text));
+  if (field === 'Old LYD Debt') {
+    return text.replace(/; ([\d.,]+) USD recorded/g, '؛ سُجّل $1 $').replace(/; ([\d.,]+) USD covered by the company/g, '؛ غطّت الشركة $1 $')
+      .replace(/ LYD/g, ' د.ل').replace(/ USD/g, ' $');
+  }
+  if (field === 'Old LYD Debt Release Reason') return _EDIT_HISTORY_AR[text] || text;  // a reason a person typed stays as typed
   return text.replace(/(\d+) (payment|allocation|link)\(s\)/g, (_, count, word) => `${_EDIT_HISTORY_AR[word]}: ${count}`);
 }
 
@@ -32003,6 +32117,13 @@ function isVersionConflict409(error) {
 function describe409(error, conflictText) {
   if (isVersionConflict409(error)) return conflictText;
   const detail = String(error?.message || '');
+  // u1#3: an unsettle refusal names the ad that blocks it after its text (an id this device knows: with its customer).
+  const named = /^(A receipt funding an ad that owes another receipt must remain paid|This ad's old LYD debt has no usable exchange rate[^:]*): ([\s\S]+)$/.exec(detail);
+  if (named) {
+    const ad = (state.ads || []).find(row => row && !row._deleted && String(row.id) === named[2]);
+    const customer = ad && (state.customers || []).find(row => row && String(row.id) === String(ad.customerId || ''));
+    return `${describe409({ status: 409, message: named[1] }, conflictText)} ${state.language === 'ar' ? 'إعلان' : 'Ad'}: ${named[2]}${customer?.name ? ` (${customer.name})` : ''}`;
+  }
   if (/destroyed receipt is locked/i.test(detail)) {
     return state.language === 'ar'
       ? 'هذا الوصل تالف ورقمه مقفول — لا يمكن تغييره. احذف السجل إذا أردت تحرير الرقم.'
@@ -32271,6 +32392,15 @@ async function saveRefund() {
   const refundStatus = document.getElementById('refund-status').value;
   const amountUSD = parseFloat(ad.amountUSD) || 0;
   const refundActive = ['Full', 'Partial'].includes(String(ad.refundType || ''));
+  // u1#3, local mode: a new refund priced an old LYD debt at today's rate (a guess); the dialog prices it first.
+  if (!isServerModeEnabled() && refundType !== 'None' && !refundActive && getAdUnpricedLydDebtReceiptId(ad)) {
+    const isAr = state.language === 'ar', done = await resolveAdOldLydDebt(adId, { force: true });
+    if (done) closeModal();
+    showNotification(isAr ? 'تعذر حفظ الاسترجاع' : 'Refund Not Saved', !done ? _serverRefusalText(OLD_LYD_DEBT_REFUSAL) : isAr
+      ? `${done === 'release' ? 'أُسقط الدين القديم' : 'سُجّل الدين القديم'}. افتح الاسترجاع مرة أخرى لاسترجاع هذا الإعلان.`
+      : `The old debt is now ${done === 'release' ? 'released' : 'recorded'}. Open Refund again to refund this ad.`, done ? 'info' : 'error');
+    return;
+  }
   // Local mode refunds from what the ad still holds (a stopped ad's spend, not its budget). A server save sends
   // the typed amount capped at the budget as before: the server applies that rule itself.
   const effectiveUSD = getAdRefundEffectiveUSD(ad);
@@ -38830,6 +38960,11 @@ function renderModal() {
       const stoppedFinalUSD = getFrozenFinalAdSpendUSD(adData) ?? getAdSpendUSD(adData);
       const stoppedCommittedUSD = getAdCommittedFundingTotalUSD(adData);
       const stoppedReturnedUSD = Math.max(stoppedPlannedUSD - stoppedFinalUSD, 0);
+      // u1#3: an old LYD-only debt blocks stop, edit and relink until its rate is set (or it is released).
+      const oldDebtRid = isEdit ? getAdUnpricedLydDebtReceiptId(adData) : '';
+      const oldDebtReceipt = oldDebtRid && state.receipts.find(r => r && !r._deleted && String(r.id) === oldDebtRid);
+      const oldDebtLabel = oldDebtReceipt ? Security.escapeHtml(String(oldDebtReceipt.serialNumber || oldDebtReceipt.finalReceiptNo || oldDebtReceipt.tempReceiptNo || oldDebtRid)) : '';
+      const oldDebtLyd = oldDebtRid ? fmtLyd(_localFundingMinor(adData.dueAmountToUseLYD) / 100) : '';
 
       if (visiblePages.length === 0) {
         modalContent = `
@@ -38925,6 +39060,18 @@ function renderModal() {
                     <div class="font-bold text-emerald-700 dark:text-emerald-300">${fmtUsd(stoppedReturnedUSD)}</div>
                   </div>
                 </div>
+              </div>
+            ` : ''}
+
+            ${oldDebtRid ? `
+              <div data-section="old-lyd-debt" role="status" class="flex flex-col gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950 sm:flex-row sm:items-start sm:justify-between dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-100">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 font-bold"><i data-lucide="coins" class="h-5 w-5 shrink-0"></i>${isArAd ? 'دين قديم بالدينار بلا سعر صرف' : 'Old debt in dinars without an exchange rate'}</div>
+                  <p class="mt-1 text-xs leading-relaxed">${isArAd
+                    ? `على هذا الإعلان ${oldDebtLyd}${oldDebtLabel ? ` على الوصل <bdi>${oldDebtLabel}</bdi>` : ''}، سُجّلت قبل أن يحفظ التطبيق المبالغ بالدولار. حتى يُحدَّد سعرها يحسبها التطبيق ${fmtUsd(0)}، فلا يمكن إيقاف الإعلان أو تعديله أو نقله إلى وصل آخر.`
+                    : `This ad still owes ${oldDebtLyd}${oldDebtLabel ? ` on receipt <bdi>${oldDebtLabel}</bdi>` : ''}, recorded before the app kept dollars. Until its rate is set the app counts it as ${fmtUsd(0)}, so the ad cannot be stopped, edited or moved to another receipt.`}</p>
+                </div>
+                ${canActOnRecord('ads', 'edit', adData.creatorId || adData.createdBy) ? `<button type="button" data-action="set-old-lyd-debt-rate" data-ad-id="${Security.escapeHtml(String(adData.id || ''))}" onclick="setOldLydDebtRateFromForm(this.dataset.adId)" class="min-h-11 shrink-0 rounded-xl bg-amber-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-500">${isArAd ? 'تحديد سعر الدين القديم' : 'Set old debt rate'}</button>` : ''}
               </div>
             ` : ''}
 
@@ -40985,8 +41132,8 @@ async function installAdFromServer(id) {
 }
 
 // An Edit Ad conflict: the newest copy (with its photos) goes into the open form for a fresh Save.
-// False when it cannot be shown: the form stays as typed.
-async function reloadAdFormAfterConflict(sent, stillOpen) {
+// False when it cannot be shown: the form stays as typed. oldDebt: the old-debt dialog changed it (u1#3).
+async function reloadAdFormAfterConflict(sent, stillOpen, oldDebt = '') {
   if (isServerModeEnabled()) await installAdFromServer(sent.id);
   const fresh = state.ads.find(a => a && !a._deleted && String(a.id) === String(sent.id));
   // Photos it cannot show would be replaced by the next Save (editAd will not open then either).
@@ -40997,10 +41144,53 @@ async function reloadAdFormAfterConflict(sent, stillOpen) {
   initAdFunding(fresh);
   renderModal();
   const isAr = state.language === 'ar';
+  if (oldDebt) {
+    showNotification(isAr ? 'تم تحديث الإعلان' : 'Ad Updated', isAr
+      ? `${oldDebt === 'release' ? 'أُسقط الدين القديم' : 'سُجّل الدين القديم بالدولار الآن'}. راجع التمويل ثم احفظ مرة أخرى.`
+      : `The old debt is now ${oldDebt === 'release' ? 'released' : 'recorded in dollars'}. Check the funding and save again.`, 'info');
+    return true;
+  }
   showNotification(isAr ? 'تعارض في التعديل' : 'Ad Changed', isAr
     ? 'تم تغيير هذا الإعلان من مستخدم آخر. حمّلنا أحدث نسخة — راجعه ثم احفظ مرة أخرى.'
     : 'This ad changed on another device. We loaded the latest version — check it and save again.', 'warning');
   return true;
+}
+
+// u1#3: a save refused for an old LYD debt runs the dialog and reloads the form (never a resave). True when handled.
+async function handleOldLydDebtRefusalInAdForm(error, submitData, stillOpen) {
+  if (!isOldLydDebtRefusal(error) || !submitData?.id || !stillOpen()) return false;
+  const done = await resolveAdOldLydDebt(submitData.id, { force: true });
+  if (!done) return false;
+  if (!(stillOpen() && await reloadAdFormAfterConflict(submitData, stillOpen, done))) render();
+  return true;
+}
+
+// The Edit Ad notice's "Set old debt rate": the dialog, then the open form shows the new funding.
+async function setOldLydDebtRateFromForm(adId) {
+  const sent = state.modalData, stillOpen = () => state.activeModal === 'ad' && state.modalData === sent;
+  const done = await resolveAdOldLydDebt(adId);
+  if (done && stillOpen()) await reloadAdFormAfterConflict(sent, stillOpen, done);
+}
+
+// u1#3, local mode as the server's settle_lyd_figure_after_edit: an old LYD debt kept Not Paid refuses (R1); marked Paid or
+// Won't Pay it is settled or written off; a figure no reader counts never comes back to life. Null, or what to record.
+function planLocalOldLydEdit(existing, next) {
+  const debtRid = getAdUnpricedLydDebtReceiptId(existing), status = getAdPaymentState(next);
+  let releaseReason = '';
+  if (debtRid) {
+    if (status === 'not_paid') throw oldLydDebtError();
+    releaseReason = status === 'paid' ? 'marked_paid' : 'marked_wont_pay';
+  } else if (existing && !_oldLydFigureLive(existing) && _oldLydFigureLive(next)) releaseReason = 'not_carried_back';
+  if (!releaseReason) return null;
+  const lydMinor = _localFundingMinor((debtRid ? existing : next).dueAmountToUseLYD);
+  // Stored history text, written as the server writes it (exact cents; the history viewer translates it).
+  const lydText = `${Math.floor(lydMinor / 100)}.${String(lydMinor % 100).padStart(2, '0')}`;
+  const audit = { trigger: 'edit', releaseReason, lydMinor, receiptId: debtRid };
+  if (!debtRid) {  // the receipt the stored row named; the one this edit links never carried the figure: apart
+    audit.receiptId = _legacyDueReceiptIdForAd(existing) || String(existing.receiptId || '') || String(existing.linkedDeliveryReceiptId || '');
+    audit.targetReceiptId = _legacyDueReceiptIdForAd(next);
+  }
+  return { change: { field: 'Old LYD Debt', from: `${lydText} LYD`, to: '0.00 LYD' }, audit };
 }
 
 // A New Ad re-submit met its own pinned id (409): the first Save went through while its answer was lost.
@@ -41281,6 +41471,7 @@ function _relinkHistoryUpdates(liveAd, pools, isSettle) {
 }
 
 async function applyLocalReceiptRelink(liveAd, pools) {
+  if (getAdUnpricedLydDebtReceiptId(liveAd)) throw oldLydDebtError();  // u1#3: a relink zeroed it, as the server's
   const paymentState = getAdPaymentState(liveAd);
   const collectionMethod = String(liveAd.collectionMethod || '');
   const paidIds = pools.paid.map(row => row.receiptId);
@@ -41350,6 +41541,7 @@ function _settledStopBaseline(settledAd, baseline) {
 // Local mode's SETTLE (mirrors _financial_apply_relink): flip the terminal debt to Paid and move the
 // committed pools; amountUSD/spentUSD/status are omitted, so updateRecord keeps them.
 async function applyLocalReceiptSettle(liveAd, pools) {
+  if (getAdUnpricedLydDebtReceiptId(liveAd)) throw oldLydDebtError();  // u1#3: a settle forgave it, as the server's
   const paidIds = pools.paid.map(row => row.receiptId);
   const updates = {
     paymentStatus: 'paid',
@@ -42380,11 +42572,19 @@ async function handleModalSubmit() {
             to: `${newLinks.length} link(s)`
           });
         }
-        
+
+        // u1#3, local mode (a server save leaves it to the server): an old LYD debt kept Not Paid refuses, Paid or Won't Pay
+        // clears it, and a figure no reader counts never comes back to life; the change rides in this save's history entry.
+        const oldLydCleared = isServerModeEnabled() ? null : planLocalOldLydEdit(oldAd, { ...oldAd, ...adUpdates });
+        if (oldLydCleared) {
+          changes.push(oldLydCleared.change);
+          adUpdates.dueAmountToUseLYD = 0;
+        }
+
         // A detached history copy: the live record changes only after the save,
         // so a refused edit adds no false row and a retry no duplicate.
         Object.assign(adUpdates, buildAdEditHistoryUpdates(oldAd, changes));
-        
+
         if (isServerModeEnabled()) {
           const expectedLastModified = Number(oldAd?._lastModified);
           await saveAdThroughAtomicServer(
@@ -42396,6 +42596,7 @@ async function handleModalSubmit() {
         } else {
           const adSaved = await updateRecord(state.ads, state.modalData.id, adUpdates);
           if (!adSaved) return;
+          if (oldLydCleared) addLog('update', 'ad', submitData.id, 'Old LYD debt released', oldLydCleared.audit);
         }
         showNotification(state.language === 'ar' ? 'تم التحديث' : 'Updated', state.language === 'ar' ? 'تم تحديث الإعلان بنجاح' : 'Ad updated successfully', 'success');
         addLog('update', 'ad', submitData.id, `Updated ad with ${finalAllocations.length} receipt link(s)`);
@@ -42449,6 +42650,7 @@ async function handleModalSubmit() {
       return;
       } catch (error) {
         console.error('Error saving ad:', error);
+        if (await handleOldLydDebtRefusalInAdForm(error, submitData, submitIsCurrent)) return;
         // "Changed on another device" only for real version conflicts ("Conflict: …"); any other 409 is
         // a rule refusal whose reason must reach the user (describe409).
         const conflict = isVersionConflict409(error);
@@ -42982,9 +43184,11 @@ async function cleanupAdFundingLinks(receiptId) {
 async function releaseCanceledDeliveryDueFunding(receiptId) {
   const rid = String(receiptId || '');
   let touched = 0;
+  // An old LYD-only debt no rate prices (u1#3) is cleared too: a canceled delivery owes nothing at any rate.
+  const oldDebt = a => !!rid && getAdUnpricedLydDebtReceiptId(a) === rid;
   const affectedAds = state.ads.filter(a => a && !a._deleted && a.recordType !== 'receipt' && (
     (Array.isArray(a.dueAllocations) && a.dueAllocations.some(al => String(al?.receiptId || '') === rid)) ||
-    (isAdLegacyDueMirrorForReceipt(a, rid) && getAdLegacyDueMirrorUSD(a, rid) > 0)
+    (isAdLegacyDueMirrorForReceipt(a, rid) && getAdLegacyDueMirrorUSD(a, rid) > 0) || oldDebt(a)
   ));
   for (const ad of affectedAds) {
     const updates = {};
@@ -42994,7 +43198,7 @@ async function releaseCanceledDeliveryDueFunding(receiptId) {
     }
     // Legacy single-field shape predating dueAllocations: the shared reader names the mirror, so this
     // clears exactly what the balance readers counted (USD and LYD), like the server.
-    if (isAdLegacyDueMirrorForReceipt(ad, rid) && getAdLegacyDueMirrorUSD(ad, rid) > 0) {
+    if ((isAdLegacyDueMirrorForReceipt(ad, rid) && getAdLegacyDueMirrorUSD(ad, rid) > 0) || oldDebt(ad)) {
       updates.dueAmountToUseUSD = 0;
       updates.dueAmountToUseLYD = 0;
     }
@@ -44569,8 +44773,8 @@ function stopAd(id) {
       }
     });
     
-    // Focus on input
-    setTimeout(() => spentInput.focus(), 100);
+    // Focus on input, unless a question box opened meanwhile (the old-debt rate, u1#3): it keeps the focus.
+    setTimeout(() => { if (!document.getElementById('app-ask')) spentInput.focus(); }, 100);
   }
 }
 
@@ -44656,7 +44860,8 @@ function completeAdStopAttempt(attempt) {
   }
 }
 
-async function confirmStopAd(id, source = 'modal') {
+// oldDebtRetry: the one automatic re-stop after the old-debt dialog (u1#3); it never opens the dialog again.
+async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   const isAr = state.language === 'ar';
   const storedAd = state.ads.find(a => a.id === id);
   if (!storedAd) return;
@@ -44763,6 +44968,17 @@ async function confirmStopAd(id, source = 'modal') {
         if (window.lucide) lucide.createIcons();
         return true;
       } catch (error) {
+        // u1#3: an old LYD debt blocks it; the dialog (opened from this Save) resolves it, then one re-stop, new key.
+        if (!oldDebtRetry && isOldLydDebtRefusal(error)) {
+          const live = document.getElementById(submitButtonId);
+          if (live) { live.disabled = false; try { live.focus(); } catch (_) {} }
+          if (await resolveAdOldLydDebt(storedAd.id, { force: true })) {
+            completeAdStopAttempt(attempt);
+            const fresh = state.ads.find(a => a.id === id), modal = document.getElementById('stop-ad-modal');
+            if (modal && fresh) modal.dataset.v = String(fresh._lastModified);
+            return await confirmStopAd(id, source, true);
+          }
+        }
         const conflict = isVersionConflict409(error);
         let conflictText = isAr ? 'تم تغيير هذا الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة.' : 'This ad changed on another device. Refresh the data, then try again.';
         if (conflict) {  // reload the ad; an open Stop modal is rebuilt from it while it can still be stopped
@@ -44792,7 +45008,14 @@ async function confirmStopAd(id, source = 'modal') {
     })();
     return await attempt.promise;
   }
-  
+
+  // u1#3, local mode as the server: an old LYD-only debt is priced or released in the dialog before a stop.
+  if (getAdUnpricedLydDebtReceiptId(storedAd)) {
+    if (!oldDebtRetry && await resolveAdOldLydDebt(id, { force: true })) return await confirmStopAd(id, source, true);
+    showNotification(isAr ? 'تعذر الحفظ' : 'Ad Not Saved', _serverRefusalText(OLD_LYD_DEBT_REFUSAL), 'error');
+    return;
+  }
+
   const isEditing = ad.status === 'Stopped';
   // A Stopped ad with no saved spend was stopped outside this flow (the old ads-table status dropdown): its
   // funding still holds the whole budget and getAdSpendUSD, like the server, reads it as fully spent. Read

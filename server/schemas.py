@@ -464,6 +464,59 @@ class AdStopResponse(BaseModel):
     replayed: bool = False
 
 
+class AdLegacyLydDebtRequest(BaseModel):
+    """Price or release an ad's old LYD-only debt (POST /api/ads/{id}/legacy-lyd-debt).
+
+    ``quote`` writes nothing. ``commit`` needs ``idempotencyKey`` and the quoted
+    ``expectedRecordMinorUSD``; ``expectedCompanyMinorUSD`` is the quoted company
+    share the confirm showed (missing reads 0: a commit that names none saves none);
+    a capped price also needs ``acknowledgeCapped``. ``releaseReason`` "cannot_book"
+    asks for the explicit audited release, which needs a typed ``reason`` to commit.
+    """
+
+    mode: Literal["quote", "commit"]
+    expectedLastModified: int = Field(ge=0)
+    exchangeRate: Optional[float] = None
+    expectedRecordMinorUSD: Optional[int] = Field(default=None, ge=0, le=1_000_000_000)
+    expectedCompanyMinorUSD: Optional[int] = Field(default=None, ge=0, le=1_000_000_000)
+    idempotencyKey: Optional[str] = Field(default=None, min_length=8, max_length=120)
+    acknowledgeCapped: bool = False
+    releaseReason: Optional[Literal["cannot_book"]] = None
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class AdLegacyLydDebtQuote(BaseModel):
+    action: Literal["price", "release", "review"]
+    releaseReason: Optional[Literal["receipt_closed", "already_funded", "cannot_book"]] = None
+    reviewReason: Optional[Literal["receipt_unknown", "amount_unknown"]] = None
+    receiptId: str
+    receiptLabel: str = ""
+    receiptVisible: bool = True
+    receiptPaid: Optional[bool] = None
+    receiptRate: Optional[float] = None
+    lydMinor: int
+    exchangeRate: Optional[float] = None
+    pricedMinorUSD: Optional[int] = None
+    recordMinorUSD: int = 0
+    # The part of the record the company's earlier coverage of that receipt pays (as a company row).
+    companyMinorUSD: int = 0
+    # "receipt" stands for "due" and "paid" alike when the caller may not read the receipt (A7).
+    recordedAs: Optional[Literal["due", "paid", "stopBaseline", "receipt"]] = None
+    capped: bool = False
+    rateMismatch: bool = False
+    # Both null when the caller may not read the receipt: the warning exists only for an unpaid one (A7).
+    budgetWillChange: Optional[bool] = False
+    budgetAfterEditMinorUSD: Optional[int] = None
+    cannotBookAllowed: bool = False
+
+
+class AdLegacyLydDebtResponse(BaseModel):
+    committed: bool
+    quote: AdLegacyLydDebtQuote
+    ad: Optional[EntityResponse] = None
+    replayed: bool = False
+
+
 class BootstrapResponse(BaseModel):
     user: UserPublic
     ads: list[dict[str, Any]] = Field(default_factory=list)

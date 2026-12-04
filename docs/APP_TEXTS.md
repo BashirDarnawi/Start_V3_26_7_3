@@ -9,11 +9,11 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 
 | | |
 |---|---|
-| Source files read | 49 |
-| Places where a text with an Arabic side is written | 8160 |
-| …of which have their English beside them | 7999 |
-| Different English/Arabic pairs | 6068 |
-| Arabic texts with no English beside them in the code | 119 (in 161 places) |
+| Source files read | 50 |
+| Places where a text with an Arabic side is written | 8245 |
+| …of which have their English beside them | 8081 |
+| Different English/Arabic pairs | 6139 |
+| Arabic texts with no English beside them in the code | 122 (in 164 places) |
 | English texts written with more than one Arabic | 243 |
 
 ## The same English, more than one Arabic
@@ -116,6 +116,7 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Remove photo | إزالة الصورة (2) · حذف الصورة (2) |
 | Sent | أُرسل (3) · أُرسلت (1) |
 | Serial | الرقم (3) · الرقم التسلسلي (1) |
+| This ad changed on another device. Refresh the data, then try again. | تم تغيير هذا الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة. (3) · تم تغيير الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة. (1) |
 | Undo | تراجع (3) · إلغاء (1) |
 | USER | المستخدم (2) · مستخدم (2) |
 | Users | المستخدمون (3) · المستخدمين (1) |
@@ -165,7 +166,6 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Start Date | تاريخ البداية (2) · تاريخ البدء (1) |
 | Stop requests | طلبات الإيقاف (2) · طلبات إيقاف (1) |
 | Subscribed | تم الاشتراك (2) · مشتركة (1) |
-| This ad changed on another device. Refresh the data, then try again. | تم تغيير هذا الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة. (2) · تم تغيير الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة. (1) |
 | Total Paid | إجمالي المدفوع (2) · إجمالي ما دفعته (1) |
 | Unlink | إلغاء الربط (2) · ألغِ الربط (1) |
 | Update | تحديث (2) · تعديل (1) |
@@ -296,6 +296,8 @@ Arabic that the code writes on its own: counted words ("يومان"), parts join
 | Yes / نعم | 1 | systems/ads_studio/15o-studio-pages.js |
 | price, how much, السعر | 2 | systems/ads_studio/15f-social-studio.js systems/ads_studio/15o-studio-pages.js |
 | ، | 3 | 12d-manager-shell.js systems/ads_studio/15n-studio-help.js systems/ads_studio/15o-studio-pages.js |
+| ؛ سُجّل $1 $ | 1 | 13-filters-helpers.js |
+| ؛ غطّت الشركة $1 $ | 1 | 13-filters-helpers.js |
 | أيام | 3 | systems/ads_studio/15j-studio-home.js systems/ads_studio/15m-studio-wallet.js systems/ads_studio/15n-studio-help.js |
 | أُرجع | 2 | 16-actions-io.js |
 | إضافة | 1 | 15-modals.js |
@@ -336,6 +338,7 @@ Arabic that the code writes on its own: counted words ("يومان"), parts join
 | حُذفت ${n} نسخة من مدير البيان. | 1 | systems/ads_studio/15c-ads-studio.js |
 | حُذفت نسخة واحدة من مدير البيان. | 1 | systems/ads_studio/15c-ads-studio.js |
 | حُذفت نسختان من مدير البيان. | 1 | systems/ads_studio/15c-ads-studio.js |
+| د.ل | 1 | 13-filters-helpers.js |
 | دقائق | 4 | systems/ads_studio/15c-ads-studio.js systems/ads_studio/15j-studio-home.js systems/ads_studio/15m-studio-wallet.js systems/ads_studio/15n-studio-help.js |
 | دقيقة | 7 | systems/ads_studio/15c-ads-studio.js systems/ads_studio/15j-studio-home.js systems/ads_studio/15m-studio-wallet.js systems/ads_studio/15n-studio-help.js |
 | دقيقة واحدة | 1 | systems/ads_studio/15c-ads-studio.js |
