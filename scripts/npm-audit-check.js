@@ -16,6 +16,7 @@
 const { spawnSync } = require('child_process');
 const path = require('path');
 
+const TAR_7_ONLY = { until: '2027-03-04', reason: 'build-only (@capacitor/cli requires tar 7), fixed only in tar 8' };
 const ACCEPTED = {
   // picomatch ReDoS (published 2026-10-19). No fixed picomatch release exists (every version up to
   // 4.0.7 is affected). It is reached only through tailwindcss 3, which builds assets/tailwind.css on
@@ -23,6 +24,30 @@ const ACCEPTED = {
   // The only way out today is Tailwind 4, which needs iOS/Safari 16.4 while the iPhone app supports
   // iOS 15. Owner decision 2026-11-18: accept until a fix ships. Remove this entry then.
   'GHSA-fc5q-39xc-vjpf': { until: '2027-02-18', reason: 'build-only (tailwindcss 3), no fixed picomatch release' },
+  // node-tar: 18 high advisories (archive extraction: symlink escapes, PAX header parsing, memory use),
+  // first failing CI on 2026-12-04. Every tar release up to 8.0.1 is affected; the fixes are in tar 8.
+  // tar is reached only through @capacitor/cli, the build tool that copies the web files into the phone
+  // projects; it is not in the server image, the web bundles or the phone app. Even @capacitor/cli 9.0.0
+  // still requires tar ^7.5.3, so the lockfile carries the newest tar 7 (7.5.24). Owner decision
+  // 2026-12-04: accept until Capacitor allows tar 8. Remove these entries then.
+  'GHSA-25mm-r35j-6hgm': TAR_7_ONLY,
+  'GHSA-3wwj-8j6r-q339': TAR_7_ONLY,
+  'GHSA-4pf9-5fpx-xmr6': TAR_7_ONLY,
+  'GHSA-6wwr-g865-f46r': TAR_7_ONLY,
+  'GHSA-72fp-85cc-g945': TAR_7_ONLY,
+  'GHSA-7c32-79xj-j3jp': TAR_7_ONLY,
+  'GHSA-98v3-7xjr-fg83': TAR_7_ONLY,
+  'GHSA-9hmx-4f52-v64x': TAR_7_ONLY,
+  'GHSA-ffhw-4r4q-5cwv': TAR_7_ONLY,
+  'GHSA-gvrf-jx37-rjv5': TAR_7_ONLY,
+  'GHSA-hqgx-p3r3-2cfg': TAR_7_ONLY,
+  'GHSA-jmj2-9c5q-vw73': TAR_7_ONLY,
+  'GHSA-mhqm-9wj8-w7r4': TAR_7_ONLY,
+  'GHSA-mpg7-vg3p-wc3m': TAR_7_ONLY,
+  'GHSA-qv2w-fc3h-pm27': TAR_7_ONLY,
+  'GHSA-rgjp-p5j7-w36x': TAR_7_ONLY,
+  'GHSA-wpwg-r92p-fjjh': TAR_7_ONLY,
+  'GHSA-xm6h-2993-3ch9': TAR_7_ONLY,
 };
 const BLOCKING = new Set(['high', 'critical']);
 
