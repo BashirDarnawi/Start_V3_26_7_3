@@ -30,6 +30,11 @@ const ACCEPTED = {
   // projects; it is not in the server image, the web bundles or the phone app. Even @capacitor/cli 9.0.0
   // still requires tar ^7.5.3, so the lockfile carries the newest tar 7 (7.5.24). Owner decision
   // 2026-12-04: accept until Capacitor allows tar 8. Remove these entries then.
+  // 2026-12-08: three more of the same kind (memory use on extraction, fixed only in tar 8) were
+  // published; @capacitor/cli 9.1.1 still requires tar ^7.5.3. Added under the same decision.
+  'GHSA-343g-5v7x-x325': TAR_7_ONLY,
+  'GHSA-5qxq-cgm8-6j7r': TAR_7_ONLY,
+  'GHSA-9239-v992-p74f': TAR_7_ONLY,
   'GHSA-25mm-r35j-6hgm': TAR_7_ONLY,
   'GHSA-3wwj-8j6r-q339': TAR_7_ONLY,
   'GHSA-4pf9-5fpx-xmr6': TAR_7_ONLY,
