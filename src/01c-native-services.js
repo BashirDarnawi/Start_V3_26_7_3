@@ -430,6 +430,33 @@ async function getNativeBiometricInfo(refresh = false) {
 // iOS: the Face ID sheet's resign/become-active reach appStateChange; while this is set they are
 // not a background/return (a cancelled prompt re-opened forever; slow unlocks prompted twice).
 let _nativePromptOpen = false;
+// Android: the app really left (Home) behind an open prompt. The event is not acted on while the
+// prompt is open; a failed prompt applies it afterwards, so a long absence still locks.
+let _nativeAwayBehindPromptAt = 0, _nativeLockAfterPrompt = false;
+
+function _noteNativeStateBehindPrompt(isActive) {
+  if (!Platform.isAndroid) return; // iOS: the sheet's own deactivation; 'pause' records a real background
+  if (!isActive) { _nativeAwayBehindPromptAt = Date.now(); return; }
+  if (_nativeAwayBehindPromptAt && Date.now() - _nativeAwayBehindPromptAt >= NATIVE_APP_LOCK_AFTER_MS) _nativeLockAfterPrompt = true;
+  _nativeAwayBehindPromptAt = 0;
+}
+
+function _applyNativeAwayBehindPrompt(authenticated) {
+  const awayAt = _nativeAwayBehindPromptAt, lockNow = _nativeLockAfterPrompt;
+  _nativeAwayBehindPromptAt = 0;
+  _nativeLockAfterPrompt = false;
+  // A passed prompt just proved the owner; an unlock prompt already has its lock screen drawn.
+  if (authenticated || _nativeAuthenticationRequired || (!awayAt && !lockNow)) return;
+  if (lockNow) {
+    // Back after a long absence while the prompt was still open: the return was not acted on.
+    if (_nativePrefs.biometricEnabled && state?.currentUser) _nativeAuthenticationRequired = true;
+  } else {
+    // Still away: the return event decides between a quick return and a lock, as for any background.
+    _nativeBackgroundedAt = awayAt;
+    _nativeWentBackground = true;
+  }
+  renderNativeAppLock();
+}
 
 async function authenticateNativeDevice(reason = '') {
   const biometric = getCapacitorPlugin('BiometricAuthNative');
@@ -437,6 +464,7 @@ async function authenticateNativeDevice(reason = '') {
   const info = await getNativeBiometricInfo(true);
   if ((_nativeNoDeviceLock = !info?.isAvailable && !info?.deviceIsSecure)) return false;
   _nativePromptOpen = true;
+  let authenticated = false;
   try {
     await biometric.internalAuthenticate({
       reason: reason || (state.language === 'ar' ? 'افتح تطبيق البيان' : 'Unlock Albayan'),
@@ -448,7 +476,7 @@ async function authenticateNativeDevice(reason = '') {
       androidConfirmationRequired: false,
       androidBiometryStrength: 1 // strong: a photo-spoofable face class must not open the workspace
     });
-    return true;
+    return (authenticated = true);
   } catch (error) {
     if (!/cancel|systemCancel|appCancel/i.test(String(error?.code || error?.message || error))) {
       console.warn('[NativeSecurity] Authentication failed:', error?.code || error?.message || error);
@@ -456,6 +484,7 @@ async function authenticateNativeDevice(reason = '') {
     return false;
   } finally {
     _nativePromptOpen = false;
+    _applyNativeAwayBehindPrompt(authenticated);
   }
 }
 
@@ -790,7 +819,8 @@ async function setupNativeServices() {
 
     const app = getCapacitorAppPlugin();
     await _addNativeListener(app, 'appStateChange', event => {
-      if (_nativePromptOpen) return;  // the system sheet's own deactivation is not a background
+      // The system sheet's own deactivation is not a background; a real one is kept for after the prompt.
+      if (_nativePromptOpen) return _noteNativeStateBehindPrompt(!!event?.isActive);
       if (!event?.isActive) {
         _nativeBackgroundedAt = Date.now();
         _nativeWentBackground = true;

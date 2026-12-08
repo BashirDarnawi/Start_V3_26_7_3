@@ -1094,9 +1094,23 @@ function socialRuleSet(field, value) {
   _social.ruleDraft[field] = value;
 }
 
+// The posts a "Chosen posts" rule can name: published or scheduled, on a page of the rule's platform.
+function socialRuleCandidatePosts(platform) {
+  const wanted = platform === 'ig' ? 'ig' : 'fb';
+  return _social.posts.filter(p => p && ['published', 'scheduled'].includes(String(p.status)) && (Array.isArray(p.pageIds) ? p.pageIds : []).some(id => String(socialPageById(id)?.platform || 'fb') === wanted));
+}
+
 function socialRuleChoose(field, value) {
   if (!_social.ruleDraft) return;
-  _social.ruleDraft[field] = value;
+  const r = _social.ruleDraft;
+  const platformChanged = field === 'platform' && String(r.platform || 'fb') !== String(value);
+  r[field] = value;
+  // Switching the platform hides the other platform's posts: a ticked post that can no longer be seen (or
+  // unticked) is dropped, so "Choose at least one post" checks what is on screen and the rule can fire.
+  if (platformChanged && Array.isArray(r.postIds)) {
+    const visible = new Set(socialRuleCandidatePosts(value).map(p => String(p.id)));
+    r.postIds = r.postIds.filter(id => visible.has(String(id)));
+  }
   render();
 }
 
@@ -1228,7 +1242,7 @@ function renderSocialRuleEditor() {
       <span class="min-w-0"><span class="block text-sm font-semibold text-slate-800 dark:text-white">${label}</span>${hint ? `<span class="block text-[11px] text-slate-500">${hint}</span>` : ''}</span>
       ${disabled ? `<span class="text-[11px] text-slate-400">${socialText('Facebook only', 'فيسبوك فقط')}</span>` : socialToggle(!!r[field], `socialRuleToggle('${field}')`, label)}
     </div>`;
-  const candidatePosts = _social.posts.filter(p => ['published', 'scheduled'].includes(String(p.status)) && (Array.isArray(p.pageIds) ? p.pageIds : []).some(id => String(socialPageById(id)?.platform || 'fb') === r.platform));
+  const candidatePosts = socialRuleCandidatePosts(r.platform);
   return `
     <section class="max-w-2xl mx-auto space-y-5">
       <div class="flex items-center gap-3">

@@ -2018,7 +2018,10 @@ async function _saveReceiptFromModalInner(sure) {
       !receipt._deleted
     );
     // Another cashier's receipt took this app number first (S42): a NEW receipt takes the next free one.
-    const autoMethod = !editTarget && existingReceipt && getSelectedAutoSerialMethod();
+    // So does an edit that moved to an auto-numbered method (the field is read-only there), but never
+    // an edit that keeps the receipt's own stored number.
+    const ownSerial = String(editTarget?.serialNumber || '').trim();
+    const autoMethod = existingReceipt && (!editTarget || serialNumber !== ownSerial) && getSelectedAutoSerialMethod();
     const nextSerial = autoMethod && isAutoSerialNumber(serialNumber)
       && serialNumber.startsWith(getAutoSerialPrefix(autoMethod)) ? getNextAutoSerialNumber(autoMethod) : null;
     if (nextSerial && nextSerial !== serialNumber) {
@@ -4011,7 +4014,9 @@ function onAdDueAmountChange() {
       if (reusableInfo.eligible) {
         const availableUSD = getAdDueReceiptEffectiveAvailableUSD(receipt, dueUsage);
         const debtIncreaseUSD = Math.round(Math.max(value - availableUSD, 0) * 100) / 100;
-        maxDue = Math.max(maxDue, Math.round((availableUSD + debtIncreaseUSD) * 100) / 100);
+        // The maximum follows the amount typed now. Kept from a larger earlier amount, "Use all"
+        // spent that old amount and grew the customer's debt past what the receipt has.
+        maxDue = Math.round((availableUSD + debtIncreaseUSD) * 100) / 100;
         dueInput.dataset.maxDue = maxDue.toString();
         dueInput.dataset.debtIncreaseAmount = debtIncreaseUSD.toFixed(2);
 
@@ -4053,6 +4058,27 @@ function useAllDueAmount() {
   const dueInput = document.getElementById('ad-due-amount-to-use');
   if (!dueInput) return;
   
+  // A reusable In-Shop receipt with no paid + unpaid target: "all" is what the receipt has available now,
+  // never a larger amount typed earlier (that one grows the debt). The change handler redraws the line.
+  if (document.getElementById('ad-collection-method')?.value === 'in_shop'
+      && !(normalizeAdDriverBudgetUSD(state.tempMixedReceiptTargetUSD) > 0)) {
+    const receiptId = String(dueInput.dataset.receiptId || '').trim();
+    const receipt = receiptId
+      ? getVisibleRecords(state.receipts).find(row => String(row?.id || '') === receiptId)
+      : null;
+    if (receipt) {
+      const dueUsage = getDeliveryReceiptDueUsage(receipt);
+      const availableUSD = getAdDueReceiptEffectiveAvailableUSD(receipt, dueUsage);
+      if (getReusableUnpaidShopReceiptInfo(
+        receipt, document.getElementById('ad-customer-id')?.value || '', dueUsage, availableUSD
+      ).eligible) {
+        dueInput.value = availableUSD.toFixed(2);
+        onAdDueAmountChange();
+        return;
+      }
+    }
+  }
+
   const maxDue = parseFloat(dueInput.dataset.maxDue) || 0;
   // Driver only: In Shop the due amount IS the budget, and this hidden Driver field (the saved amount,
   // or a value typed before a switch) stopped the button at $50 of a receipt's $100.
@@ -4131,6 +4157,9 @@ function toggleMergePaidFunds() {
   // Clear allocations when disabled
   if (!state.tempMergeFunding.enabled) state.tempMergeFunding.allocations = [];
   reflectMergeFundingUI();
+  // Like removing a row: a paid + unpaid In-Shop ad moves the removed paid share onto the unpaid receipt,
+  // or Save refused the old due amount against the unchanged budget.
+  if (!state.tempMergeFunding.enabled) syncMixedShopReceiptDifference();
 }
 
 // Add funding allocation for merge mode. A row on screen is a row Save keeps, so adding one turns the merge on.

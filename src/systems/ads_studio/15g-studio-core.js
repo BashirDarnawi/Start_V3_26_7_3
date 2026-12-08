@@ -210,7 +210,7 @@ async function studioApi(path, options = {}, timeout = {}) {
 
 const STUDIO_ME_MAX_AGE_MS = 5 * 60 * 1000;  // the switches can change; a reply this old is read again
 const STUDIO_ME_RETRY_MS = 60 * 1000;        // a failed first read is tried again at most once a minute
-const _studioMe = { forUser: '', value: null, loadedAt: 0, failedAt: 0, promise: null, generation: 0, session: 0, listeners: new Set() };
+const _studioMe = { forUser: '', value: null, loadedAt: 0, failedAt: 0, promise: null, again: null, generation: 0, session: 0, listeners: new Set() };
 
 function studioMeUserId() {
   return typeof state !== 'undefined' && state && state.currentUser ? String(state.currentUser.id || '') : '';
@@ -272,6 +272,7 @@ function studioResetMe() {
   _studioMe.loadedAt = 0;
   _studioMe.failedAt = 0;
   _studioMe.promise = null;
+  _studioMe.again = null;
 }
 
 // Changes at every reset (sign-out, session end, another user): a screen compares it with the one it
@@ -293,14 +294,29 @@ function studioMeNotify() {
 }
 
 // Resolves to the reply (null when unknown). A reply younger than maxAgeMs is reused; a read on its
-// way is joined; a failed read keeps the last good reply. maxAgeMs 0 asks the server again.
+// way is joined; a failed read keeps the last good reply. maxAgeMs 0 asks the server again: a read
+// already on its way may have been answered before the action that forces this one, so one more read
+// follows it and that read's reply is the answer.
 function studioLoadMe(maxAgeMs = STUDIO_ME_MAX_AGE_MS) {
   const uid = studioMeUserId();
   if (!uid || typeof isServerModeEnabled !== 'function' || !isServerModeEnabled()) return Promise.resolve(null);
   if (_studioMe.forUser !== uid) studioResetMe();  // another user's reply is never reused
-  if (_studioMe.promise) return _studioMe.promise;
-  const age = Date.now() - _studioMe.loadedAt;
   const maxAge = Math.max(0, Number(maxAgeMs) || 0);
+  if (_studioMe.promise) {
+    if (maxAge > 0) return _studioMe.promise;
+    if (!_studioMe.again) {
+      const again = _studioMe.promise.then(() => {
+        if (_studioMe.again !== again) return null;  // the session moved on while waiting
+        _studioMe.again = null;
+        // A read that started after the first one settled is already newer than the action.
+        if (_studioMe.promise && _studioMe.forUser === studioMeUserId()) return _studioMe.promise;
+        return studioLoadMe(0);
+      });
+      _studioMe.again = again;
+    }
+    return _studioMe.again;
+  }
+  const age = Date.now() - _studioMe.loadedAt;
   if (_studioMe.value && age >= 0 && age < maxAge) return Promise.resolve(_studioMe.value);
   if (!_studioMe.value && _studioMe.failedAt && Date.now() - _studioMe.failedAt < STUDIO_ME_RETRY_MS) return Promise.resolve(null);
   // An old reply whose re-read just failed is kept for the same pause (offline, every render asked
@@ -374,6 +390,7 @@ function studioPulseWatch(key, options = {}) {
     inFlight: false,
     last: undefined,
     lastPollAt: 0,
+    nextAt: 0,
     failures: 0,
     stopped: false
   };
@@ -401,8 +418,12 @@ function studioPulseWatching(key) {
 function studioPulseSchedule(watch, delayMs) {
   if (watch.stopped) return;
   if (watch.timer) { clearTimeout(watch.timer); watch.timer = null; }
+  const delay = Math.max(0, Number(delayMs) || 0);
+  // Kept on the watch: a tab that was hidden comes back to the same wait (a backoff, the server's
+  // Retry-After), not to the plain interval.
+  watch.nextAt = Date.now() + delay;
   if (!studioPulseVisible()) return;  // hidden: no timer; the visibility handler starts it again
-  watch.timer = setTimeout(() => { watch.timer = null; studioPulsePoll(watch); }, Math.max(0, Number(delayMs) || 0));
+  watch.timer = setTimeout(() => { watch.timer = null; studioPulsePoll(watch); }, delay);
 }
 
 async function studioPulsePoll(watch) {
@@ -451,7 +472,8 @@ function studioPulseOnVisibility() {
       if (watch.timer) clearTimeout(watch.timer);
       watch.timer = null;
     } else if (!watch.timer && !watch.inFlight) {
-      studioPulseSchedule(watch, Math.max(0, watch.lastPollAt + watch.intervalMs - Date.now()));
+      // Never longer than the longest backoff, whatever the device clock did meanwhile.
+      studioPulseSchedule(watch, Math.min(Math.max(0, watch.nextAt - Date.now()), STUDIO_PULSE_MAX_BACKOFF_MS * 2));
     }
   }
 }

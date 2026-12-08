@@ -6550,17 +6550,26 @@ def _activity_since(rows: list[dict[str, Any]], fetched_at: str) -> str:
     return selected.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _activity_read_covers(row: dict[str, Any]) -> bool:
+    """Whether the account activity read asks Meta about this row.
+
+    A freshly imported draft has no previous Meta state to compare, and a
+    media-repair row is refreshed outside the normal lane: neither spends an
+    activities request, so neither may have its activity cursor advanced by
+    a read that was made for OTHER rows of the same account.
+    """
+    return not (
+        row.get("needsMediaRepair")
+        or not (row.get("metaSyncedAt") or row.get("metaActivityCursorAt"))
+    )
+
+
 def _account_activity_batches(
     client: MetaAdsClient, rows: list[dict[str, Any]]
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        # A freshly imported draft has no previous Meta state to compare. Do
-        # not spend an activities request before its first details snapshot.
-        if (
-            row.get("needsMediaRepair")
-            or not (row.get("metaSyncedAt") or row.get("metaActivityCursorAt"))
-        ):
+        if not _activity_read_covers(row):
             continue
         account_id = _clean_text(row.get("metaAdAccountId"), 40)
         if _META_ID_RE.fullmatch(account_id):
@@ -6608,10 +6617,16 @@ def _snapshot_activity_context(
         "metaCampaignId",
         "metaCreativeId",
         "metaAdAccountId",
-        "metaAdCreatedTime",
-        "metaSyncedAt",
     ):
         if snapshot.get(key) not in (None, ""):
+            context[key] = snapshot[key]
+    # The snapshot's metaSyncedAt is "now". It must never replace the stored
+    # row's last real sync time: for a row without an activity cursor that
+    # would shrink the activity window to the last two minutes and the cursor
+    # would then skip every older Meta edit for good. The times are taken
+    # from the snapshot only when the row has none of its own (a first link).
+    for key in ("metaAdCreatedTime", "metaSyncedAt"):
+        if context.get(key) in (None, "") and snapshot.get(key) not in (None, ""):
             context[key] = snapshot[key]
     account_id = _clean_text(context.get("metaAdAccountId"), 40)
     if not _META_ID_RE.fullmatch(account_id):
@@ -6649,6 +6664,10 @@ def _sync_due_meta_ads_unlocked(limit: int | None = None) -> list[dict[str, Any]
         version = int(candidate["version"])
         meta_ad_id = str(candidate["metaAdId"])
         account_id = str(candidate.get("metaAdAccountId") or "")
+        # The account read covered only the rows _account_activity_batches
+        # included. A row it left out (media repair, first snapshot) keeps its
+        # own older cursor so its activity is still requested later.
+        covered = _activity_read_covers(candidate)
         try:
             snapshot = client.get_ad_snapshot(meta_ad_id)
             entity, _, _ = apply_meta_snapshot(
@@ -6659,8 +6678,8 @@ def _sync_due_meta_ads_unlocked(limit: int | None = None) -> list[dict[str, Any]
                 expected_last_modified=version,
                 operation_id=None,
                 action="automatic_sync",
-                meta_activities=activities_by_account.get(account_id, []),
-                activity_cursor_at=activity_cursors.get(account_id),
+                meta_activities=activities_by_account.get(account_id, []) if covered else [],
+                activity_cursor_at=activity_cursors.get(account_id) if covered else None,
             )
             updated.append(entity)
         except HTTPException as error:

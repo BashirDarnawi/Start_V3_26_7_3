@@ -2311,7 +2311,15 @@ function adsStudioSetDraftField(field, value) {
     _adsStudioDraft[field] = Number.isFinite(minor) ? Math.max(0, minor) : 0;
   } else if (field === 'durationDays') _adsStudioDraft[field] = adsStudioParseDays(value);  // 0 = not a whole number yet
   else if (field === 'ageMin' || field === 'ageMax') _adsStudioDraft[field] = Math.max(0, Math.trunc(Number(value) || 0));
-  else _adsStudioDraft[field] = String(value ?? '').slice(0, 4000);
+  else {
+    // A boosted post opens the post itself: a destination that was only the old post link is
+    // dropped with it, so saving derives it from the new link (the picker and "no post" do the same).
+    if (field === 'sourcePostRef' && String(_adsStudioDraft.boostType || '') === 'boost_post') {
+      const oldRef = String(_adsStudioDraft.sourcePostRef || '').trim();
+      if (oldRef && String(_adsStudioDraft.destination || '').trim() === oldRef) _adsStudioDraft.destination = '';
+    }
+    _adsStudioDraft[field] = String(value ?? '').slice(0, 4000);
+  }
   // The end date follows the start and the number of days (the server recomputes it at approval).
   if (field === 'durationDays' || field === 'startDate') {
     const end = adsStudioEndDateFor(_adsStudioDraft.startDate, _adsStudioDraft.durationDays);
@@ -5484,9 +5492,23 @@ function socialRuleSet(field, value) {
   _social.ruleDraft[field] = value;
 }
 
+// The posts a "Chosen posts" rule can name: published or scheduled, on a page of the rule's platform.
+function socialRuleCandidatePosts(platform) {
+  const wanted = platform === 'ig' ? 'ig' : 'fb';
+  return _social.posts.filter(p => p && ['published', 'scheduled'].includes(String(p.status)) && (Array.isArray(p.pageIds) ? p.pageIds : []).some(id => String(socialPageById(id)?.platform || 'fb') === wanted));
+}
+
 function socialRuleChoose(field, value) {
   if (!_social.ruleDraft) return;
-  _social.ruleDraft[field] = value;
+  const r = _social.ruleDraft;
+  const platformChanged = field === 'platform' && String(r.platform || 'fb') !== String(value);
+  r[field] = value;
+  // Switching the platform hides the other platform's posts: a ticked post that can no longer be seen (or
+  // unticked) is dropped, so "Choose at least one post" checks what is on screen and the rule can fire.
+  if (platformChanged && Array.isArray(r.postIds)) {
+    const visible = new Set(socialRuleCandidatePosts(value).map(p => String(p.id)));
+    r.postIds = r.postIds.filter(id => visible.has(String(id)));
+  }
   render();
 }
 
@@ -5618,7 +5640,7 @@ function renderSocialRuleEditor() {
       <span class="min-w-0"><span class="block text-sm font-semibold text-slate-800 dark:text-white">${label}</span>${hint ? `<span class="block text-[11px] text-slate-500">${hint}</span>` : ''}</span>
       ${disabled ? `<span class="text-[11px] text-slate-400">${socialText('Facebook only', 'فيسبوك فقط')}</span>` : socialToggle(!!r[field], `socialRuleToggle('${field}')`, label)}
     </div>`;
-  const candidatePosts = _social.posts.filter(p => ['published', 'scheduled'].includes(String(p.status)) && (Array.isArray(p.pageIds) ? p.pageIds : []).some(id => String(socialPageById(id)?.platform || 'fb') === r.platform));
+  const candidatePosts = socialRuleCandidatePosts(r.platform);
   return `
     <section class="max-w-2xl mx-auto space-y-5">
       <div class="flex items-center gap-3">
@@ -5908,7 +5930,7 @@ async function studioApi(path, options = {}, timeout = {}) {
 
 const STUDIO_ME_MAX_AGE_MS = 5 * 60 * 1000;  // the switches can change; a reply this old is read again
 const STUDIO_ME_RETRY_MS = 60 * 1000;        // a failed first read is tried again at most once a minute
-const _studioMe = { forUser: '', value: null, loadedAt: 0, failedAt: 0, promise: null, generation: 0, session: 0, listeners: new Set() };
+const _studioMe = { forUser: '', value: null, loadedAt: 0, failedAt: 0, promise: null, again: null, generation: 0, session: 0, listeners: new Set() };
 
 function studioMeUserId() {
   return typeof state !== 'undefined' && state && state.currentUser ? String(state.currentUser.id || '') : '';
@@ -5970,6 +5992,7 @@ function studioResetMe() {
   _studioMe.loadedAt = 0;
   _studioMe.failedAt = 0;
   _studioMe.promise = null;
+  _studioMe.again = null;
 }
 
 // Changes at every reset (sign-out, session end, another user): a screen compares it with the one it
@@ -5991,14 +6014,29 @@ function studioMeNotify() {
 }
 
 // Resolves to the reply (null when unknown). A reply younger than maxAgeMs is reused; a read on its
-// way is joined; a failed read keeps the last good reply. maxAgeMs 0 asks the server again.
+// way is joined; a failed read keeps the last good reply. maxAgeMs 0 asks the server again: a read
+// already on its way may have been answered before the action that forces this one, so one more read
+// follows it and that read's reply is the answer.
 function studioLoadMe(maxAgeMs = STUDIO_ME_MAX_AGE_MS) {
   const uid = studioMeUserId();
   if (!uid || typeof isServerModeEnabled !== 'function' || !isServerModeEnabled()) return Promise.resolve(null);
   if (_studioMe.forUser !== uid) studioResetMe();  // another user's reply is never reused
-  if (_studioMe.promise) return _studioMe.promise;
-  const age = Date.now() - _studioMe.loadedAt;
   const maxAge = Math.max(0, Number(maxAgeMs) || 0);
+  if (_studioMe.promise) {
+    if (maxAge > 0) return _studioMe.promise;
+    if (!_studioMe.again) {
+      const again = _studioMe.promise.then(() => {
+        if (_studioMe.again !== again) return null;  // the session moved on while waiting
+        _studioMe.again = null;
+        // A read that started after the first one settled is already newer than the action.
+        if (_studioMe.promise && _studioMe.forUser === studioMeUserId()) return _studioMe.promise;
+        return studioLoadMe(0);
+      });
+      _studioMe.again = again;
+    }
+    return _studioMe.again;
+  }
+  const age = Date.now() - _studioMe.loadedAt;
   if (_studioMe.value && age >= 0 && age < maxAge) return Promise.resolve(_studioMe.value);
   if (!_studioMe.value && _studioMe.failedAt && Date.now() - _studioMe.failedAt < STUDIO_ME_RETRY_MS) return Promise.resolve(null);
   // An old reply whose re-read just failed is kept for the same pause (offline, every render asked
@@ -6072,6 +6110,7 @@ function studioPulseWatch(key, options = {}) {
     inFlight: false,
     last: undefined,
     lastPollAt: 0,
+    nextAt: 0,
     failures: 0,
     stopped: false
   };
@@ -6099,8 +6138,12 @@ function studioPulseWatching(key) {
 function studioPulseSchedule(watch, delayMs) {
   if (watch.stopped) return;
   if (watch.timer) { clearTimeout(watch.timer); watch.timer = null; }
+  const delay = Math.max(0, Number(delayMs) || 0);
+  // Kept on the watch: a tab that was hidden comes back to the same wait (a backoff, the server's
+  // Retry-After), not to the plain interval.
+  watch.nextAt = Date.now() + delay;
   if (!studioPulseVisible()) return;  // hidden: no timer; the visibility handler starts it again
-  watch.timer = setTimeout(() => { watch.timer = null; studioPulsePoll(watch); }, Math.max(0, Number(delayMs) || 0));
+  watch.timer = setTimeout(() => { watch.timer = null; studioPulsePoll(watch); }, delay);
 }
 
 async function studioPulsePoll(watch) {
@@ -6149,7 +6192,8 @@ function studioPulseOnVisibility() {
       if (watch.timer) clearTimeout(watch.timer);
       watch.timer = null;
     } else if (!watch.timer && !watch.inFlight) {
-      studioPulseSchedule(watch, Math.max(0, watch.lastPollAt + watch.intervalMs - Date.now()));
+      // Never longer than the longest backoff, whatever the device clock did meanwhile.
+      studioPulseSchedule(watch, Math.min(Math.max(0, watch.nextAt - Date.now()), STUDIO_PULSE_MAX_BACKOFF_MS * 2));
     }
   }
 }
@@ -8627,6 +8671,25 @@ async function studioAdsStopOnce(id) {
   return { ok: true };
 }
 
+// A removed request must not stay open in the builder: its session (and the tab's memory of it)
+// would otherwise be offered again as "your saved draft", although the server refuses every
+// further save or send of a deleted row.
+function studioAdsDropBuilderSession(id) {
+  const wanted = String(id || '');
+  if (!wanted || typeof _studioBuilder === 'undefined' || !_studioBuilder) return;
+  const session = _studioBuilder.session;
+  if (session && String(session.id || '') === wanted) {
+    if (typeof studioBuilderStopTimers === 'function') studioBuilderStopTimers(session);
+    session.generation = -1;  // a save still queued for it gives up (studioBuilderSaveNow checks this)
+    _studioBuilder.session = null;
+    _studioBuilder.lastRoute = null;
+  }
+  if (typeof studioBuilderMemory === 'function' && typeof studioBuilderForget === 'function') {
+    const memory = studioBuilderMemory();
+    if (memory && memory.id === wanted) studioBuilderForget();
+  }
+}
+
 // The server removes the request first; only then does it leave this device's list (a refusal
 // leaves everything as it was, and is explained in the sheet through the studio error map).
 async function studioAdsArchiveOnce(id) {
@@ -8651,6 +8714,7 @@ async function studioAdsArchiveOnce(id) {
     if (typeof markCollectionDirty === 'function') markCollectionDirty('adCampaignRequests');
     if (typeof saveState === 'function') saveState();
   }
+  studioAdsDropBuilderSession(request.id);
   if (typeof clearTransientEntityMediaCache === 'function') clearTransientEntityMediaCache('adCampaignRequests');
   studioAdsAfterMoney();
   showNotification(
@@ -13646,11 +13710,12 @@ function renderStudioHelpMessages(messages, staffView = false) {
             </ol>`;
 }
 
-function renderStudioHelpReplyForm(id, reply, send, testId) {
+// `staff` names the draft the box belongs to: the form says it, it is never guessed from what is open elsewhere.
+function renderStudioHelpReplyForm(id, reply, send, testId, staff = false) {
   return `
             <form class="studio-help-reply" data-testid="${testId}" onsubmit="event.preventDefault(); ${send}">
               <label class="studio-help-label" for="studio-help-reply-${studioEsc(id)}">${studioEsc(adsStudioText('Your reply', 'ردك'))}</label>
-              <textarea id="studio-help-reply-${studioEsc(id)}" class="studio-help-input" rows="3" maxlength="${STUDIO_HELP_MESSAGE_MAX}" oninput="studioHelpReplyInput('${studioEsc(id)}', this)"${reply.sending ? ' disabled' : ''}>${studioEsc(reply.text)}</textarea>
+              <textarea id="studio-help-reply-${studioEsc(id)}" class="studio-help-input" rows="3" maxlength="${STUDIO_HELP_MESSAGE_MAX}" oninput="studioHelpReplyInput('${studioEsc(id)}', this, ${staff ? 'true' : 'false'})"${reply.sending ? ' disabled' : ''}>${studioEsc(reply.text)}</textarea>
               ${reply.error ? `<p class="studio-help-error" role="alert">${studioEsc(reply.error)}</p>` : ''}
               <div class="studio-help-actions">
                 <button type="submit" class="studio-v2-action is-primary" data-testid="${testId}-send"${reply.sending ? ' disabled aria-busy="true"' : ''}>${studioHelpIcon('send')}<span>${studioEsc(reply.sending ? adsStudioText('Sending…', 'جارٍ الإرسال…') : adsStudioText('Send', 'إرسال'))}</span></button>
@@ -13659,11 +13724,14 @@ function renderStudioHelpReplyForm(id, reply, send, testId) {
 }
 
 // The reply textarea keeps its words in state across the app's redraws (customer and staff threads).
-function studioHelpReplyInput(id, input) {
+// The form names its own draft: a ticket still expanded in the staff list must not take the words its owner
+// types in the customer thread (they would sit as a ready team answer while Send found an empty message).
+function studioHelpReplyInput(id, input, staff = false) {
   const key = String(id || '');
   const value = input && typeof input.value === 'string' ? input.value : '';
-  if (_studioStaff.openId === key && studioStaffCan()) studioStaffReplySet(key, value);
-  else studioHelpReplySet(key, value);
+  if (staff === true) {
+    if (studioStaffCan()) studioStaffReplySet(key, value);
+  } else studioHelpReplySet(key, value);
 }
 
 // ------------------------------------------------------------------ drawing: the customer screens
@@ -14698,7 +14766,7 @@ function renderStudioStaffThread(id) {
             <div class="studio-help-thread" data-testid="studio-staff-thread" data-ticket="${studioEsc(id)}" data-status="${studioEsc(ticket.status)}"${tiktok ? ` data-tiktok-state="${studioEsc(tiktok.state)}"` : ''}>
               ${studioHelpRelatedLinkStaff(ticket)}
               ${renderStudioHelpMessages(slot.messages, true)}
-              ${renderStudioHelpReplyForm(id, reply, `studioStaffReplySend('${id}');`, 'studio-staff-reply')}
+              ${renderStudioHelpReplyForm(id, reply, `studioStaffReplySend('${id}');`, 'studio-staff-reply', true)}
               ${tiktok ? renderStudioTikTokDeskActions(tiktok, 'studioStaffTikTokChanged') : ''}
               <div class="studio-help-actions" data-testid="studio-staff-status-actions">
                 ${statusButton('waiting_customer', adsStudioText('Waiting for the customer', 'بانتظار العميل'), 'studio-staff-status-waiting')}

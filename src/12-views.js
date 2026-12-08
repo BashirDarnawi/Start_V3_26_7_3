@@ -2236,6 +2236,16 @@ function swapViewParts(view, draw, ids) {
       const now = document.getElementById(id), next = tpl.content.querySelector('#' + id);
       if (now && next) now.innerHTML = next.innerHTML;
     });
+    // A box left in place (the search box that was typed in) gets the text this draw would emit as its
+    // default, or render() would put the typed text back after a Clear emits '' again. The state holds the
+    // text trimmed and cleaned ("ali " is kept as "ali"), so the box may stay "dirty" against that default:
+    // a live-sync redraw (same default) still keeps what was typed, and a Clear (another default) wins.
+    tpl.content.querySelectorAll('input[id], textarea[id]').forEach(next => {
+      const now = document.getElementById(next.id);
+      if (!now || now.type === 'file' || now.type === 'checkbox' || now.type === 'radio') return;
+      if (now.value === now.defaultValue || next.defaultValue === now.defaultValue) return;
+      if (now === document.activeElement || now.value.trim() === next.defaultValue.trim()) now.defaultValue = next.defaultValue;
+    });
     _lastViewHTML = null; // scoped swap left the DOM unknown to render()
   }
   if (window.lucide) lucide.createIcons();
@@ -4386,6 +4396,28 @@ function exportDeliveryReport() {
   showNotification(state.language === 'ar' ? 'اكتمل التصدير' : 'Export Complete', state.language === 'ar' ? 'تم تنزيل تقرير التوصيل' : 'Delivery report downloaded', 'success');
 }
 
+// Local mode has no server to ask: the same list as POST /api/deliveries/check-stuck, from this device's
+// receipts. A receipt with no readable accepted or created time is left out (never guessed as stuck).
+function _localStuckDeliveries(hours, nowMs = Date.now()) {
+  const threshold = Math.max(1, Math.min(Number(hours) || 72, 720));
+  const cutoff = nowMs - threshold * 60 * 60 * 1000;
+  const user = state.currentUser || {};
+  const ownOnly = String(user.role || '').toLowerCase() === 'delivery';
+  const stuck = [];
+  (state.receipts || []).forEach(r => {
+    if (!r || r._deleted || String(r.deliveryStatus || '').trim() !== 'In Progress') return;
+    let since = r.acceptedDate ? new Date(r.acceptedDate).getTime() : NaN;
+    if (!Number.isFinite(since)) since = new Date(r.createdAt || r.date || NaN).getTime();
+    if (!Number.isFinite(since) || since >= cutoff) return;
+    if (ownOnly && String(r.deliveryPersonId || '') !== String(user.id || '')) return;
+    stuck.push({
+      id: r.id, tempReceiptNo: r.tempReceiptNo, finalReceiptNo: r.finalReceiptNo, deliveryPersonId: r.deliveryPersonId,
+      acceptedDate: r.acceptedDate, hoursStuck: Math.floor((nowMs - since) / (1000 * 60 * 60)), customerId: r.customerId
+    });
+  });
+  return { ok: true, stuck_count: stuck.length, hours_threshold: threshold, stuck_deliveries: stuck };
+}
+
 // Check for stuck deliveries (In Progress for more than X hours)
 async function checkStuckDeliveries() {
   const isAr = state.language === 'ar';
@@ -4404,8 +4436,10 @@ async function checkStuckDeliveries() {
   }
   
   try {
-    // apiJson sends the session cookie and handles timeouts/errors.
-    const result = await apiJson('/api/deliveries/check-stuck', { method: 'POST', body: { hours_threshold: hours } }, { timeoutMs: 30000 });
+    // apiJson sends the session cookie and handles timeouts/errors. Local mode checks this device's receipts.
+    const result = isServerModeEnabled()
+      ? await apiJson('/api/deliveries/check-stuck', { method: 'POST', body: { hours_threshold: hours } }, { timeoutMs: 30000 })
+      : _localStuckDeliveries(hours);
 
     if (result.stuck_count === 0) {
       showNotification(isAr ? 'كل شيء جيد!' : 'All Good!', isAr ? `لا توجد توصيلات عالقة لأكثر من ${hours} ساعة` : `No deliveries stuck for more than ${hours} hours`, 'success');
@@ -5943,7 +5977,7 @@ function renderAuditView() {
           ${tool(canExportLogs, "exportAuditLogs('json')", 'file-json', 'JSON')}
           ${tool(canExportLogs, 'backupAuditLogs()', 'archive', isAr ? 'نسخ احتياطي' : 'Backup', isAr ? 'إنشاء نسخة احتياطية كاملة من كل السجلات' : 'Create full backup of all logs')}
           ${tool(canClearLogs && !isServerModeEnabled(), 'restoreAuditLogs()', 'upload', isAr ? 'استرجاع' : 'Restore', isAr ? 'استرجاع السجلات من ملف نسخة احتياطية' : 'Restore logs from backup file')}
-          ${tool(canClearLogs, 'cleanupAuditLogs()', 'trash-2', isAr ? 'تنظيف' : 'Cleanup', isAr ? 'حذف سجلات التدقيق القديمة (يحتفظ بآخر سنة)' : 'Delete old audit logs (keeps last 1 year)')}
+          ${tool(canClearLogs && isServerModeEnabled(), 'cleanupAuditLogs()', 'trash-2', isAr ? 'تنظيف' : 'Cleanup', isAr ? 'حذف سجلات التدقيق القديمة (يحتفظ بآخر سنة)' : 'Delete old audit logs (keeps last 1 year)')}
         </div>
       </header>
 
@@ -6472,6 +6506,12 @@ async function cleanupAuditLogs() {
   const isAr = state.language === 'ar';
   if (!(isCurrentUserAdmin() || currentUserHasPermission('auditLogs', 'clear'))) {
     showNotification(isAr ? 'رفض الوصول' : 'Access Denied', isAr ? 'تحتاج صلاحية مسح السجلات' : 'Requires the Clear Logs permission', 'error');
+    return;
+  }
+  // The cleanup (and its list of money-trail rows kept forever) lives on the server: say so, never ask
+  // "cannot be undone" and then fail.
+  if (!isServerModeEnabled()) {
+    showNotification(isAr ? 'غير متاح' : 'Not available', isAr ? 'تنظيف السجلات القديمة يعمل فقط عند الاتصال بالخادم' : 'Cleaning up old logs works only when connected to the server', 'info');
     return;
   }
 

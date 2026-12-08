@@ -1280,6 +1280,33 @@ async function getNativeBiometricInfo(refresh = false) {
 // iOS: the Face ID sheet's resign/become-active reach appStateChange; while this is set they are
 // not a background/return (a cancelled prompt re-opened forever; slow unlocks prompted twice).
 let _nativePromptOpen = false;
+// Android: the app really left (Home) behind an open prompt. The event is not acted on while the
+// prompt is open; a failed prompt applies it afterwards, so a long absence still locks.
+let _nativeAwayBehindPromptAt = 0, _nativeLockAfterPrompt = false;
+
+function _noteNativeStateBehindPrompt(isActive) {
+  if (!Platform.isAndroid) return; // iOS: the sheet's own deactivation; 'pause' records a real background
+  if (!isActive) { _nativeAwayBehindPromptAt = Date.now(); return; }
+  if (_nativeAwayBehindPromptAt && Date.now() - _nativeAwayBehindPromptAt >= NATIVE_APP_LOCK_AFTER_MS) _nativeLockAfterPrompt = true;
+  _nativeAwayBehindPromptAt = 0;
+}
+
+function _applyNativeAwayBehindPrompt(authenticated) {
+  const awayAt = _nativeAwayBehindPromptAt, lockNow = _nativeLockAfterPrompt;
+  _nativeAwayBehindPromptAt = 0;
+  _nativeLockAfterPrompt = false;
+  // A passed prompt just proved the owner; an unlock prompt already has its lock screen drawn.
+  if (authenticated || _nativeAuthenticationRequired || (!awayAt && !lockNow)) return;
+  if (lockNow) {
+    // Back after a long absence while the prompt was still open: the return was not acted on.
+    if (_nativePrefs.biometricEnabled && state?.currentUser) _nativeAuthenticationRequired = true;
+  } else {
+    // Still away: the return event decides between a quick return and a lock, as for any background.
+    _nativeBackgroundedAt = awayAt;
+    _nativeWentBackground = true;
+  }
+  renderNativeAppLock();
+}
 
 async function authenticateNativeDevice(reason = '') {
   const biometric = getCapacitorPlugin('BiometricAuthNative');
@@ -1287,6 +1314,7 @@ async function authenticateNativeDevice(reason = '') {
   const info = await getNativeBiometricInfo(true);
   if ((_nativeNoDeviceLock = !info?.isAvailable && !info?.deviceIsSecure)) return false;
   _nativePromptOpen = true;
+  let authenticated = false;
   try {
     await biometric.internalAuthenticate({
       reason: reason || (state.language === 'ar' ? 'افتح تطبيق البيان' : 'Unlock Albayan'),
@@ -1298,7 +1326,7 @@ async function authenticateNativeDevice(reason = '') {
       androidConfirmationRequired: false,
       androidBiometryStrength: 1 // strong: a photo-spoofable face class must not open the workspace
     });
-    return true;
+    return (authenticated = true);
   } catch (error) {
     if (!/cancel|systemCancel|appCancel/i.test(String(error?.code || error?.message || error))) {
       console.warn('[NativeSecurity] Authentication failed:', error?.code || error?.message || error);
@@ -1306,6 +1334,7 @@ async function authenticateNativeDevice(reason = '') {
     return false;
   } finally {
     _nativePromptOpen = false;
+    _applyNativeAwayBehindPrompt(authenticated);
   }
 }
 
@@ -1640,7 +1669,8 @@ async function setupNativeServices() {
 
     const app = getCapacitorAppPlugin();
     await _addNativeListener(app, 'appStateChange', event => {
-      if (_nativePromptOpen) return;  // the system sheet's own deactivation is not a background
+      // The system sheet's own deactivation is not a background; a real one is kept for after the prompt.
+      if (_nativePromptOpen) return _noteNativeStateBehindPrompt(!!event?.isActive);
       if (!event?.isActive) {
         _nativeBackgroundedAt = Date.now();
         _nativeWentBackground = true;
@@ -7348,13 +7378,16 @@ function showNotification(title, message, type = 'info', action = null) {
     existing.remove();
   } else if (existing) {
     if (existing._hideTimer) clearTimeout(existing._hideTimer);
+    // The same message came back while this one was already leaving (its last 300 ms): stop that pending
+    // removal too, or the message shown again would vanish almost at once.
+    if (existing._removeTimer) { clearTimeout(existing._removeTimer); existing._removeTimer = null; }
     existing.classList.remove('notification-enter', 'notification-exit', 'notification-pulse');
     void existing.offsetWidth; // restart the CSS animation
     existing.classList.add('notification-pulse');
     existing._hideTimer = setTimeout(() => {
       existing.classList.remove('notification-pulse');
       existing.classList.add('notification-exit');
-      setTimeout(() => existing.remove(), 300);
+      existing._removeTimer = setTimeout(() => existing.remove(), 300);
     }, 5000);
     return;
   }
@@ -7408,7 +7441,7 @@ function showNotification(title, message, type = 'info', action = null) {
   notification._hideTimer = setTimeout(() => {
     notification.classList.remove('notification-enter');
     notification.classList.add('notification-exit');
-    setTimeout(() => notification.remove(), 300);
+    notification._removeTimer = setTimeout(() => notification.remove(), 300);
   }, act ? 8000 : 5000);
 }
 
@@ -7825,7 +7858,10 @@ function getAdLegacyDueMirrorUSD(ad, receiptId, fallbackRate = 0) {
   const explicit = Number(ad?.exchangeRate);
   // The 0.001 sentinel and an unset "1" never convert; the receipt's rate is the documented fallback (test-money A4b).
   const trusted = Number.isFinite(explicit) && explicit > 0.001 && explicit !== 1 ? explicit : 0;
-  const rate = trusted || Number(fallbackRate) || Number(state.defaultExchangeRate) || 0;
+  // The receipt's rate gets the same screen: a stored 0.001 (the server's clamp of a blank rate) or 1 is not a rate.
+  const fallback = Number(fallbackRate);
+  const trustedFallback = Number.isFinite(fallback) && fallback > 0.001 && fallback !== 1 ? fallback : 0;
+  const rate = trusted || trustedFallback || Number(state.defaultExchangeRate) || 0;
   if (!Number.isFinite(local) || local <= 0 || !Number.isFinite(rate) || rate <= 0) return 0;
   return Math.round((local / rate) * 100) / 100;
 }
@@ -9642,6 +9678,17 @@ async function apiFetch(path, { method = 'GET', body, headers = {}, navigationAb
     }
     const resp = await _nativeAwareFetch(url, opts, body, controller, effectiveTimeout);
     try { resp.albayanRequestId = requestId; } catch (_) {}
+    // fetch() settles at the headers: read the body here, while the timer and the navigation abort
+    // can still cancel it (a body stalled after the headers never ended and froze live sync).
+    if (resp && typeof resp.text === 'function' && resp.bodyUsed !== true) {
+      // A write whose headers arrived was answered by the server: never re-sent (as in the packaged app).
+      const bodyText = await resp.text().catch(e => {
+        if (method !== 'GET') { try { e.noRetry = true; } catch (_) {} }
+        throw e;
+      });
+      resp.text = async () => bodyText;
+      resp.json = async () => JSON.parse(bodyText);
+    }
     // #region agent log
     if (ALBAYAN_DEBUG_MODE && typeof window.__albayanDebugEmit === 'function' && path.includes('/collections/')) {
       window.__albayanDebugEmit('H2', 'script.js:apiFetch:response', 'API response received', {
@@ -10282,6 +10329,16 @@ function mergeMutationInlineMedia(collection, incoming, knownRecord) {
     merged._mediaOmitted = false;
     noteHydratedMedia(collection, merged.id);
   }
+  return merged;
+}
+
+// A row the request did not itself edit (a funded ad, a merged receipt, a Meta sync row): another
+// user may have replaced its photo since this device loaded it, and the reply does not say from which
+// version the server changed it. Only an unchanged version keeps the loaded photos; otherwise the row
+// stays lean and its photos load again when it is opened.
+function mergeSecondaryInlineMedia(collection, incoming, localRecord) {
+  const merged = mergeMatchingVersionInlineMedia(collection, incoming, localRecord);
+  if (merged !== incoming && merged && merged._mediaOmitted === false) noteHydratedMedia(collection, merged.id);
   return merged;
 }
 
@@ -11198,7 +11255,7 @@ async function apiSettleReceipt(payload) {
   const updatedAds = response.updatedAds.map((entity, index) => {
     const validated = validateServerEntityResponse('ads', entity, `settlement.updatedAds[${index}]`);
     const localAd = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, localAd);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, localAd);
     return validated;
   });
   return {
@@ -11251,7 +11308,7 @@ async function apiUnsettleReceipt(payload) {
   const updatedAds = response.updatedAds.map((entity, index) => {
     const validated = validateServerEntityResponse('ads', entity, `conversion.updatedAds[${index}]`);
     const localAd = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, localAd);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, localAd);
     return validated;
   });
   return {
@@ -11310,7 +11367,7 @@ async function apiCreateReceiptCompanyCoverage(payload) {
       'receipts', entity, `companyCoverage.updatedReceipts[${index}]`
     );
     const local = (state.receipts || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('receipts', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('receipts', validated.data, local);
     return validated;
   });
   const updatedAds = response.updatedAds.map((entity, index) => {
@@ -11318,7 +11375,7 @@ async function apiCreateReceiptCompanyCoverage(payload) {
       'ads', entity, `companyCoverage.updatedAds[${index}]`
     );
     const local = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, local);
     return validated;
   });
   return {
@@ -11378,7 +11435,7 @@ async function apiCreateCustomerCompanyCoverage(payload) {
       'ads', entity, `customerCompanyCoverage.updatedAds[${index}]`
     );
     const local = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, local);
     return validated;
   });
   return {
@@ -11425,7 +11482,7 @@ async function apiMutateAd(payload) {
   const updatedReceipts = receiptResults.map((entity, index) => {
     const validated = validateServerEntityResponse('receipts', entity, `${action}.updatedReceipts[${index}]`);
     const local = (state.receipts || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('receipts', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('receipts', validated.data, local);
     return validated;
   });
   return {
@@ -11563,7 +11620,7 @@ async function apiSyncDueMetaAds(limit = 4) {
   const validateRows = (rows, context) => (Array.isArray(rows) ? rows : []).map((entity, index) => {
     const validated = validateServerEntityResponse('ads', entity, `${context}[${index}]`);
     const localAd = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, localAd);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, localAd);
     return validated;
   });
   return {
@@ -11587,7 +11644,7 @@ async function apiRunMetaAutoImport() {
     imported: rows.map((entity, index) => {
       const validated = validateServerEntityResponse('ads', entity, `metaAutoImport.imported[${index}]`);
       const localAd = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-      validated.data = mergeMutationInlineMedia('ads', validated.data, localAd);
+      validated.data = mergeSecondaryInlineMedia('ads', validated.data, localAd);
       return validated;
     }),
     busy: response?.busy === true,
@@ -11645,13 +11702,13 @@ async function apiMergeCustomers(payload) {
   const updatedReceipts = response.updatedReceipts.map((entity, index) => {
     const validated = validateServerEntityResponse('receipts', entity, `merge.updatedReceipts[${index}]`);
     const local = (state.receipts || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('receipts', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('receipts', validated.data, local);
     return validated;
   });
   const updatedAds = response.updatedAds.map((entity, index) => {
     const validated = validateServerEntityResponse('ads', entity, `merge.updatedAds[${index}]`);
     const local = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, local);
     return validated;
   });
   return {
@@ -11696,7 +11753,7 @@ async function apiStopAd(adId, payload) {
   const updatedReceipts = receiptResults.map((entity, index) => {
     const validated = validateServerEntityResponse('receipts', entity, `stop.updatedReceipts[${index}]`);
     const local = (state.receipts || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('receipts', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('receipts', validated.data, local);
     return validated;
   });
   return {
@@ -18123,6 +18180,16 @@ function swapViewParts(view, draw, ids) {
       const now = document.getElementById(id), next = tpl.content.querySelector('#' + id);
       if (now && next) now.innerHTML = next.innerHTML;
     });
+    // A box left in place (the search box that was typed in) gets the text this draw would emit as its
+    // default, or render() would put the typed text back after a Clear emits '' again. The state holds the
+    // text trimmed and cleaned ("ali " is kept as "ali"), so the box may stay "dirty" against that default:
+    // a live-sync redraw (same default) still keeps what was typed, and a Clear (another default) wins.
+    tpl.content.querySelectorAll('input[id], textarea[id]').forEach(next => {
+      const now = document.getElementById(next.id);
+      if (!now || now.type === 'file' || now.type === 'checkbox' || now.type === 'radio') return;
+      if (now.value === now.defaultValue || next.defaultValue === now.defaultValue) return;
+      if (now === document.activeElement || now.value.trim() === next.defaultValue.trim()) now.defaultValue = next.defaultValue;
+    });
     _lastViewHTML = null; // scoped swap left the DOM unknown to render()
   }
   if (window.lucide) lucide.createIcons();
@@ -20273,6 +20340,28 @@ function exportDeliveryReport() {
   showNotification(state.language === 'ar' ? 'اكتمل التصدير' : 'Export Complete', state.language === 'ar' ? 'تم تنزيل تقرير التوصيل' : 'Delivery report downloaded', 'success');
 }
 
+// Local mode has no server to ask: the same list as POST /api/deliveries/check-stuck, from this device's
+// receipts. A receipt with no readable accepted or created time is left out (never guessed as stuck).
+function _localStuckDeliveries(hours, nowMs = Date.now()) {
+  const threshold = Math.max(1, Math.min(Number(hours) || 72, 720));
+  const cutoff = nowMs - threshold * 60 * 60 * 1000;
+  const user = state.currentUser || {};
+  const ownOnly = String(user.role || '').toLowerCase() === 'delivery';
+  const stuck = [];
+  (state.receipts || []).forEach(r => {
+    if (!r || r._deleted || String(r.deliveryStatus || '').trim() !== 'In Progress') return;
+    let since = r.acceptedDate ? new Date(r.acceptedDate).getTime() : NaN;
+    if (!Number.isFinite(since)) since = new Date(r.createdAt || r.date || NaN).getTime();
+    if (!Number.isFinite(since) || since >= cutoff) return;
+    if (ownOnly && String(r.deliveryPersonId || '') !== String(user.id || '')) return;
+    stuck.push({
+      id: r.id, tempReceiptNo: r.tempReceiptNo, finalReceiptNo: r.finalReceiptNo, deliveryPersonId: r.deliveryPersonId,
+      acceptedDate: r.acceptedDate, hoursStuck: Math.floor((nowMs - since) / (1000 * 60 * 60)), customerId: r.customerId
+    });
+  });
+  return { ok: true, stuck_count: stuck.length, hours_threshold: threshold, stuck_deliveries: stuck };
+}
+
 // Check for stuck deliveries (In Progress for more than X hours)
 async function checkStuckDeliveries() {
   const isAr = state.language === 'ar';
@@ -20291,8 +20380,10 @@ async function checkStuckDeliveries() {
   }
   
   try {
-    // apiJson sends the session cookie and handles timeouts/errors.
-    const result = await apiJson('/api/deliveries/check-stuck', { method: 'POST', body: { hours_threshold: hours } }, { timeoutMs: 30000 });
+    // apiJson sends the session cookie and handles timeouts/errors. Local mode checks this device's receipts.
+    const result = isServerModeEnabled()
+      ? await apiJson('/api/deliveries/check-stuck', { method: 'POST', body: { hours_threshold: hours } }, { timeoutMs: 30000 })
+      : _localStuckDeliveries(hours);
 
     if (result.stuck_count === 0) {
       showNotification(isAr ? 'كل شيء جيد!' : 'All Good!', isAr ? `لا توجد توصيلات عالقة لأكثر من ${hours} ساعة` : `No deliveries stuck for more than ${hours} hours`, 'success');
@@ -21830,7 +21921,7 @@ function renderAuditView() {
           ${tool(canExportLogs, "exportAuditLogs('json')", 'file-json', 'JSON')}
           ${tool(canExportLogs, 'backupAuditLogs()', 'archive', isAr ? 'نسخ احتياطي' : 'Backup', isAr ? 'إنشاء نسخة احتياطية كاملة من كل السجلات' : 'Create full backup of all logs')}
           ${tool(canClearLogs && !isServerModeEnabled(), 'restoreAuditLogs()', 'upload', isAr ? 'استرجاع' : 'Restore', isAr ? 'استرجاع السجلات من ملف نسخة احتياطية' : 'Restore logs from backup file')}
-          ${tool(canClearLogs, 'cleanupAuditLogs()', 'trash-2', isAr ? 'تنظيف' : 'Cleanup', isAr ? 'حذف سجلات التدقيق القديمة (يحتفظ بآخر سنة)' : 'Delete old audit logs (keeps last 1 year)')}
+          ${tool(canClearLogs && isServerModeEnabled(), 'cleanupAuditLogs()', 'trash-2', isAr ? 'تنظيف' : 'Cleanup', isAr ? 'حذف سجلات التدقيق القديمة (يحتفظ بآخر سنة)' : 'Delete old audit logs (keeps last 1 year)')}
         </div>
       </header>
 
@@ -22359,6 +22450,12 @@ async function cleanupAuditLogs() {
   const isAr = state.language === 'ar';
   if (!(isCurrentUserAdmin() || currentUserHasPermission('auditLogs', 'clear'))) {
     showNotification(isAr ? 'رفض الوصول' : 'Access Denied', isAr ? 'تحتاج صلاحية مسح السجلات' : 'Requires the Clear Logs permission', 'error');
+    return;
+  }
+  // The cleanup (and its list of money-trail rows kept forever) lives on the server: say so, never ask
+  // "cannot be undone" and then fail.
+  if (!isServerModeEnabled()) {
+    showNotification(isAr ? 'غير متاح' : 'Not available', isAr ? 'تنظيف السجلات القديمة يعمل فقط عند الاتصال بالخادم' : 'Cleaning up old logs works only when connected to the server', 'info');
     return;
   }
 
@@ -25004,7 +25101,9 @@ function getFilteredAds(customersById = null, tabCounts = null) {
     // A copied "#123456" (the table prints IDs with '#') matches the bare digits; a lone "#"
     // keeps the original term, so it never matches everything.
     const idTerm = searchTerm.replace(/^#/, '') || searchTerm;
-    const phoneDigitsTerm = searchTerm.replace(/\D/g, '').replace(/^0+/, '');  // "+218 91…" and "0912…" both match
+    // Only a phone-like term gives digits ("+218 91…" and "0912…" both match); "ramadan 2026" gives
+    // none, so its 2026 never matches an unrelated ad's phone.
+    const phoneDigitsTerm = _phoneLikeSearchDigits(searchTerm).replace(/^0+/, '');
     filtered = filtered.filter(ad => {
       const customer = custMap.get(ad.customerId);
       const page = ad.pageId ? pageMap.get(ad.pageId) : null;
@@ -28901,6 +29000,13 @@ function describeNetworkError(e) {
     : 'Could not reach the server — nothing was saved and nothing you entered was lost. Check your signal and try again.';
 }
 
+// The delivery proof first, then the receipt's other photos, six at most. The proof is often the
+// pre-filled first attachment: it is stored once, so it never pushes the last attachment out.
+function _deliveryProofPhotos(proof, photos) {
+  const rest = (Array.isArray(photos) ? photos : []).filter(p => p && String(p).trim() !== proof);
+  return [proof, ...rest].slice(0, 6);
+}
+
 async function submitReceiptDeliveryCompletion(receiptId) {
   const receipt = _findReceiptForDeliveryModal(receiptId);
   if (!receipt) {
@@ -28994,7 +29100,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
     finalReceiptNo: finalNo,
     serialNumber: finalNo,
     receiptImage: imgData,
-    photos: [imgData, ...(Array.isArray(receipt.photos) ? receipt.photos.filter(Boolean) : [])].slice(0, 6),
+    photos: _deliveryProofPhotos(imgData, receipt.photos),
     amountCollectedFromCustomer: collected,
     actualDeliveryFeeCollected: actualFee,
     deliveryFeeCollected: actualFee,
@@ -29038,7 +29144,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
           if (btn) btn.disabled = false;
           return;
         }
-        updates.photos = [imgData, ...(Array.isArray(full.photos) ? full.photos.filter(Boolean) : [])].slice(0, 6);
+        updates.photos = _deliveryProofPhotos(imgData, full.photos);
       }
       // Use the modal-open snapshot as the conflict baseline (not the fresh,
       // possibly live-synced receipt._lastModified) so a concurrent admin edit
@@ -30672,6 +30778,15 @@ async function confirmCollectReceipt(receiptId) {
 async function _saveReceiptCollection(receipt, payments, totalLYD, matchesReceipt) {
   if (!_canMarkCollected()) return;
   const targetLYD = _receiptCashCollectionTargetLocal(receipt);
+  // "Edit Amount" on an already collected receipt: Undo goes back to that earlier collection.
+  const prior = receipt.collected ? {
+    collected: true,
+    collectedAmount: receipt.collectedAmount ?? null,
+    collectedPayments: Array.isArray(receipt.collectedPayments) ? receipt.collectedPayments.map(p => ({ ...p })) : (receipt.collectedPayments ?? null),
+    collectedMatchesReceipt: receipt.collectedMatchesReceipt ?? null,
+    collectedAt: receipt.collectedAt ?? null,
+    collectedBy: receipt.collectedBy ?? null
+  } : null;
   const savedOk = await updateRecord(state.receipts, receipt.id, {
     collected: true,
     collectedAmount: totalLYD,
@@ -30690,18 +30805,40 @@ async function _saveReceiptCollection(receipt, payments, totalLYD, matchesReceip
     isAr ? 'تم التحصيل' : 'Collected',
     (isAr ? `تم تسجيل ${fmtLyd(totalLYD)}` : `Recorded ${fmtLyd(totalLYD)}`) + (leftLYD > 0.01 ? (isAr ? ` — المتبقي ${fmtLyd(leftLYD)}` : ` — ${fmtLyd(leftLYD)} left`) : ''),
     'success',
-    undoAction(() => uncollectReceipt(receipt.id))  // the way back the receipt's own "not collected" button already takes
+    // A first collection goes back the way the receipt's own "not collected" button already takes;
+    // an edited one goes back to the collection it replaced.
+    undoAction(() => (prior ? _restoreReceiptCollection(receipt.id, prior) : uncollectReceipt(receipt.id)))
   );
   render();
   if (window.lucide) lucide.createIcons();
   return true;
 }
 
+// Undo of an edited collection: the earlier amount, rows, date and collector come back as they were.
+async function _restoreReceiptCollection(receiptId, prior) {
+  if (!_canMarkCollected()) return;
+  const receipt = state.receipts.find(r => r.id === receiptId);
+  if (!receipt) return;
+  const savedOk = await updateRecord(state.receipts, receiptId, { ...prior });
+  if (!savedOk) return;
+  _logReceiptCollection(receipt, 'collected', prior.collectedAmount);
+  saveState();
+  const isAr = state.language === 'ar';
+  const amountTxt = prior.collectedAmount == null ? '' : fmtLyd(Number(prior.collectedAmount) || 0);
+  showNotification(
+    isAr ? 'تم التراجع' : 'Change Undone',
+    (isAr ? 'أُعيد التحصيل السابق' : 'Earlier collection restored') + (amountTxt ? `: ${amountTxt}` : ''),
+    'info'
+  );
+  render();
+  if (window.lucide) lucide.createIcons();
+}
+
 async function uncollectReceipt(receiptId) {
   if (!_canMarkCollected()) return;
   const receipt = state.receipts.find(r => r.id === receiptId);
   if (!receipt) return;
-  const savedOk = await updateRecord(state.receipts, receiptId, { collected: false, collectedAmount: null, collectedAt: null, collectedBy: null });
+  const savedOk = await updateRecord(state.receipts, receiptId, { collected: false, collectedAmount: null, collectedPayments: null, collectedMatchesReceipt: null, collectedAt: null, collectedBy: null });
   if (!savedOk) return;
   _logReceiptCollection(receipt, 'uncollected', 0);
   saveState();
@@ -34581,7 +34718,10 @@ async function _saveReceiptFromModalInner(sure) {
       !receipt._deleted
     );
     // Another cashier's receipt took this app number first (S42): a NEW receipt takes the next free one.
-    const autoMethod = !editTarget && existingReceipt && getSelectedAutoSerialMethod();
+    // So does an edit that moved to an auto-numbered method (the field is read-only there), but never
+    // an edit that keeps the receipt's own stored number.
+    const ownSerial = String(editTarget?.serialNumber || '').trim();
+    const autoMethod = existingReceipt && (!editTarget || serialNumber !== ownSerial) && getSelectedAutoSerialMethod();
     const nextSerial = autoMethod && isAutoSerialNumber(serialNumber)
       && serialNumber.startsWith(getAutoSerialPrefix(autoMethod)) ? getNextAutoSerialNumber(autoMethod) : null;
     if (nextSerial && nextSerial !== serialNumber) {
@@ -36574,7 +36714,9 @@ function onAdDueAmountChange() {
       if (reusableInfo.eligible) {
         const availableUSD = getAdDueReceiptEffectiveAvailableUSD(receipt, dueUsage);
         const debtIncreaseUSD = Math.round(Math.max(value - availableUSD, 0) * 100) / 100;
-        maxDue = Math.max(maxDue, Math.round((availableUSD + debtIncreaseUSD) * 100) / 100);
+        // The maximum follows the amount typed now. Kept from a larger earlier amount, "Use all"
+        // spent that old amount and grew the customer's debt past what the receipt has.
+        maxDue = Math.round((availableUSD + debtIncreaseUSD) * 100) / 100;
         dueInput.dataset.maxDue = maxDue.toString();
         dueInput.dataset.debtIncreaseAmount = debtIncreaseUSD.toFixed(2);
 
@@ -36616,6 +36758,27 @@ function useAllDueAmount() {
   const dueInput = document.getElementById('ad-due-amount-to-use');
   if (!dueInput) return;
   
+  // A reusable In-Shop receipt with no paid + unpaid target: "all" is what the receipt has available now,
+  // never a larger amount typed earlier (that one grows the debt). The change handler redraws the line.
+  if (document.getElementById('ad-collection-method')?.value === 'in_shop'
+      && !(normalizeAdDriverBudgetUSD(state.tempMixedReceiptTargetUSD) > 0)) {
+    const receiptId = String(dueInput.dataset.receiptId || '').trim();
+    const receipt = receiptId
+      ? getVisibleRecords(state.receipts).find(row => String(row?.id || '') === receiptId)
+      : null;
+    if (receipt) {
+      const dueUsage = getDeliveryReceiptDueUsage(receipt);
+      const availableUSD = getAdDueReceiptEffectiveAvailableUSD(receipt, dueUsage);
+      if (getReusableUnpaidShopReceiptInfo(
+        receipt, document.getElementById('ad-customer-id')?.value || '', dueUsage, availableUSD
+      ).eligible) {
+        dueInput.value = availableUSD.toFixed(2);
+        onAdDueAmountChange();
+        return;
+      }
+    }
+  }
+
   const maxDue = parseFloat(dueInput.dataset.maxDue) || 0;
   // Driver only: In Shop the due amount IS the budget, and this hidden Driver field (the saved amount,
   // or a value typed before a switch) stopped the button at $50 of a receipt's $100.
@@ -36694,6 +36857,9 @@ function toggleMergePaidFunds() {
   // Clear allocations when disabled
   if (!state.tempMergeFunding.enabled) state.tempMergeFunding.allocations = [];
   reflectMergeFundingUI();
+  // Like removing a row: a paid + unpaid In-Shop ad moves the removed paid share onto the unpaid receipt,
+  // or Save refused the old due amount against the unchanged budget.
+  if (!state.tempMergeFunding.enabled) syncMixedShopReceiptDifference();
 }
 
 // Add funding allocation for merge mode. A row on screen is a row Save keeps, so adding one turns the merge on.
@@ -38966,7 +39132,9 @@ function renderModal() {
       const oldDebtLabel = oldDebtReceipt ? Security.escapeHtml(String(oldDebtReceipt.serialNumber || oldDebtReceipt.finalReceiptNo || oldDebtReceipt.tempReceiptNo || oldDebtRid)) : '';
       const oldDebtLyd = oldDebtRid ? fmtLyd(_localFundingMinor(adData.dueAmountToUseLYD) / 100) : '';
 
-      if (visiblePages.length === 0) {
+      // The empty-list card is for choosing a page on a NEW ad. An existing ad already has its page:
+      // its form always opens (an Admin with no Meta page yet could edit no ad at all).
+      if (visiblePages.length === 0 && !(isEdit && (String(adData.pageId || '').trim() || metaLockedPage))) {
         modalContent = `
           <div class="text-center py-8">
             <div class="w-20 h-20 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-amber-400 to-orange-500 flex items-center justify-center shadow-xl">
@@ -41091,8 +41259,15 @@ function getAdMutationAttempt(action, adId, expectedLastModified, data, pinnedAd
   const slot = act === 'create' ? 'create' : `${act}:${existingId}`;
   const fingerprint = getAdMutationFingerprint(act, existingId, expectedLastModified, data);
   const prior = _pendingAdMutationAttempts.get(slot);
-  if (prior?.fingerprint === fingerprint && (!pinned || prior.adId === pinned)) return prior;
-  if (prior?.promise) throw adSaveBusyError('AD_SAVE_BUSY');  // the in-flight slot stays the first Save's
+  if (prior?.fingerprint === fingerprint && (!pinned || prior.adId === pinned)) {
+    // A NEW form after the old one closed, with the first ad already on this device: its Save is known
+    // to have gone through, so the same fields are a second ad (a replay answered "created" with none).
+    const settled = !pinned && prior.formClosed && !prior.promise
+      && (state.ads || []).some(ad => ad && String(ad.id) === prior.adId);
+    if (!settled) return prior;
+    _pendingAdMutationAttempts.delete(slot);
+  }
+  else if (prior?.promise) throw adSaveBusyError('AD_SAVE_BUSY');  // the in-flight slot stays the first Save's
   const attempt = {
     slot,
     fingerprint,
@@ -41280,6 +41455,14 @@ async function saveAdThroughAtomicServer(action, adId, expectedLastModified, dat
   })();
   try {
     return await attempt.promise;
+  } catch (error) {
+    // A replayed create whose ad was deleted since: the attempt goes (with the form's pin), so the next
+    // Save is a new ad, not the same 404 until a reload.
+    if (action === 'create' && error?.status === 404 && /^ad not found/i.test(String(error?.message || '').trim())) {
+      completeAdMutationAttempt(attempt);
+      if (pinForm?.dataset && pinForm.dataset.draftAdId === attempt.adId) delete pinForm.dataset.draftAdId;
+    }
+    throw error;
   } finally {
     attempt.promise = null;
   }
@@ -43014,6 +43197,10 @@ function resetClosedModalState(restoreViewerFocus = true) {
   window._newUserAccessPreset = '';
   state.activeModal = null;
   state.modalData = null;
+  // A New Ad attempt whose answer never came outlives its form (a re-entered ad must not double), but
+  // only until that ad is seen on this device: getAdMutationAttempt reads this mark.
+  const leftoverAdCreate = _pendingAdMutationAttempts.get('create');
+  if (leftoverAdCreate) leftoverAdCreate.formClosed = true;
   // Existing-balance mode never leaks to the next receipt (showReceiptModal also
   // resets it on open, but clear it here too so a cancelled carried receipt is clean).
   _newReceiptCarried = false;
@@ -45037,7 +45224,16 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   const _poolTotal = _poolPaid + _poolDue;
   // Single fraction every block uses: share of each allocation to return on a
   // first stop, or to adjust on a re-stop edit.
-  const returnFraction = _poolTotal > 0 ? Math.min(Math.max(newRemainingUSD, 0) / _poolTotal, 1) : 0;
+  // A partly funded ad (Not Paid + Driver: the unfunded part is customer debt) keeps its SPEND on the funding,
+  // as a stop-edit and the server's stop plan do; returning the unspent BUDGET gave back money never taken.
+  // Company money on the ad funds the budget too and is spent first (as the server's stop does), so an ad
+  // it tops up to the full budget is NOT partly funded and keeps the arithmetic it always had.
+  const _companyOnAdUSD = getAdCompanyCoveredUSD(ad);
+  const _partlyFunded = _poolTotal > 0 && _poolTotal + _companyOnAdUSD < adAmountUSD - 0.005;
+  const _firstStopReleasedUSD = Math.max(_poolTotal - Math.max(spentUSD - _companyOnAdUSD, 0), 0);
+  const returnFraction = _poolTotal > 0
+    ? Math.min(Math.max(_partlyFunded ? _firstStopReleasedUSD : newRemainingUSD, 0) / _poolTotal, 1)
+    : 0;
   const adjustFraction = _poolTotal > 0 ? Math.abs(remainingDifference) / _poolTotal : 0;
 
   // MONEY-MATH: snapshot the funding proportions at the FIRST stop (a low-spend stop shrinks the live
@@ -45063,6 +45259,14 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
     ? (_sumAlloc(_baseline.receipt) + (_baseline.due.length ? _sumAlloc(_baseline.due) : (_baseline.dueLegacy || 0)))
     : 0;
   const _spentFraction = _basePool > 0 ? Math.min(spentUSD / _basePool, 1) : 0;
+  // What the customer balance gets back: the funding actually released. Only a partly funded ad differs
+  // from the unspent budget (its unfunded part was never paid, so it is never returned).
+  const _basePartlyFunded = _basePool > 0 && _basePool + _companyOnAdUSD < adAmountUSD - 0.005;
+  const balanceDeltaUSD = isEditing
+    ? (_basePartlyFunded
+      ? Math.max(_basePool - spentUSD, 0) - Math.max(_basePool - previousSpentUSD, 0)
+      : remainingDifference)
+    : (_partlyFunded ? _firstStopReleasedUSD : newRemainingUSD);
 
   const _baseAmountFor = (baseEntries, receiptId) => (baseEntries || [])
     .filter(b => String(b.receiptId) === String(receiptId))
@@ -45260,22 +45464,22 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   // Update customer balance
   const customer = state.customers.find(c => c.id === ad.customerId);
   if (customer) {
-    if (isEditing && remainingDifference !== 0) {
+    if (isEditing && balanceDeltaUSD !== 0) {
       // Adjust customer balance by the difference (snapped to 2 decimals)
       if (customer.balance !== undefined) {
-        const nextBalance = Math.round(((customer.balance || 0) + remainingDifference) * 100) / 100;
+        const nextBalance = Math.round(((customer.balance || 0) + balanceDeltaUSD) * 100) / 100;
         const customerSaved = await updateRecord(state.customers, customer.id, { balance: nextBalance }, customer._lastModified);
         if (!customerSaved) return;
       }
-      addLog('update', 'customer', customer.id, `Ad stop updated - ${remainingDifference > 0 ? 'returned' : 'used'} $${Math.abs(remainingDifference).toFixed(2)} ${remainingDifference > 0 ? 'to' : 'from'} customer balance`);
-    } else if (!isEditing && newRemainingUSD > 0) {
+      addLog('update', 'customer', customer.id, `Ad stop updated - ${balanceDeltaUSD > 0 ? 'returned' : 'used'} $${Math.abs(balanceDeltaUSD).toFixed(2)} ${balanceDeltaUSD > 0 ? 'to' : 'from'} customer balance`);
+    } else if (!isEditing && balanceDeltaUSD > 0) {
       // First time stopping: add remaining to customer balance (snapped to 2dp)
       if (customer.balance !== undefined) {
-        const nextBalance = Math.round(((customer.balance || 0) + newRemainingUSD) * 100) / 100;
+        const nextBalance = Math.round(((customer.balance || 0) + balanceDeltaUSD) * 100) / 100;
         const customerSaved = await updateRecord(state.customers, customer.id, { balance: nextBalance }, customer._lastModified);
         if (!customerSaved) return;
       }
-      addLog('update', 'customer', customer.id, `Ad stopped - returned $${newRemainingUSD.toFixed(2)} to customer balance`);
+      addLog('update', 'customer', customer.id, `Ad stopped - returned $${balanceDeltaUSD.toFixed(2)} to customer balance`);
     }
   }
   
@@ -45288,15 +45492,15 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   
   // Show notification
   if (isAr) {
-    const amountTxt = `${fmtUsd(Math.abs(isEditing ? remainingDifference : newRemainingUSD))}`;
-    const verbAr = isEditing ? (remainingDifference > 0 ? 'أُرجع' : 'استُخدم') : 'أُرجع';
-    const balanceTextAr = remainingDifference !== 0 || !isEditing
+    const amountTxt = `${fmtUsd(Math.abs(balanceDeltaUSD))}`;
+    const verbAr = isEditing ? (balanceDeltaUSD > 0 ? 'أُرجع' : 'استُخدم') : 'أُرجع';
+    const balanceTextAr = balanceDeltaUSD !== 0 || !isEditing
       ? `${verbAr} ${amountTxt} إلى ${ad.receiptAllocations && ad.receiptAllocations.length > 1 ? 'الوصولات' : 'الوصل'} ورصيد العميل`
       : 'لا توجد تغييرات على الرصيد';
     showNotification(isEditing ? 'تم تحديث الإعلان' : 'تم إيقاف الإعلان', `${isEditing ? 'تم تحديث الإعلان بنجاح' : 'تم إيقاف الإعلان بنجاح'}. ${balanceTextAr}.`, 'success');
   } else {
     const actionText = isEditing ? 'updated' : 'stopped';
-    const balanceText = remainingDifference !== 0 || !isEditing ? `${fmtUsd(Math.abs(isEditing ? remainingDifference : newRemainingUSD))} ${isEditing ? (remainingDifference > 0 ? 'returned' : 'used') : 'returned'} to receipt${ad.receiptAllocations && ad.receiptAllocations.length > 1 ? 's' : ''} and customer balance` : 'No balance changes';
+    const balanceText = balanceDeltaUSD !== 0 || !isEditing ? `${fmtUsd(Math.abs(balanceDeltaUSD))} ${isEditing ? (balanceDeltaUSD > 0 ? 'returned' : 'used') : 'returned'} to receipt${ad.receiptAllocations && ad.receiptAllocations.length > 1 ? 's' : ''} and customer balance` : 'No balance changes';
     showNotification(`Ad ${actionText.charAt(0).toUpperCase() + actionText.slice(1)}`, `Ad ${actionText} successfully. ${balanceText}.`, 'success');
   }
   

@@ -164,10 +164,12 @@ const STUDIO_ADMIN_COLLISION_REASONS = Object.freeze({
   studio_campaign_id: ['a studio request linked this campaign', 'ربط طلبٌ في الاستوديو هذه الحملة']
 });
 
-const _studioAdmin = { forUser: '', generation: 0, reads: Object.create(null), settings: Object.create(null), alertsPages: [], acks: new Map(), scan: null, paymentsSeen: null };
+const _studioAdmin = { forUser: '', generation: 0, reads: Object.create(null), settings: Object.create(null), alertsPages: [], acks: new Map(), scan: null, paymentsSeen: null, paymentsFailedAt: 0, holidayRows: 0 };
 // acks: alert id -> the acknowledge in flight (single flight); scan: the last on-demand money scan
 // ({promise, value, error, at}; renderStudioAdminScanRow); paymentsSeen: the pulse's paymentsWaiting the
-// payments list was last read for (studioAdminPaymentsWant).
+// payments list was last read for (studioAdminPaymentsWant); paymentsFailedAt: when a failed read of that list
+// was first seen (0 = none), so it is read again after STUDIO_ADMIN_RETRY_MS; holidayRows: the counter behind
+// each holiday row's own number (studioAdminHolidayRow).
 
 // ------------------------------------------------------------------ small helpers
 
@@ -353,7 +355,18 @@ function studioAdminPaymentsWant(force = false) {
   const pulse = typeof _studioDesk !== 'undefined' && _studioDesk.pulse && _studioDesk.pulse.value ? _studioDesk.pulse.value.paymentsWaiting : null;
   const counted = Number.isSafeInteger(pulse) ? pulse : null;
   const busy = typeof _adsStudioWalletBusy !== 'undefined' && _adsStudioWalletBusy;
-  if (force || _adsStudioWalletForUser !== uid) {
+  // A failed read keeps the old rows and is not retried by the wallet itself. Without a retry here the list
+  // would stay behind the count for good (the count was already recorded), so it is read again once the
+  // back-off has passed; the page says the read failed meanwhile (renderStudioAdminPayments).
+  const failedRead = !busy && typeof _adsStudioWalletLoadFailed !== 'undefined' && _adsStudioWalletLoadFailed === true;
+  if (!failedRead) { if (!busy) _studioAdmin.paymentsFailedAt = 0; }
+  else if (!_studioAdmin.paymentsFailedAt) _studioAdmin.paymentsFailedAt = Date.now();
+  const retry = failedRead && !force && _adsStudioWalletForUser === uid && Date.now() - _studioAdmin.paymentsFailedAt >= STUDIO_ADMIN_RETRY_MS;
+  if (force || retry) _studioAdmin.paymentsFailedAt = 0;
+  if (retry) {
+    _studioAdmin.paymentsSeen = counted;
+    refreshAdsStudioWallet();
+  } else if (force || _adsStudioWalletForUser !== uid) {
     if (!busy) _studioAdmin.paymentsSeen = counted;
     if (typeof resetAdsStudioWalletCache === 'function') resetAdsStudioWalletCache();
     refreshAdsStudioWallet();
@@ -384,8 +397,11 @@ function renderStudioAdminPayments() {
   const dueAt = dueRead.value && dueRead.value.dueAt && typeof dueRead.value.dueAt === 'object' ? dueRead.value.dueAt : {};
   const pending = Array.isArray(_adsStudioWalletPendingAll) ? _adsStudioWalletPendingAll : null;
   // A failed read is said (with Try again), never shown as "Reading…" for ever.
-  const failed = pending === null && typeof _adsStudioWalletLoadFailed !== 'undefined' && _adsStudioWalletLoadFailed === true;
+  const readFailed = typeof _adsStudioWalletLoadFailed !== 'undefined' && _adsStudioWalletLoadFailed === true;
+  const failed = pending === null && readFailed;
   const loading = pending === null && !failed;
+  // The same failure while older rows are still held: the rows stay, with a line saying they may be out of date.
+  const stale = pending !== null && readFailed;
   const rows = (pending || []).map(entity => {
     const data = entity && entity.data ? entity.data : {};
     const createdAt = String(data.createdAt || '');
@@ -400,6 +416,7 @@ function renderStudioAdminPayments() {
   else if (loading) body = `<p class="studio-desk-note" data-testid="studio-admin-payments-loading">${studioEsc(adsStudioText('Reading the payment requests…', 'نقرأ طلبات الدفع…'))}</p>`;
   else if (!rows.length) body = renderStudioDeskEmpty('landmark', adsStudioText('No payment waits for confirmation', 'لا دفعة تنتظر التأكيد'), '', 'studio-admin-payments-empty');
   else body = `<ul class="studio-desk-list studio-desk-classic" data-testid="studio-admin-payments">${rows.join('')}</ul>`;
+  if (stale) body = `<div class="studio-desk-problem" role="alert" data-testid="studio-admin-payments-stale"><p>${studioEsc(adsStudioText('Could not read the payment requests again. This list may be out of date. Check the connection and try again.', 'تعذّرت قراءة طلبات الدفع من جديد. قد تكون هذه القائمة غير محدّثة. تحقّق من الاتصال وأعد المحاولة.'))}</p><button type="button" class="studio-v2-action studio-desk-small" onclick="studioAdminPaymentsRefresh()">${studioEsc(adsStudioText('Try again', 'أعد المحاولة'))}</button></div>` + body;
   return renderStudioAdminPageHead('payments', refresh) + `<p class="studio-desk-note">${studioEsc(adsStudioText(`Target: confirm within ${Number.isFinite(minutes) ? minutes : 240} working minutes. A confirmed USD payment adds to the customer's available money; a LYD one to the plan balance.`, `الهدف: التأكيد خلال ${Number.isFinite(minutes) ? minutes : 240} دقيقة عمل. الدفعة المؤكدة بالدولار تُضاف إلى رصيد العميل المتاح، وبالدينار إلى رصيد الاشتراك.`))}</p>` + body;
 }
 
@@ -801,7 +818,7 @@ function studioAdminRawFrom(key, value) {
       raw[`week.${day}.close`] = hours ? String(hours.close || '17:00') : '17:00';
     }
     raw.holidays = (Array.isArray(value && value.holidays) ? value.holidays : []).filter(item => item && typeof item === 'object')
-      .map(item => ({ date: String(item.date || ''), labelEn: String(item.labelEn || ''), labelAr: String(item.labelAr || '') }));
+      .map(item => studioAdminHolidayRow({ date: String(item.date || ''), labelEn: String(item.labelEn || ''), labelAr: String(item.labelAr || '') }));
     const ramadan = value && value.ramadan && typeof value.ramadan === 'object' ? value.ramadan : null;
     raw['ramadan.on'] = ramadan ? '1' : '';
     raw['ramadan.from'] = ramadan ? String(ramadan.from || '') : '';
@@ -865,12 +882,20 @@ function studioAdminHolidayInput(key, index, field, input) {
   list[index][field] = String((input && input.value) || '').slice(0, 60);
 }
 
+// Each holiday row carries its own number for its input ids (form state only, never sent). Ids made from the
+// place in the list would pass to the next row when one is removed, and the redraw's kept typing (render() puts
+// back by id what was typed and not yet drawn) would then show the removed holiday in the row that stayed.
+function studioAdminHolidayRow(item) {
+  item.row = ++_studioAdmin.holidayRows;
+  return item;
+}
+
 function studioAdminHolidayAdd(key) {
   const slot = studioAdminSetting(key);
   if (!slot.raw) return;
   if (!Array.isArray(slot.raw.holidays)) slot.raw.holidays = [];
   if (slot.raw.holidays.length >= 60) return;
-  slot.raw.holidays.push({ date: '', labelEn: '', labelAr: '' });
+  slot.raw.holidays.push(studioAdminHolidayRow({ date: '', labelEn: '', labelAr: '' }));
   studioAdminRedraw();
 }
 
@@ -902,7 +927,10 @@ function studioAdminValueOf(kind, raw, label, range) {
     const ids = text.split(/[\s,;]+/).map(item => item.trim()).filter(Boolean);
     const bad = ids.find(id => !Security.isValidRecordId(id));
     if (bad) return { error: adsStudioText(`${label}: "${bad.slice(0, 30)}" is not a user id.`, `${label}: «${bad.slice(0, 30)}» ليس معرّف مستخدم.`) };
-    return { value: Array.from(new Set(ids)).slice(0, 200) };
+    // More than the server's limit is refused here with the count, never cut short without a word.
+    const unique = Array.from(new Set(ids));
+    if (unique.length > 200) return { error: adsStudioText(`${label}: at most 200 ids, you entered ${unique.length}.`, `${label}: 200 معرّف كحد أقصى، وقد أدخلت ${unique.length}.`) };
+    return { value: unique };
   }
   if (kind === 'days') {
     const numbers = text.split(/[\s,،;]+/).filter(Boolean).map(item => Number(normalizeDigitsAscii(item)));
@@ -1059,12 +1087,12 @@ function renderStudioAdminHoursForm(key, raw) {
       ${on ? `<div class="studio-admin-times">${clockInput(`week.${day}.open`, `studio-admin-hours-${day}-open`)}<span>–</span>${clockInput(`week.${day}.close`, `studio-admin-hours-${day}-close`)}</div>` : `<span class="studio-desk-note">${studioEsc(adsStudioText('closed', 'مغلق'))}</span>`}
     </div>`;
   }).join('');
-  const holidays = (Array.isArray(raw.holidays) ? raw.holidays : []).map((item, index) => `<div class="studio-admin-holiday" data-testid="studio-admin-holiday">
-      <input id="studio-admin-holiday-${index}-date" class="studio-desk-input" type="date" value="${studioEsc(item.date)}" dir="ltr" aria-label="${studioEsc(adsStudioText('Date', 'التاريخ'))}" oninput="studioAdminHolidayInput('${key}', ${index}, 'date', this)" />
-      <input id="studio-admin-holiday-${index}-en" class="studio-desk-input" type="text" maxlength="60" value="${studioEsc(item.labelEn)}" placeholder="${studioEsc(adsStudioText('Name (English)', 'الاسم (بالإنجليزية)'))}" oninput="studioAdminHolidayInput('${key}', ${index}, 'labelEn', this)" />
-      <input id="studio-admin-holiday-${index}-ar" class="studio-desk-input" type="text" maxlength="60" value="${studioEsc(item.labelAr)}" placeholder="${studioEsc(adsStudioText('Name (Arabic)', 'الاسم (بالعربية)'))}" dir="rtl" oninput="studioAdminHolidayInput('${key}', ${index}, 'labelAr', this)" />
+  const holidays = (Array.isArray(raw.holidays) ? raw.holidays : []).map((item, index) => { const row = Number.isSafeInteger(item.row) ? item.row : studioAdminHolidayRow(item).row; return `<div class="studio-admin-holiday" data-testid="studio-admin-holiday">
+      <input id="studio-admin-holiday-${row}-date" class="studio-desk-input" type="date" value="${studioEsc(item.date)}" dir="ltr" aria-label="${studioEsc(adsStudioText('Date', 'التاريخ'))}" oninput="studioAdminHolidayInput('${key}', ${index}, 'date', this)" />
+      <input id="studio-admin-holiday-${row}-en" class="studio-desk-input" type="text" maxlength="60" value="${studioEsc(item.labelEn)}" placeholder="${studioEsc(adsStudioText('Name (English)', 'الاسم (بالإنجليزية)'))}" oninput="studioAdminHolidayInput('${key}', ${index}, 'labelEn', this)" />
+      <input id="studio-admin-holiday-${row}-ar" class="studio-desk-input" type="text" maxlength="60" value="${studioEsc(item.labelAr)}" placeholder="${studioEsc(adsStudioText('Name (Arabic)', 'الاسم (بالعربية)'))}" dir="rtl" oninput="studioAdminHolidayInput('${key}', ${index}, 'labelAr', this)" />
       <button type="button" class="studio-v2-action studio-desk-small" aria-label="${studioEsc(adsStudioText('Remove this holiday', 'احذف هذه العطلة'))}" onclick="studioAdminHolidayRemove('${key}', ${index})">${studioAdminIcon('trash-2')}</button>
-    </div>`).join('');
+    </div>`; }).join('');
   const ramadanOn = raw['ramadan.on'] === '1';
   return `
         <h3 class="studio-desk-h3">${studioEsc(adsStudioText('The week (Tripoli time)', 'الأسبوع (بتوقيت طرابلس)'))}</h3>

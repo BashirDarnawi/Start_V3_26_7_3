@@ -352,7 +352,10 @@ function getAdLegacyDueMirrorUSD(ad, receiptId, fallbackRate = 0) {
   const explicit = Number(ad?.exchangeRate);
   // The 0.001 sentinel and an unset "1" never convert; the receipt's rate is the documented fallback (test-money A4b).
   const trusted = Number.isFinite(explicit) && explicit > 0.001 && explicit !== 1 ? explicit : 0;
-  const rate = trusted || Number(fallbackRate) || Number(state.defaultExchangeRate) || 0;
+  // The receipt's rate gets the same screen: a stored 0.001 (the server's clamp of a blank rate) or 1 is not a rate.
+  const fallback = Number(fallbackRate);
+  const trustedFallback = Number.isFinite(fallback) && fallback > 0.001 && fallback !== 1 ? fallback : 0;
+  const rate = trusted || trustedFallback || Number(state.defaultExchangeRate) || 0;
   if (!Number.isFinite(local) || local <= 0 || !Number.isFinite(rate) || rate <= 0) return 0;
   return Math.round((local / rate) * 100) / 100;
 }

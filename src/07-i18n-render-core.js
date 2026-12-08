@@ -497,13 +497,16 @@ function showNotification(title, message, type = 'info', action = null) {
     existing.remove();
   } else if (existing) {
     if (existing._hideTimer) clearTimeout(existing._hideTimer);
+    // The same message came back while this one was already leaving (its last 300 ms): stop that pending
+    // removal too, or the message shown again would vanish almost at once.
+    if (existing._removeTimer) { clearTimeout(existing._removeTimer); existing._removeTimer = null; }
     existing.classList.remove('notification-enter', 'notification-exit', 'notification-pulse');
     void existing.offsetWidth; // restart the CSS animation
     existing.classList.add('notification-pulse');
     existing._hideTimer = setTimeout(() => {
       existing.classList.remove('notification-pulse');
       existing.classList.add('notification-exit');
-      setTimeout(() => existing.remove(), 300);
+      existing._removeTimer = setTimeout(() => existing.remove(), 300);
     }, 5000);
     return;
   }
@@ -557,7 +560,7 @@ function showNotification(title, message, type = 'info', action = null) {
   notification._hideTimer = setTimeout(() => {
     notification.classList.remove('notification-enter');
     notification.classList.add('notification-exit');
-    setTimeout(() => notification.remove(), 300);
+    notification._removeTimer = setTimeout(() => notification.remove(), 300);
   }, act ? 8000 : 5000);
 }
 

@@ -11903,10 +11903,8 @@ def update_collection_item(
                 if not reason:
                     raise HTTPException(status_code=400, detail="deliveryCancelReason is required")
                 updates["deliveryCancelReason"] = reason
-                updates["deliveryCancelledAt"] = updates.get("deliveryCancelledAt") or now
-                updates["deliveryCancelledBy"] = updates.get("deliveryCancelledBy") or sanitize_str(
-                    str(user.get("id") or "")
-                )[:80]
+                updates["deliveryCancelledAt"] = _iso_utc()  # server clock and actor, never the client's (as the grant path)
+                updates["deliveryCancelledBy"] = sanitize_str(str(user.get("id") or ""))[:80]
 
         if collection == "receipts":
             if submitted_keys & {"isReceivedInOffice", "receivedInOfficeAt", "officeHandover", "officeHandoverAt"}:
@@ -12222,10 +12220,8 @@ def update_collection_item(
                 if not reason:
                     raise HTTPException(status_code=400, detail="deliveryCancelReason is required")
                 updates["deliveryCancelReason"] = reason
-                updates["deliveryCancelledAt"] = updates.get("deliveryCancelledAt") or now
-                updates["deliveryCancelledBy"] = updates.get("deliveryCancelledBy") or sanitize_str(
-                    str(user.get("id") or "")
-                )[:80]
+                updates["deliveryCancelledAt"] = _iso_utc()  # server clock and actor, never the client's (as the grant path)
+                updates["deliveryCancelledBy"] = sanitize_str(str(user.get("id") or ""))[:80]
 
         if collection == "receipts":
             saved, _updated_ads, _replayed = _financial_patch_receipt_atomic(

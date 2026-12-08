@@ -667,6 +667,25 @@ async function studioAdsStopOnce(id) {
   return { ok: true };
 }
 
+// A removed request must not stay open in the builder: its session (and the tab's memory of it)
+// would otherwise be offered again as "your saved draft", although the server refuses every
+// further save or send of a deleted row.
+function studioAdsDropBuilderSession(id) {
+  const wanted = String(id || '');
+  if (!wanted || typeof _studioBuilder === 'undefined' || !_studioBuilder) return;
+  const session = _studioBuilder.session;
+  if (session && String(session.id || '') === wanted) {
+    if (typeof studioBuilderStopTimers === 'function') studioBuilderStopTimers(session);
+    session.generation = -1;  // a save still queued for it gives up (studioBuilderSaveNow checks this)
+    _studioBuilder.session = null;
+    _studioBuilder.lastRoute = null;
+  }
+  if (typeof studioBuilderMemory === 'function' && typeof studioBuilderForget === 'function') {
+    const memory = studioBuilderMemory();
+    if (memory && memory.id === wanted) studioBuilderForget();
+  }
+}
+
 // The server removes the request first; only then does it leave this device's list (a refusal
 // leaves everything as it was, and is explained in the sheet through the studio error map).
 async function studioAdsArchiveOnce(id) {
@@ -691,6 +710,7 @@ async function studioAdsArchiveOnce(id) {
     if (typeof markCollectionDirty === 'function') markCollectionDirty('adCampaignRequests');
     if (typeof saveState === 'function') saveState();
   }
+  studioAdsDropBuilderSession(request.id);
   if (typeof clearTransientEntityMediaCache === 'function') clearTransientEntityMediaCache('adCampaignRequests');
   studioAdsAfterMoney();
   showNotification(

@@ -10,9 +10,9 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 | | |
 |---|---|
 | Source files read | 50 |
-| Places where a text with an Arabic side is written | 8245 |
-| …of which have their English beside them | 8081 |
-| Different English/Arabic pairs | 6139 |
+| Places where a text with an Arabic side is written | 8260 |
+| …of which have their English beside them | 8096 |
+| Different English/Arabic pairs | 6149 |
 | Arabic texts with no English beside them in the code | 122 (in 164 places) |
 | English texts written with more than one Arabic | 243 |
 
@@ -29,8 +29,8 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Page | الصفحة (13) · صفحة (6) |
 | Paid | مدفوع (13) · المدفوع (3) · دُفع (1) |
 | Success | نجاح (11) · تمت الإضافة (5) · تم بنجاح (1) |
+| Try again | أعد المحاولة (15) · حاول مرة أخرى (1) |
 | Please try again. | حاول مرة أخرى. (13) · لم تُنشأ النسخة. حاول مرة أخرى. (1) · لم يُقفل الشهر. راجع فحص الشهر ثم حاول مرة أخرى. (1) |
-| Try again | أعد المحاولة (14) · حاول مرة أخرى (1) |
 | Updated | تم التحديث (13) · تعديل (1) |
 | Validation Error | خطأ في الإدخال (11) · خطأ في التحقق (3) |
 | Available | المتاح (7) · متاح (5) · متوفر (1) |

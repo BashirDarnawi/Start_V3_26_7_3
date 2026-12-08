@@ -248,11 +248,19 @@ function _oldDebtLocalPaid(plan, rid) {
   const index = (state.ads || []).findIndex(row => row && String(row.id) === String(plan.id));
   if (index === -1) return plan;
   const live = state.ads[index];
+  // Another ad's unpriced old debt counts as $0 here, as on the server (its reclassify plans this ad alone); the
+  // settle planner otherwise throws on that ad's missing rate and neither debt could ever be priced or released.
+  const held = [];
+  state.ads.forEach((row, at) => {
+    if (at !== index && row && !row._deleted && getAdUnpricedLydDebtReceiptId(row)) held.push([at, row]);
+  });
   state.ads[index] = plan;
+  for (const [at, row] of held) state.ads[at] = { ...row, dueAmountToUseLYD: 0 };
   try {
     return planLocalReceiptPaidAdUpdates(rid).find(item => item.index === index)?.data || plan;
   } finally {
     state.ads[index] = live;
+    for (const [at, row] of held) state.ads[at] = row;
   }
 }
 

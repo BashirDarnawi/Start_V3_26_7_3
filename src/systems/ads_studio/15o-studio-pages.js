@@ -1290,6 +1290,8 @@ function studioPgDeleteConfirm() {
     if (generation !== _studioPg.generation) return null;
     draft.sending = false;
     draft.error = studioPgErrorText(error, 'action');
+    // As a save: the owner left the editor while the delete was on its way, so the refusal is not left unseen.
+    if (!studioPgEditorOnScreen(draft)) studioPgNotify(false, studioPgText('The rule was not deleted', 'لم تُحذف القاعدة'), draft.error);
     studioPgRedraw();
     return null;
   }).finally(() => {

@@ -3503,6 +3503,25 @@ async function saveClothesOrderFromModal(sure) {
     }
   }
 
+  // The status and the amount must agree, or typed money is lost without a word: "Not Paid" writes 0 over a
+  // typed amount (here and on the server), and "Partially Paid" with nothing typed saved a partial of 0.
+  // Refused, never guessed. An edit that leaves an old order's own amount untouched is not "typed": choosing
+  // Not Paid there still clears the payment, and an old Partially Paid / 0 record still saves as it is.
+  const storedPaidLYD = editTarget ? clothesParseMoney(editTarget.amountPaidLYD) : 0;
+  const paidUntouched = !!editTarget && Math.abs(amountPaidLYD - storedPaidLYD) < 0.005;
+  if (paymentStatus === 'Not Paid' && amountPaidLYD > 0.005 && !paidUntouched) {
+    showNotification(isAr ? 'حالة الدفع لا تطابق المبلغ' : 'Payment status does not match the amount',
+      isAr ? `كتبت مبلغاً مدفوعاً (${fmtLyd(amountPaidLYD)}) وحالة الدفع «غير مدفوع». اختر «مدفوع جزئياً» أو «مدفوع»، أو امسح المبلغ.`
+        : `You typed an amount paid (${fmtLyd(amountPaidLYD)}) but the payment status is Not Paid. Choose Partially Paid or Paid, or clear the amount.`, 'error');
+    return false;
+  }
+  if (paymentStatus === 'Partially Paid' && amountPaidLYD < 0.005 && !(paidUntouched && editTarget.paymentStatus === 'Partially Paid')) {
+    showNotification(isAr ? 'حالة الدفع لا تطابق المبلغ' : 'Payment status does not match the amount',
+      isAr ? 'حالة الدفع «مدفوع جزئياً» ولم يُكتب المبلغ المدفوع. اكتب المبلغ، أو اختر «غير مدفوع».'
+        : 'The payment status is Partially Paid but no amount paid was typed. Type the amount, or choose Not Paid.', 'error');
+    return false;
+  }
+
   const totalsProbe = { lines, deliveryFeeLYD };
   const total = getClothesOrderTotals(totalsProbe).totalLYD;
   const alreadyCollected = Number(editTarget?.amountPaidLYD || 0);

@@ -321,6 +321,7 @@ function deliveryDebt(id, fields) {
     setup(state);
     sandbox.appPrompt = async () => '72';
     sandbox.apiJson = async () => ({ ok: true, stuck_count: rows.length, hours_threshold: 72, stuck_deliveries: rows });
+    sandbox.isServerModeEnabled = () => true;  // the rows below are the server's answer
     let modal = null;
     sandbox.document.createElement = () => {
       modal = { style: {}, dataset: {}, classList: { add() {}, remove() {} }, remove() {}, setAttribute() {}, querySelector: () => null, querySelectorAll: () => [] };

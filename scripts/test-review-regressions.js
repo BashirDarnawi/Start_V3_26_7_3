@@ -2623,7 +2623,7 @@ async function main() {
       assert.deepEqual([notes[0].title, notes[0].message, notes[0].type, notes[0].action && notes[0].action.label], ['Collected', 'Recorded 700.00 LYD', 'success', 'Undo']);
       assert.equal(state.receipts[0].collected, true);
       await notes[0].action.run();
-      assert.deepEqual(saved[1], { id: 'r1', collected: false, collectedAmount: null, collectedAt: null, collectedBy: null }, 'exactly what the "not collected" button saves');
+      assert.deepEqual(saved[1], { id: 'r1', collected: false, collectedAmount: null, collectedPayments: null, collectedMatchesReceipt: null, collectedAt: null, collectedBy: null }, 'exactly what the "not collected" button saves');
       assert.deepEqual([notes[1].title, notes[1].type, notes[1].action], ['Collection Removed', 'info', undefined], 'the way back says so itself and offers nothing further');
       // Without the permission the way back refuses, as its button does.
       sandbox.currentUserHasPermission = () => false;
@@ -3149,7 +3149,7 @@ async function main() {
     assert.notEqual(f.state.activeModal, 'page');
     // The ad form: an Admin is told that ads use pages imported through Meta Sync; anyone else keeps the old sentence.
     const modals = fs.readFileSync(path.join(__dirname, '..', 'src', '15-modals.js'), 'utf8');
-    const empty = modals.slice(modals.indexOf('if (visiblePages.length === 0) {'), modals.indexOf('// NEW DESIGN: Full-height scrollable modal'));
+    const empty = modals.slice(modals.indexOf('if (visiblePages.length === 0 && '), modals.indexOf('// NEW DESIGN: Full-height scrollable modal'));
     assert.ok(empty.includes('AD_PAGES_META_ONLY_FOR_ADMIN && isCurrentUserAdmin()') && empty.includes('An Admin creates ads on the pages that arrive through Meta Sync on the Ads screen.'));
     assert.ok(empty.includes('Please add a Facebook Page first before creating an ad.') && empty.includes("'Open Pages'") && !empty.includes("'Add Page'"));
   });

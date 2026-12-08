@@ -2640,6 +2640,7 @@ def handle_meta_webhook(payload: Any) -> int:
                     continue
                 media = value.get("media") if isinstance(value.get("media"), dict) else {}
                 if value.get("parent_id"):
+                    _note_ig_delivery(entry_id)  # dropped, but it did arrive (and Meta counts it)
                     continue  # a reply inside a thread (often to our own auto-reply)
                 platform, comment_id = "ig", str(value.get("id") or "")
                 post_ref, message = str(media.get("id") or ""), str(value.get("text") or "")
@@ -2647,6 +2648,8 @@ def handle_meta_webhook(payload: Any) -> int:
                 continue
             from_id = str(sender.get("id") or "")
             if not comment_id or not from_id or not entry_id or from_id == entry_id:
+                if platform == "ig":
+                    _note_ig_delivery(entry_id)  # the account's own comment: dropped, but it arrived
                 continue
             try:
                 if process_comment(
@@ -2899,6 +2902,21 @@ def _note_comment_seen(page_entity: dict[str, Any], source: str) -> None:
                 _set_page_health(page_id, "ok")
         elif source == "webhook" and state == "attention" and reason == "webhook_not_subscribed":
             _set_page_health(page_id, "ok")
+    except Exception as error:
+        print(f"[albayan] Social Studio comment stamp failed ({type(error).__name__}).")
+
+
+def _note_ig_delivery(entry_id: str) -> None:
+    """An Instagram ``comments`` webhook that handle_meta_webhook drops before process_comment (a
+    reply inside a thread, the account's own comment) still proves that comments reach Albayan, and
+    Meta's ``comments_count`` counts it: the linked account is stamped like any delivered comment,
+    so the "comments not arriving" heuristic does not read those as silence. Never raises."""
+    if not entry_id:
+        return
+    try:
+        page_entity = _find_page("ig", entry_id)
+        if page_entity:
+            _note_comment_seen(page_entity, "webhook")
     except Exception as error:
         print(f"[albayan] Social Studio comment stamp failed ({type(error).__name__}).")
 

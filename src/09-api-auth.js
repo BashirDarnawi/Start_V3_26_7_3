@@ -145,6 +145,17 @@ async function apiFetch(path, { method = 'GET', body, headers = {}, navigationAb
     }
     const resp = await _nativeAwareFetch(url, opts, body, controller, effectiveTimeout);
     try { resp.albayanRequestId = requestId; } catch (_) {}
+    // fetch() settles at the headers: read the body here, while the timer and the navigation abort
+    // can still cancel it (a body stalled after the headers never ended and froze live sync).
+    if (resp && typeof resp.text === 'function' && resp.bodyUsed !== true) {
+      // A write whose headers arrived was answered by the server: never re-sent (as in the packaged app).
+      const bodyText = await resp.text().catch(e => {
+        if (method !== 'GET') { try { e.noRetry = true; } catch (_) {} }
+        throw e;
+      });
+      resp.text = async () => bodyText;
+      resp.json = async () => JSON.parse(bodyText);
+    }
     // #region agent log
     if (ALBAYAN_DEBUG_MODE && typeof window.__albayanDebugEmit === 'function' && path.includes('/collections/')) {
       window.__albayanDebugEmit('H2', 'script.js:apiFetch:response', 'API response received', {
@@ -785,6 +796,16 @@ function mergeMutationInlineMedia(collection, incoming, knownRecord) {
     merged._mediaOmitted = false;
     noteHydratedMedia(collection, merged.id);
   }
+  return merged;
+}
+
+// A row the request did not itself edit (a funded ad, a merged receipt, a Meta sync row): another
+// user may have replaced its photo since this device loaded it, and the reply does not say from which
+// version the server changed it. Only an unchanged version keeps the loaded photos; otherwise the row
+// stays lean and its photos load again when it is opened.
+function mergeSecondaryInlineMedia(collection, incoming, localRecord) {
+  const merged = mergeMatchingVersionInlineMedia(collection, incoming, localRecord);
+  if (merged !== incoming && merged && merged._mediaOmitted === false) noteHydratedMedia(collection, merged.id);
   return merged;
 }
 
@@ -1701,7 +1722,7 @@ async function apiSettleReceipt(payload) {
   const updatedAds = response.updatedAds.map((entity, index) => {
     const validated = validateServerEntityResponse('ads', entity, `settlement.updatedAds[${index}]`);
     const localAd = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, localAd);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, localAd);
     return validated;
   });
   return {
@@ -1754,7 +1775,7 @@ async function apiUnsettleReceipt(payload) {
   const updatedAds = response.updatedAds.map((entity, index) => {
     const validated = validateServerEntityResponse('ads', entity, `conversion.updatedAds[${index}]`);
     const localAd = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, localAd);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, localAd);
     return validated;
   });
   return {
@@ -1813,7 +1834,7 @@ async function apiCreateReceiptCompanyCoverage(payload) {
       'receipts', entity, `companyCoverage.updatedReceipts[${index}]`
     );
     const local = (state.receipts || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('receipts', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('receipts', validated.data, local);
     return validated;
   });
   const updatedAds = response.updatedAds.map((entity, index) => {
@@ -1821,7 +1842,7 @@ async function apiCreateReceiptCompanyCoverage(payload) {
       'ads', entity, `companyCoverage.updatedAds[${index}]`
     );
     const local = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, local);
     return validated;
   });
   return {
@@ -1881,7 +1902,7 @@ async function apiCreateCustomerCompanyCoverage(payload) {
       'ads', entity, `customerCompanyCoverage.updatedAds[${index}]`
     );
     const local = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, local);
     return validated;
   });
   return {
@@ -1928,7 +1949,7 @@ async function apiMutateAd(payload) {
   const updatedReceipts = receiptResults.map((entity, index) => {
     const validated = validateServerEntityResponse('receipts', entity, `${action}.updatedReceipts[${index}]`);
     const local = (state.receipts || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('receipts', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('receipts', validated.data, local);
     return validated;
   });
   return {
@@ -2066,7 +2087,7 @@ async function apiSyncDueMetaAds(limit = 4) {
   const validateRows = (rows, context) => (Array.isArray(rows) ? rows : []).map((entity, index) => {
     const validated = validateServerEntityResponse('ads', entity, `${context}[${index}]`);
     const localAd = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, localAd);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, localAd);
     return validated;
   });
   return {
@@ -2090,7 +2111,7 @@ async function apiRunMetaAutoImport() {
     imported: rows.map((entity, index) => {
       const validated = validateServerEntityResponse('ads', entity, `metaAutoImport.imported[${index}]`);
       const localAd = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-      validated.data = mergeMutationInlineMedia('ads', validated.data, localAd);
+      validated.data = mergeSecondaryInlineMedia('ads', validated.data, localAd);
       return validated;
     }),
     busy: response?.busy === true,
@@ -2148,13 +2169,13 @@ async function apiMergeCustomers(payload) {
   const updatedReceipts = response.updatedReceipts.map((entity, index) => {
     const validated = validateServerEntityResponse('receipts', entity, `merge.updatedReceipts[${index}]`);
     const local = (state.receipts || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('receipts', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('receipts', validated.data, local);
     return validated;
   });
   const updatedAds = response.updatedAds.map((entity, index) => {
     const validated = validateServerEntityResponse('ads', entity, `merge.updatedAds[${index}]`);
     const local = (state.ads || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('ads', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('ads', validated.data, local);
     return validated;
   });
   return {
@@ -2199,7 +2220,7 @@ async function apiStopAd(adId, payload) {
   const updatedReceipts = receiptResults.map((entity, index) => {
     const validated = validateServerEntityResponse('receipts', entity, `stop.updatedReceipts[${index}]`);
     const local = (state.receipts || []).find(row => row && String(row.id) === String(validated.id));
-    validated.data = mergeMutationInlineMedia('receipts', validated.data, local);
+    validated.data = mergeSecondaryInlineMedia('receipts', validated.data, local);
     return validated;
   });
   return {

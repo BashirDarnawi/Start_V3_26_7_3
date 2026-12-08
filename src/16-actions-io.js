@@ -519,7 +519,16 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   const _poolTotal = _poolPaid + _poolDue;
   // Single fraction every block uses: share of each allocation to return on a
   // first stop, or to adjust on a re-stop edit.
-  const returnFraction = _poolTotal > 0 ? Math.min(Math.max(newRemainingUSD, 0) / _poolTotal, 1) : 0;
+  // A partly funded ad (Not Paid + Driver: the unfunded part is customer debt) keeps its SPEND on the funding,
+  // as a stop-edit and the server's stop plan do; returning the unspent BUDGET gave back money never taken.
+  // Company money on the ad funds the budget too and is spent first (as the server's stop does), so an ad
+  // it tops up to the full budget is NOT partly funded and keeps the arithmetic it always had.
+  const _companyOnAdUSD = getAdCompanyCoveredUSD(ad);
+  const _partlyFunded = _poolTotal > 0 && _poolTotal + _companyOnAdUSD < adAmountUSD - 0.005;
+  const _firstStopReleasedUSD = Math.max(_poolTotal - Math.max(spentUSD - _companyOnAdUSD, 0), 0);
+  const returnFraction = _poolTotal > 0
+    ? Math.min(Math.max(_partlyFunded ? _firstStopReleasedUSD : newRemainingUSD, 0) / _poolTotal, 1)
+    : 0;
   const adjustFraction = _poolTotal > 0 ? Math.abs(remainingDifference) / _poolTotal : 0;
 
   // MONEY-MATH: snapshot the funding proportions at the FIRST stop (a low-spend stop shrinks the live
@@ -545,6 +554,14 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
     ? (_sumAlloc(_baseline.receipt) + (_baseline.due.length ? _sumAlloc(_baseline.due) : (_baseline.dueLegacy || 0)))
     : 0;
   const _spentFraction = _basePool > 0 ? Math.min(spentUSD / _basePool, 1) : 0;
+  // What the customer balance gets back: the funding actually released. Only a partly funded ad differs
+  // from the unspent budget (its unfunded part was never paid, so it is never returned).
+  const _basePartlyFunded = _basePool > 0 && _basePool + _companyOnAdUSD < adAmountUSD - 0.005;
+  const balanceDeltaUSD = isEditing
+    ? (_basePartlyFunded
+      ? Math.max(_basePool - spentUSD, 0) - Math.max(_basePool - previousSpentUSD, 0)
+      : remainingDifference)
+    : (_partlyFunded ? _firstStopReleasedUSD : newRemainingUSD);
 
   const _baseAmountFor = (baseEntries, receiptId) => (baseEntries || [])
     .filter(b => String(b.receiptId) === String(receiptId))
@@ -742,22 +759,22 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   // Update customer balance
   const customer = state.customers.find(c => c.id === ad.customerId);
   if (customer) {
-    if (isEditing && remainingDifference !== 0) {
+    if (isEditing && balanceDeltaUSD !== 0) {
       // Adjust customer balance by the difference (snapped to 2 decimals)
       if (customer.balance !== undefined) {
-        const nextBalance = Math.round(((customer.balance || 0) + remainingDifference) * 100) / 100;
+        const nextBalance = Math.round(((customer.balance || 0) + balanceDeltaUSD) * 100) / 100;
         const customerSaved = await updateRecord(state.customers, customer.id, { balance: nextBalance }, customer._lastModified);
         if (!customerSaved) return;
       }
-      addLog('update', 'customer', customer.id, `Ad stop updated - ${remainingDifference > 0 ? 'returned' : 'used'} $${Math.abs(remainingDifference).toFixed(2)} ${remainingDifference > 0 ? 'to' : 'from'} customer balance`);
-    } else if (!isEditing && newRemainingUSD > 0) {
+      addLog('update', 'customer', customer.id, `Ad stop updated - ${balanceDeltaUSD > 0 ? 'returned' : 'used'} $${Math.abs(balanceDeltaUSD).toFixed(2)} ${balanceDeltaUSD > 0 ? 'to' : 'from'} customer balance`);
+    } else if (!isEditing && balanceDeltaUSD > 0) {
       // First time stopping: add remaining to customer balance (snapped to 2dp)
       if (customer.balance !== undefined) {
-        const nextBalance = Math.round(((customer.balance || 0) + newRemainingUSD) * 100) / 100;
+        const nextBalance = Math.round(((customer.balance || 0) + balanceDeltaUSD) * 100) / 100;
         const customerSaved = await updateRecord(state.customers, customer.id, { balance: nextBalance }, customer._lastModified);
         if (!customerSaved) return;
       }
-      addLog('update', 'customer', customer.id, `Ad stopped - returned $${newRemainingUSD.toFixed(2)} to customer balance`);
+      addLog('update', 'customer', customer.id, `Ad stopped - returned $${balanceDeltaUSD.toFixed(2)} to customer balance`);
     }
   }
   
@@ -770,15 +787,15 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   
   // Show notification
   if (isAr) {
-    const amountTxt = `${fmtUsd(Math.abs(isEditing ? remainingDifference : newRemainingUSD))}`;
-    const verbAr = isEditing ? (remainingDifference > 0 ? 'أُرجع' : 'استُخدم') : 'أُرجع';
-    const balanceTextAr = remainingDifference !== 0 || !isEditing
+    const amountTxt = `${fmtUsd(Math.abs(balanceDeltaUSD))}`;
+    const verbAr = isEditing ? (balanceDeltaUSD > 0 ? 'أُرجع' : 'استُخدم') : 'أُرجع';
+    const balanceTextAr = balanceDeltaUSD !== 0 || !isEditing
       ? `${verbAr} ${amountTxt} إلى ${ad.receiptAllocations && ad.receiptAllocations.length > 1 ? 'الوصولات' : 'الوصل'} ورصيد العميل`
       : 'لا توجد تغييرات على الرصيد';
     showNotification(isEditing ? 'تم تحديث الإعلان' : 'تم إيقاف الإعلان', `${isEditing ? 'تم تحديث الإعلان بنجاح' : 'تم إيقاف الإعلان بنجاح'}. ${balanceTextAr}.`, 'success');
   } else {
     const actionText = isEditing ? 'updated' : 'stopped';
-    const balanceText = remainingDifference !== 0 || !isEditing ? `${fmtUsd(Math.abs(isEditing ? remainingDifference : newRemainingUSD))} ${isEditing ? (remainingDifference > 0 ? 'returned' : 'used') : 'returned'} to receipt${ad.receiptAllocations && ad.receiptAllocations.length > 1 ? 's' : ''} and customer balance` : 'No balance changes';
+    const balanceText = balanceDeltaUSD !== 0 || !isEditing ? `${fmtUsd(Math.abs(balanceDeltaUSD))} ${isEditing ? (balanceDeltaUSD > 0 ? 'returned' : 'used') : 'returned'} to receipt${ad.receiptAllocations && ad.receiptAllocations.length > 1 ? 's' : ''} and customer balance` : 'No balance changes';
     showNotification(`Ad ${actionText.charAt(0).toUpperCase() + actionText.slice(1)}`, `Ad ${actionText} successfully. ${balanceText}.`, 'success');
   }
   

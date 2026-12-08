@@ -179,13 +179,20 @@ async function githubJson(url, token, attempts = 3) {
   if (token) headers.Authorization = `Bearer ${token}`;
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt++) {
+    // The try wraps only the network call: a thrown fetch (DNS, reset, timeout)
+    // is worth another attempt. The answer is judged outside it, so a status
+    // that will not change on a retry (401 expired token, 404 wrong repo) is
+    // thrown at once instead of being caught and retried like a blip.
+    let response = null;
     try {
-      const response = await fetch(url, { headers });
+      response = await fetch(url, { headers });
+    } catch (error) {
+      lastError = error;
+    }
+    if (response) {
       if (response.ok) return response.json();
       lastError = new Error(`GitHub API ${response.status} for ${url.replace(/\?.*$/, '')}`);
       if (!TRANSIENT.has(response.status)) throw lastError;
-    } catch (error) {
-      lastError = error;
     }
     if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, 2000 * attempt));
   }
@@ -246,4 +253,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { evaluate, judgeRun, REQUIRED, IGNORED };
+module.exports = { evaluate, judgeRun, githubJson, TRANSIENT, REQUIRED, IGNORED };

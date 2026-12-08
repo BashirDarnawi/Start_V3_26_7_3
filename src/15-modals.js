@@ -529,7 +529,9 @@ function renderModal() {
       const oldDebtLabel = oldDebtReceipt ? Security.escapeHtml(String(oldDebtReceipt.serialNumber || oldDebtReceipt.finalReceiptNo || oldDebtReceipt.tempReceiptNo || oldDebtRid)) : '';
       const oldDebtLyd = oldDebtRid ? fmtLyd(_localFundingMinor(adData.dueAmountToUseLYD) / 100) : '';
 
-      if (visiblePages.length === 0) {
+      // The empty-list card is for choosing a page on a NEW ad. An existing ad already has its page:
+      // its form always opens (an Admin with no Meta page yet could edit no ad at all).
+      if (visiblePages.length === 0 && !(isEdit && (String(adData.pageId || '').trim() || metaLockedPage))) {
         modalContent = `
           <div class="text-center py-8">
             <div class="w-20 h-20 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-amber-400 to-orange-500 flex items-center justify-center shadow-xl">
@@ -2654,8 +2656,15 @@ function getAdMutationAttempt(action, adId, expectedLastModified, data, pinnedAd
   const slot = act === 'create' ? 'create' : `${act}:${existingId}`;
   const fingerprint = getAdMutationFingerprint(act, existingId, expectedLastModified, data);
   const prior = _pendingAdMutationAttempts.get(slot);
-  if (prior?.fingerprint === fingerprint && (!pinned || prior.adId === pinned)) return prior;
-  if (prior?.promise) throw adSaveBusyError('AD_SAVE_BUSY');  // the in-flight slot stays the first Save's
+  if (prior?.fingerprint === fingerprint && (!pinned || prior.adId === pinned)) {
+    // A NEW form after the old one closed, with the first ad already on this device: its Save is known
+    // to have gone through, so the same fields are a second ad (a replay answered "created" with none).
+    const settled = !pinned && prior.formClosed && !prior.promise
+      && (state.ads || []).some(ad => ad && String(ad.id) === prior.adId);
+    if (!settled) return prior;
+    _pendingAdMutationAttempts.delete(slot);
+  }
+  else if (prior?.promise) throw adSaveBusyError('AD_SAVE_BUSY');  // the in-flight slot stays the first Save's
   const attempt = {
     slot,
     fingerprint,
@@ -2843,6 +2852,14 @@ async function saveAdThroughAtomicServer(action, adId, expectedLastModified, dat
   })();
   try {
     return await attempt.promise;
+  } catch (error) {
+    // A replayed create whose ad was deleted since: the attempt goes (with the form's pin), so the next
+    // Save is a new ad, not the same 404 until a reload.
+    if (action === 'create' && error?.status === 404 && /^ad not found/i.test(String(error?.message || '').trim())) {
+      completeAdMutationAttempt(attempt);
+      if (pinForm?.dataset && pinForm.dataset.draftAdId === attempt.adId) delete pinForm.dataset.draftAdId;
+    }
+    throw error;
   } finally {
     attempt.promise = null;
   }
@@ -4577,6 +4594,10 @@ function resetClosedModalState(restoreViewerFocus = true) {
   window._newUserAccessPreset = '';
   state.activeModal = null;
   state.modalData = null;
+  // A New Ad attempt whose answer never came outlives its form (a re-entered ad must not double), but
+  // only until that ad is seen on this device: getAdMutationAttempt reads this mark.
+  const leftoverAdCreate = _pendingAdMutationAttempts.get('create');
+  if (leftoverAdCreate) leftoverAdCreate.formClosed = true;
   // Existing-balance mode never leaks to the next receipt (showReceiptModal also
   // resets it on open, but clear it here too so a cancelled carried receipt is clean).
   _newReceiptCarried = false;

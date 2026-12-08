@@ -632,13 +632,25 @@ async function loadPlanManager(force = false) {
   if (!force && _planManager.failedAt && Date.now() - _planManager.failedAt < 30000) return;
   _planManager.loading = true;
   _planManager.error = '';
+  // The rows as they stood when the request left, to spot what is typed or added while it is on its way.
+  const before = new Map(_planManager.plans.map(p => [String(p.id), JSON.stringify(p)]));
   try {
     const payload = await apiJson('/api/admin/subscription-plans', { method: 'GET' });
-    _planManager.plans = Array.isArray(payload?.plans) ? payload.plans : [];
+    const serverPlans = Array.isArray(payload?.plans) ? payload.plans : [];
+    // Typed or added during the request (after a save, or on first load): before, the answer replaced
+    // it and cleared "unsaved changes" without a word. Those rows stay, marked unsaved; the rest is the server's.
+    const edited = _planManager.plans.filter(p => before.get(String(p.id)) !== JSON.stringify(p));
+    const serverIds = new Set(serverPlans.map(p => String(p.id)));
+    // A bundle added meanwhile under an id the server already uses must not overwrite that plan.
+    const clash = edited.filter(p => !before.has(String(p.id)) && serverIds.has(String(p.id)));
+    const kept = edited.filter(p => !clash.includes(p));
+    const keptById = new Map(kept.map(p => [String(p.id), p]));
+    _planManager.plans = serverPlans.map(p => keptById.get(String(p.id)) || p).concat(kept.filter(p => !serverIds.has(String(p.id))));
     _planManager.version = Number(payload?.version || 0);
     _planManager.loadedAt = Date.now();
     _planManager.failedAt = 0;
-    _planManager.dirty = false;
+    _planManager.dirty = kept.length > 0;
+    if (clash.length) showNotification(ccText('Duplicate id', 'معرّف مكرر'), ccText(`A plan with the id ${clash.map(p => p.id).join(', ')} already exists, so the new bundle was not added.`, `توجد خطة بالمعرّف ${clash.map(p => p.id).join('، ')} بالفعل، لذلك لم تتم إضافة الباقة الجديدة.`), 'warning');
   } catch (error) {
     _planManager.failedAt = Date.now();
     _planManager.error = ccErrorText(error, 'Could not load the plan catalog', 'تعذّر تحميل كتالوج الخطط');

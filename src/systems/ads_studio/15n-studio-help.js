@@ -931,11 +931,12 @@ function renderStudioHelpMessages(messages, staffView = false) {
             </ol>`;
 }
 
-function renderStudioHelpReplyForm(id, reply, send, testId) {
+// `staff` names the draft the box belongs to: the form says it, it is never guessed from what is open elsewhere.
+function renderStudioHelpReplyForm(id, reply, send, testId, staff = false) {
   return `
             <form class="studio-help-reply" data-testid="${testId}" onsubmit="event.preventDefault(); ${send}">
               <label class="studio-help-label" for="studio-help-reply-${studioEsc(id)}">${studioEsc(adsStudioText('Your reply', 'ردك'))}</label>
-              <textarea id="studio-help-reply-${studioEsc(id)}" class="studio-help-input" rows="3" maxlength="${STUDIO_HELP_MESSAGE_MAX}" oninput="studioHelpReplyInput('${studioEsc(id)}', this)"${reply.sending ? ' disabled' : ''}>${studioEsc(reply.text)}</textarea>
+              <textarea id="studio-help-reply-${studioEsc(id)}" class="studio-help-input" rows="3" maxlength="${STUDIO_HELP_MESSAGE_MAX}" oninput="studioHelpReplyInput('${studioEsc(id)}', this, ${staff ? 'true' : 'false'})"${reply.sending ? ' disabled' : ''}>${studioEsc(reply.text)}</textarea>
               ${reply.error ? `<p class="studio-help-error" role="alert">${studioEsc(reply.error)}</p>` : ''}
               <div class="studio-help-actions">
                 <button type="submit" class="studio-v2-action is-primary" data-testid="${testId}-send"${reply.sending ? ' disabled aria-busy="true"' : ''}>${studioHelpIcon('send')}<span>${studioEsc(reply.sending ? adsStudioText('Sending…', 'جارٍ الإرسال…') : adsStudioText('Send', 'إرسال'))}</span></button>
@@ -944,11 +945,14 @@ function renderStudioHelpReplyForm(id, reply, send, testId) {
 }
 
 // The reply textarea keeps its words in state across the app's redraws (customer and staff threads).
-function studioHelpReplyInput(id, input) {
+// The form names its own draft: a ticket still expanded in the staff list must not take the words its owner
+// types in the customer thread (they would sit as a ready team answer while Send found an empty message).
+function studioHelpReplyInput(id, input, staff = false) {
   const key = String(id || '');
   const value = input && typeof input.value === 'string' ? input.value : '';
-  if (_studioStaff.openId === key && studioStaffCan()) studioStaffReplySet(key, value);
-  else studioHelpReplySet(key, value);
+  if (staff === true) {
+    if (studioStaffCan()) studioStaffReplySet(key, value);
+  } else studioHelpReplySet(key, value);
 }
 
 // ------------------------------------------------------------------ drawing: the customer screens
@@ -1983,7 +1987,7 @@ function renderStudioStaffThread(id) {
             <div class="studio-help-thread" data-testid="studio-staff-thread" data-ticket="${studioEsc(id)}" data-status="${studioEsc(ticket.status)}"${tiktok ? ` data-tiktok-state="${studioEsc(tiktok.state)}"` : ''}>
               ${studioHelpRelatedLinkStaff(ticket)}
               ${renderStudioHelpMessages(slot.messages, true)}
-              ${renderStudioHelpReplyForm(id, reply, `studioStaffReplySend('${id}');`, 'studio-staff-reply')}
+              ${renderStudioHelpReplyForm(id, reply, `studioStaffReplySend('${id}');`, 'studio-staff-reply', true)}
               ${tiktok ? renderStudioTikTokDeskActions(tiktok, 'studioStaffTikTokChanged') : ''}
               <div class="studio-help-actions" data-testid="studio-staff-status-actions">
                 ${statusButton('waiting_customer', adsStudioText('Waiting for the customer', 'بانتظار العميل'), 'studio-staff-status-waiting')}

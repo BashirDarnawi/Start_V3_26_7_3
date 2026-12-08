@@ -229,7 +229,9 @@ function getFilteredAds(customersById = null, tabCounts = null) {
     // A copied "#123456" (the table prints IDs with '#') matches the bare digits; a lone "#"
     // keeps the original term, so it never matches everything.
     const idTerm = searchTerm.replace(/^#/, '') || searchTerm;
-    const phoneDigitsTerm = searchTerm.replace(/\D/g, '').replace(/^0+/, '');  // "+218 91…" and "0912…" both match
+    // Only a phone-like term gives digits ("+218 91…" and "0912…" both match); "ramadan 2026" gives
+    // none, so its 2026 never matches an unrelated ad's phone.
+    const phoneDigitsTerm = _phoneLikeSearchDigits(searchTerm).replace(/^0+/, '');
     filtered = filtered.filter(ad => {
       const customer = custMap.get(ad.customerId);
       const page = ad.pageId ? pageMap.get(ad.pageId) : null;
@@ -4126,6 +4128,13 @@ function describeNetworkError(e) {
     : 'Could not reach the server — nothing was saved and nothing you entered was lost. Check your signal and try again.';
 }
 
+// The delivery proof first, then the receipt's other photos, six at most. The proof is often the
+// pre-filled first attachment: it is stored once, so it never pushes the last attachment out.
+function _deliveryProofPhotos(proof, photos) {
+  const rest = (Array.isArray(photos) ? photos : []).filter(p => p && String(p).trim() !== proof);
+  return [proof, ...rest].slice(0, 6);
+}
+
 async function submitReceiptDeliveryCompletion(receiptId) {
   const receipt = _findReceiptForDeliveryModal(receiptId);
   if (!receipt) {
@@ -4219,7 +4228,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
     finalReceiptNo: finalNo,
     serialNumber: finalNo,
     receiptImage: imgData,
-    photos: [imgData, ...(Array.isArray(receipt.photos) ? receipt.photos.filter(Boolean) : [])].slice(0, 6),
+    photos: _deliveryProofPhotos(imgData, receipt.photos),
     amountCollectedFromCustomer: collected,
     actualDeliveryFeeCollected: actualFee,
     deliveryFeeCollected: actualFee,
@@ -4263,7 +4272,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
           if (btn) btn.disabled = false;
           return;
         }
-        updates.photos = [imgData, ...(Array.isArray(full.photos) ? full.photos.filter(Boolean) : [])].slice(0, 6);
+        updates.photos = _deliveryProofPhotos(imgData, full.photos);
       }
       // Use the modal-open snapshot as the conflict baseline (not the fresh,
       // possibly live-synced receipt._lastModified) so a concurrent admin edit
@@ -5897,6 +5906,15 @@ async function confirmCollectReceipt(receiptId) {
 async function _saveReceiptCollection(receipt, payments, totalLYD, matchesReceipt) {
   if (!_canMarkCollected()) return;
   const targetLYD = _receiptCashCollectionTargetLocal(receipt);
+  // "Edit Amount" on an already collected receipt: Undo goes back to that earlier collection.
+  const prior = receipt.collected ? {
+    collected: true,
+    collectedAmount: receipt.collectedAmount ?? null,
+    collectedPayments: Array.isArray(receipt.collectedPayments) ? receipt.collectedPayments.map(p => ({ ...p })) : (receipt.collectedPayments ?? null),
+    collectedMatchesReceipt: receipt.collectedMatchesReceipt ?? null,
+    collectedAt: receipt.collectedAt ?? null,
+    collectedBy: receipt.collectedBy ?? null
+  } : null;
   const savedOk = await updateRecord(state.receipts, receipt.id, {
     collected: true,
     collectedAmount: totalLYD,
@@ -5915,18 +5933,40 @@ async function _saveReceiptCollection(receipt, payments, totalLYD, matchesReceip
     isAr ? 'تم التحصيل' : 'Collected',
     (isAr ? `تم تسجيل ${fmtLyd(totalLYD)}` : `Recorded ${fmtLyd(totalLYD)}`) + (leftLYD > 0.01 ? (isAr ? ` — المتبقي ${fmtLyd(leftLYD)}` : ` — ${fmtLyd(leftLYD)} left`) : ''),
     'success',
-    undoAction(() => uncollectReceipt(receipt.id))  // the way back the receipt's own "not collected" button already takes
+    // A first collection goes back the way the receipt's own "not collected" button already takes;
+    // an edited one goes back to the collection it replaced.
+    undoAction(() => (prior ? _restoreReceiptCollection(receipt.id, prior) : uncollectReceipt(receipt.id)))
   );
   render();
   if (window.lucide) lucide.createIcons();
   return true;
 }
 
+// Undo of an edited collection: the earlier amount, rows, date and collector come back as they were.
+async function _restoreReceiptCollection(receiptId, prior) {
+  if (!_canMarkCollected()) return;
+  const receipt = state.receipts.find(r => r.id === receiptId);
+  if (!receipt) return;
+  const savedOk = await updateRecord(state.receipts, receiptId, { ...prior });
+  if (!savedOk) return;
+  _logReceiptCollection(receipt, 'collected', prior.collectedAmount);
+  saveState();
+  const isAr = state.language === 'ar';
+  const amountTxt = prior.collectedAmount == null ? '' : fmtLyd(Number(prior.collectedAmount) || 0);
+  showNotification(
+    isAr ? 'تم التراجع' : 'Change Undone',
+    (isAr ? 'أُعيد التحصيل السابق' : 'Earlier collection restored') + (amountTxt ? `: ${amountTxt}` : ''),
+    'info'
+  );
+  render();
+  if (window.lucide) lucide.createIcons();
+}
+
 async function uncollectReceipt(receiptId) {
   if (!_canMarkCollected()) return;
   const receipt = state.receipts.find(r => r.id === receiptId);
   if (!receipt) return;
-  const savedOk = await updateRecord(state.receipts, receiptId, { collected: false, collectedAmount: null, collectedAt: null, collectedBy: null });
+  const savedOk = await updateRecord(state.receipts, receiptId, { collected: false, collectedAmount: null, collectedPayments: null, collectedMatchesReceipt: null, collectedAt: null, collectedBy: null });
   if (!savedOk) return;
   _logReceiptCollection(receipt, 'uncollected', 0);
   saveState();

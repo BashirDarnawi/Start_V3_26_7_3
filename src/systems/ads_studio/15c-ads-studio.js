@@ -2311,7 +2311,15 @@ function adsStudioSetDraftField(field, value) {
     _adsStudioDraft[field] = Number.isFinite(minor) ? Math.max(0, minor) : 0;
   } else if (field === 'durationDays') _adsStudioDraft[field] = adsStudioParseDays(value);  // 0 = not a whole number yet
   else if (field === 'ageMin' || field === 'ageMax') _adsStudioDraft[field] = Math.max(0, Math.trunc(Number(value) || 0));
-  else _adsStudioDraft[field] = String(value ?? '').slice(0, 4000);
+  else {
+    // A boosted post opens the post itself: a destination that was only the old post link is
+    // dropped with it, so saving derives it from the new link (the picker and "no post" do the same).
+    if (field === 'sourcePostRef' && String(_adsStudioDraft.boostType || '') === 'boost_post') {
+      const oldRef = String(_adsStudioDraft.sourcePostRef || '').trim();
+      if (oldRef && String(_adsStudioDraft.destination || '').trim() === oldRef) _adsStudioDraft.destination = '';
+    }
+    _adsStudioDraft[field] = String(value ?? '').slice(0, 4000);
+  }
   // The end date follows the start and the number of days (the server recomputes it at approval).
   if (field === 'durationDays' || field === 'startDate') {
     const end = adsStudioEndDateFor(_adsStudioDraft.startDate, _adsStudioDraft.durationDays);
