@@ -313,6 +313,37 @@ function updateReconciliationPreview(id) {
   }
 }
 
+// A live-sync redraw of the view puts typed text and ticks back (render(), src/12-views.js) but draws each
+// reconciliation card from the SAVED spend: the "I told the customer" box came back disabled, so Save
+// dropped the user's tick without a word. Call this before the swap and the returned function after it:
+// every card whose typed spend survived gets its preview again (sentence, remaining, button, box), and a
+// tick the user made stays only when the box is still open and the remaining amount is the one they saw.
+function captureReconciliationEdits(container) {
+  const prefix = 'reconciliation-spent-';
+  const edits = [];
+  Array.prototype.forEach.call(container?.querySelectorAll?.(`input[id^="${prefix}"]`) || [], el => {
+    if (el.value === el.defaultValue) return;
+    const id = String(el.id).slice(prefix.length);
+    const box = document.getElementById(`reconciliation-informed-${id}`);
+    edits.push({
+      id, value: el.value,
+      ticked: !!box && box.checked === true && box.disabled !== true,
+      remaining: document.getElementById(`reconciliation-remaining-${id}`)?.textContent
+    });
+  });
+  return () => edits.forEach(edit => {
+    const el = document.getElementById(prefix + edit.id);
+    // The redraw emitted another spend (it wins) or the card is gone: nothing typed is left to preview.
+    if (!el || el.value !== edit.value || el.value === el.defaultValue) return;
+    updateReconciliationPreview(edit.id);
+    const box = document.getElementById(`reconciliation-informed-${edit.id}`);
+    if (edit.ticked && box && box.disabled !== true
+      && document.getElementById(`reconciliation-remaining-${edit.id}`)?.textContent === edit.remaining) {
+      box.checked = true;
+    }
+  });
+}
+
 const _pendingAdStopAttempts = new Map();
 
 function getAdStopAttempt(ad, spentMinorUSD, customerInformed = false) {

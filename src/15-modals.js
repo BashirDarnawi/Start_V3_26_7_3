@@ -2678,6 +2678,15 @@ function getAdMutationAttempt(action, adId, expectedLastModified, data, pinnedAd
   return attempt;
 }
 
+// A New Ad attempt whose answer never came outlives its form (a re-entered ad must not double), but
+// only until that ad is seen on this device: getAdMutationAttempt reads this mark. Every path that
+// removes the form calls this: resetClosedModalState, and closeSensitiveAuthenticatedUi (sign-out,
+// session expiry, narrowed access), which closes the form without it.
+function markAdCreateFormClosed() {
+  const leftoverAdCreate = _pendingAdMutationAttempts.get('create');
+  if (leftoverAdCreate) leftoverAdCreate.formClosed = true;
+}
+
 function completeAdMutationAttempt(attempt) {
   if (attempt && _pendingAdMutationAttempts.get(attempt.slot) === attempt) {
     _pendingAdMutationAttempts.delete(attempt.slot);
@@ -4594,10 +4603,7 @@ function resetClosedModalState(restoreViewerFocus = true) {
   window._newUserAccessPreset = '';
   state.activeModal = null;
   state.modalData = null;
-  // A New Ad attempt whose answer never came outlives its form (a re-entered ad must not double), but
-  // only until that ad is seen on this device: getAdMutationAttempt reads this mark.
-  const leftoverAdCreate = _pendingAdMutationAttempts.get('create');
-  if (leftoverAdCreate) leftoverAdCreate.formClosed = true;
+  markAdCreateFormClosed();
   // Existing-balance mode never leaks to the next receipt (showReceiptModal also
   // resets it on open, but clear it here too so a cancelled carried receipt is clean).
   _newReceiptCarried = false;

@@ -2317,6 +2317,12 @@ function adsStudioSetDraftField(field, value) {
     if (field === 'sourcePostRef' && String(_adsStudioDraft.boostType || '') === 'boost_post') {
       const oldRef = String(_adsStudioDraft.sourcePostRef || '').trim();
       if (oldRef && String(_adsStudioDraft.destination || '').trim() === oldRef) _adsStudioDraft.destination = '';
+      // A typed link is another post than the one picked from the list: the picked post's id goes
+      // with it (kept as '' so the save clears it), so the request never names two posts.
+      if (String(_adsStudioDraft.sourcePostId || '') && String(value ?? '').trim() !== oldRef) {
+        _adsStudioDraft.sourcePostId = '';
+        _adsStudioDraft.sourcePostPlatform = '';
+      }
     }
     _adsStudioDraft[field] = String(value ?? '').slice(0, 4000);
   }
@@ -4771,7 +4777,7 @@ function socialOpenLinkSheet() {
   if (!isCurrentUserAdmin()) return;
   const context = captureSocialStudioContext();
   _social.linkSheetOpen = true;
-  _social.linkOwnerId = _social.linkOwnerId || String(state.currentUser?.id || '');
+  socialLinkOwnerListedId();
   // Each open reads again (one read at a time, only on a tap; the server allows 30 a minute): a failed read
   // or a list from before a page was added on Meta is never kept for the session.
   if (!_social.availableBusy) {
@@ -4811,17 +4817,27 @@ function socialLinkOwnerOptions() {
   return rows;
 }
 
+// The customer the page is linked for is always one the select lists. A customer picked earlier in the session
+// who has since left the list (subscription ended, or deleted) would leave no option selected: the browser then
+// shows the first option while the remembered one is sent. The choice falls back to the current user instead.
+function socialLinkOwnerListedId(owners = socialLinkOwnerOptions()) {
+  const chosen = String(_social.linkOwnerId || '');
+  if (!chosen || !owners.some(u => String(u.id) === chosen)) _social.linkOwnerId = String(state.currentUser?.id || '');
+  return _social.linkOwnerId;
+}
+
 function renderSocialLinkSheet() {
   const isAr = adsStudioIsAr();
   const available = Array.isArray(_social.availablePages) ? _social.availablePages.filter(p => !p.alreadyLinked) : [];
   const owners = socialLinkOwnerOptions();
+  const linkOwnerId = socialLinkOwnerListedId(owners);
   return `
     <div class="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/60 backdrop-blur-sm p-0 sm:items-center sm:p-4" onclick="socialCloseLinkSheet()">
       <div class="w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-white dark:bg-slate-900 p-5 max-h-[90dvh] overflow-y-auto custom-scrollbar" onclick="event.stopPropagation()" role="dialog" aria-modal="true" dir="${isAr ? 'rtl' : 'ltr'}">
         <div class="flex items-center justify-between gap-3 mb-4"><h3 class="text-lg font-extrabold text-slate-900 dark:text-white">${socialText('Link a page', 'ربط صفحة')}</h3><button type="button" onclick="socialCloseLinkSheet()" class="touch-target flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800" aria-label="${socialText('Close', 'إغلاق')}"><i data-lucide="x" class="w-4 h-4"></i></button></div>
         <label class="block text-xs font-bold text-slate-500 mb-1" for="social-link-owner">${socialText('Link for customer', 'الربط لصالح العميل')}</label>
         <select id="social-link-owner" onchange="socialSetLinkOwner(this.value)" class="w-full glass-input rounded-xl px-3 py-2.5 mb-4 text-sm">
-          ${owners.map(u => `<option value="${socialEsc(u.id)}" ${String(u.id) === _social.linkOwnerId ? 'selected' : ''}>${socialEsc(u.name || u.email || u.id)}</option>`).join('')}
+          ${owners.map(u => `<option value="${socialEsc(u.id)}" ${String(u.id) === linkOwnerId ? 'selected' : ''}>${socialEsc(u.name || u.email || u.id)}</option>`).join('')}
         </select>
         <div class="text-xs font-bold uppercase tracking-[0.06em] text-slate-400 mb-2">${socialText('Pages on the Albayan Meta account', 'الصفحات في حساب ميتا الخاص بالبيان')}</div>
         ${_social.availableBusy || _social.availablePages === null ? `<div class="py-6 text-center text-sm text-slate-500"><div class="w-6 h-6 mx-auto mb-2 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>${socialText('Loading pages…', 'جاري تحميل الصفحات…')}</div>`
@@ -4844,7 +4860,7 @@ async function socialLinkPage(metaPageId, platform, igUserId) {
   _social.busy = true;
   render();
   try {
-    await socialApi('/pages/link', { method: 'POST', body: { ownerId: _social.linkOwnerId || String(state.currentUser?.id || ''), metaPageId: String(metaPageId), platform: String(platform), name: entry?.name || '', igUserId: String(igUserId || '') } });
+    await socialApi('/pages/link', { method: 'POST', body: { ownerId: socialLinkOwnerListedId(), metaPageId: String(metaPageId), platform: String(platform), name: entry?.name || '', igUserId: String(igUserId || '') } });
     if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Page linked', 'تم ربط الصفحة'), entry?.name || '', 'success');
     _social.availablePages = null;
@@ -6328,9 +6344,11 @@ function studioParseAmount(raw) {
   let plain = text.replace(/،/g, ',').replace(/٫/g, '.');
   if (plain.includes(',')) {
     if (plain.includes('.')) {
-      if (!/^\d{1,3}(,\d{3})+\.\d{0,2}$/.test(plain)) return NaN;  // no comma after the point either
+      if (!/^[1-9]\d{0,2}(,\d{3})+\.\d{0,2}$/.test(plain)) return NaN;  // no comma after the point either
       plain = plain.replace(/,/g, '');
-    } else if (/^\d{1,3}(,\d{3})+$/.test(plain)) {
+    } else if (/^[1-9]\d{0,2}(,\d{3})+$/.test(plain)) {
+      // Thousands never start with 0: "0,500" is a comma decimal with three places, refused below
+      // (as "0.500" is), not five hundred.
       plain = plain.replace(/,/g, '');
     } else if (/^\d*,\d*$/.test(plain)) {
       plain = plain.replace(',', '.');
@@ -13409,7 +13427,10 @@ function studioHelpAskAbout(type, id) {
   const related = studioHelpRelated(type, id);
   if (!related) return false;
   studioHelpScope();
-  _studioHelp.draft = studioHelpNewDraft({ category: related.category, subject: related.subject, relatedType: related.type, relatedId: related.id, relatedLabel: related.label });
+  // A ticket still being sent keeps its draft (as studioHelpNew and studioHelpCancelNew): the form shows it.
+  if (!(_studioHelp.draft && _studioHelp.draft.sending)) {
+    _studioHelp.draft = studioHelpNewDraft({ category: related.category, subject: related.subject, relatedType: related.type, relatedId: related.id, relatedLabel: related.label });
+  }
   return studioHelpGo('new');
 }
 
@@ -13512,7 +13533,9 @@ function studioHelpSend() {
     if (generation !== _studioHelp.generation) return null;
     const ticket = studioHelpCleanTicket(raw && raw.ticket);
     const first = studioHelpCleanMessage(raw && raw.message);
-    _studioHelp.draft = null;
+    // Another draft took this one's place while it was sent: that draft and the customer's screen stay.
+    const current = _studioHelp.draft === draft;
+    if (current) _studioHelp.draft = null;
     if (ticket) {
       const slot = studioHelpThreadSlot(ticket.id);
       slot.ticket = ticket;
@@ -13524,10 +13547,12 @@ function studioHelpSend() {
       studioHelpNotify(true, adsStudioText('Ticket sent', 'أُرسلت التذكرة'), due
         ? adsStudioText(`${ticket.number}: we reply by ${due} (Tripoli time).`, `${ticket.number}: نرد قبل ${due} (بتوقيت طرابلس).`)
         : adsStudioText(`${ticket.number}: we reply during our working hours.`, `${ticket.number}: نرد خلال ساعات عملنا.`));
-      studioHelpGo('thread', ticket.id);
+      if (current) studioHelpGo('thread', ticket.id);
+      else studioHelpRedraw();
     } else {
       studioHelpListSlot('active').loadedAt = 0;
-      studioHelpGo('list');
+      if (current) studioHelpGo('list');
+      else studioHelpRedraw();
     }
     return ticket;
   }, error => {
@@ -13541,6 +13566,8 @@ function studioHelpSend() {
     } else if (code === 'SERVICE_OFF' && typeof studioLoadMe === 'function') {
       studioLoadMe(0);
     }
+    // The form no longer draws this draft: say that the ticket was not sent.
+    if (_studioHelp.draft !== draft) studioHelpNotify(false, adsStudioText('Ticket not sent', 'لم تُرسل التذكرة'), draft.error);
     studioHelpRedraw();
     return null;
   });
@@ -13972,11 +13999,24 @@ function renderStudioHelpClassic() {
 // The Account screen is v2 only: a customer back on the classic layout still sees the WhatsApp number
 // saved there with consent and can remove it (the Account screen's own read, sheet and PUT, 15m). Help is
 // a service that may be off for them, so the classic Overview draws the card too (renderStudioClassicWhatsapp).
+let _studioHelpWhatsappFailedAt = 0;  // when this card first drew a failed profile read (0: none waiting)
+
 function renderStudioHelpClassicWhatsapp() {
   if (typeof studioAccountLoad !== 'function' || !studioHelpServer()) return '';
   studioAccountScope();
   const account = _studioAccount;
+  if (account.profile || !account.error) _studioHelpWhatsappFailedAt = 0;
   if (!account.profile && !account.error && !account.loading) studioAccountLoad().then(() => studioHelpRedraw());
+  else if (!account.profile && account.error && !account.loading) {
+    // Classic has no Try again for this read (the v2 Account screen has): a failed read is asked again
+    // by a draw after the usual wait, so one bad moment does not hide the card until a reload.
+    const now = Date.now();
+    if (!_studioHelpWhatsappFailedAt) _studioHelpWhatsappFailedAt = now;
+    else if (now - _studioHelpWhatsappFailedAt >= STUDIO_HELP_RETRY_MS) {
+      _studioHelpWhatsappFailedAt = 0;
+      studioAccountLoad(true).then(() => studioHelpRedraw());
+    }
+  }
   const number = account.profile ? account.profile.whatsappNumber : '';
   if (!number) return '';
   return `
@@ -14489,6 +14529,7 @@ function studioStaffMore() {
 
 function studioStaffRetry() {
   studioStaffListSlot().failedAt = 0;
+  if (_studioStaff.openId) studioStaffWantThread(_studioStaff.openId, true);  // Refresh reads the expanded ticket too
   studioStaffWant(true);
   studioHelpRedraw();
 }
@@ -14739,6 +14780,9 @@ function renderStudioStaffRemover() {
 
 function renderStudioStaffThread(id) {
   const slot = studioStaffThreadSlot(id);
+  // As the customer thread: every draw asks (fresh and failed reads wait their time), so a row left
+  // expanded shows the customer's newer messages and a cancelled first read is asked again.
+  studioStaffWantThread(id);
   const ticket = slot.ticket;
   if (!ticket) {
     return slot.error
@@ -15572,6 +15616,9 @@ function renderStudioTikTokSection() {
             <p class="studio-help-note">${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.cancelHint))}</p>`;
     if (slot.nextCursor) list += `<button type="button" class="studio-v2-action studio-help-small" data-testid="studio-tiktok-more" onclick="studioTikTokMore()"${slot.loading ? ' disabled' : ''}>${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.older))}</button>`;
   }
+  // A Refresh, re-read or "Show older" that failed while a list is held: say so, the rows may be out of date.
+  const stale = slot.loadedAt && slot.error && !slot.loading
+    ? `<p class="studio-help-note" role="status" data-testid="studio-tiktok-stale">${studioEsc(adsStudioText('The list could not be refreshed; it shows what we know.', 'تعذّر تحديث القائمة؛ تعرض ما نعرفه.'))}</p>` : '';
   const sent = slot.sentId && slot.items.some(item => item.id === slot.sentId)
     ? `<p class="studio-tiktok-sent" role="status" data-testid="studio-tiktok-sent">${studioExtrasIcon('circle-check', 'studio-help-status-icon')}<span>${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.sent))}</span></p>` : '';
   return `
@@ -15593,6 +15640,7 @@ function renderStudioTikTokSection() {
               <h2 id="studio-tiktok-yours" class="studio-help-h2">${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.yours))}</h2>
               <button type="button" class="studio-help-link" data-testid="studio-tiktok-refresh" onclick="studioTikTokRetry()"${slot.loading ? ' disabled' : ''}>${studioExtrasIcon('refresh-cw', 'studio-help-ask-icon')}<span>${studioEsc(adsStudioText('Refresh', 'تحديث'))}</span></button>
             </div>
+            ${stale}
             ${list}
           </section>
         </div>`;

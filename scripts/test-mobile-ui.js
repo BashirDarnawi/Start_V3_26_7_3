@@ -1629,7 +1629,7 @@ check('wallet requests use unguessable idempotency keys and LYD previews match t
   !adsStudio.includes('paycreate-${') && !servicesWallet.includes('paycreate-${') &&
   adsStudio.includes('Math.ceil(Math.round(usd * 100) * Math.round(rate * 10000) / 10000) / 100') &&
   adsStudio.includes('Math.ceil(Math.max(0, Math.trunc(Number(minor) || 0)) * Math.round(rate * 10000) / 10000) / 100') &&
-  controlCenterSrc.includes("if (raw === '' || !Number.isFinite(parsed)) return;") &&
+  controlCenterSrc.includes("if (raw === '' || !Number.isFinite(parsed) || parsed < 0) return;") &&
   permissionsSrc.includes("if (typeof serverLiveSyncTick === 'function' && isServerModeEnabled()) {"));
 
 check('untrusted strings never sit inside inline handlers and the stripper cannot be doubled past',

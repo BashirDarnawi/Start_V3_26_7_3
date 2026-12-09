@@ -2254,7 +2254,8 @@ def _retry_pending_replies(now: datetime, limit: int = 20) -> int:
     the send crashes; unlike there the release re-arms the retry even when part
     of the rule went out, because the saved actions are never resent. A claim
     left stuck is re-armed only when nothing was sent AND no send began
-    (``inFlight``, r8 #10)."""
+    (``inFlight``, r8 #10); one whose comment passed the 7 days is finished
+    instead (bug hunt r4)."""
     from . import studio_alerts_meta  # late: it imports this module
 
     ctx = _ctx()
@@ -2296,9 +2297,9 @@ def _retry_pending_replies(now: datetime, limit: int = 20) -> int:
             text(
                 f"SELECT id, data_json FROM entities WHERE type=:type AND deleted=false "
                 f"AND CAST(COALESCE({_json_field('processing')}, '') AS TEXT) IN ('true', '1') AND COALESCE({_json_field('retryAfter')}, '') = '' "
-                f"AND {_json_field('at')} < :stuck AND {written} >= :cutoff LIMIT :limit"
+                f"AND {_json_field('at')} < :stuck LIMIT :limit"  # r4: past the 7 days too, or the claim is never released
             ),
-            {"type": LOG_TYPE, "stuck": stuck_cutoff, "cutoff": cutoff, "limit": max(1, int(limit))},
+            {"type": LOG_TYPE, "stuck": stuck_cutoff, "limit": max(1, int(limit))},
         ).mappings().all()
     for row in stuck:
         data = json_loads(row.get("data_json") or "{}") or {}
@@ -2306,7 +2307,15 @@ def _retry_pending_replies(now: datetime, limit: int = 20) -> int:
         # r8 #10: a send began (inFlight) and may have reached Meta even with no saved action (the
         # database dropped mid-reply): never resent, like a timed-out one.
         began = _skip_actions(data.get("inFlight"))
-        if not data.get("actions") and not began:  # nothing was sent: the retry pass may answer; otherwise never resend blindly
+        if str(data.get("commentAt") or data.get("at") or "") < cutoff:
+            # r4: the comment passed Meta's 7 days while the claim was stuck. No query above covers it
+            # (they all need retryAfter), so it is finished here, not re-armed: left claimed, the row
+            # showed "Sending" forever and the person counted as answered by a reply never sent.
+            _release.update(_missed_patch() if data.get("parkedReason") == PARKED_REASON
+                            else {"retryAfter": "", "error": "Reply window expired (7 days)."})
+            if began:  # may have reached Meta: still counts as answered, like below
+                _release["skipActions"] = sorted(_skip_actions(data.get("skipActions")) | began)
+        elif not data.get("actions") and not began:  # nothing was sent: the retry pass may answer; otherwise never resend blindly
             _release.update({"retryAfter": now_iso, "attempts": int(data.get("attempts") or 0) + 1})
         elif began:
             _release["skipActions"] = sorted(_skip_actions(data.get("skipActions")) | began)

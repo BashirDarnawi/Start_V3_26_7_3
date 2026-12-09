@@ -3323,9 +3323,14 @@ function selectAdPage(pageId, preserveFunding = false) {
   
   // Refresh icons and funding
   lucide.createIcons();
-  handleAdPageChange(!!preserveFunding);
+  // Receipt credit belongs to the customer, not the page: another page of the same customer keeps the
+  // chosen funds. Clearing them left the unpaid receipt, the due amount and the old budget line on
+  // screen, so Save stored only the due part and an edit released the paid credit.
+  const customerIdNow = customerIdInput?.value || '';
+  const sameCustomer = !!customerIdNow && customerIdNow === prevCustomerId;
+  handleAdPageChange(!!preserveFunding || sameCustomer);
   // The D#/unpaid-receipt list follows a changed customer (edit init refreshes via selectAdCustomer).
-  if (!preserveFunding && (customerIdInput?.value || '') !== prevCustomerId) refreshAdTempReceiptOptions();
+  if (!preserveFunding && customerIdNow !== prevCustomerId) refreshAdTempReceiptOptions();
 }
 
 // Select customer in multi-customer scenario
@@ -4202,7 +4207,12 @@ function syncMixedShopReceiptDifference() {
   if (document.getElementById('ad-collection-method')?.value !== 'in_shop') return;
   const target = normalizeAdDriverBudgetUSD(state.tempMixedReceiptTargetUSD);
   const dueInput = document.getElementById('ad-due-amount-to-use');
-  if (!dueInput || target <= 0 || !String(dueInput.dataset.receiptId || '').trim()) return;
+  if (!dueInput || target <= 0 || !String(dueInput.dataset.receiptId || '').trim()) {
+    // No paid + unpaid target to rebalance, but the budget line still adds the paid rows to the due
+    // amount: redraw it, or it shows a budget different from the one Save stores.
+    updateAdDueSummary();
+    return;
+  }
   const receiptId = String(dueInput.dataset.receiptId || '').trim();
   const receipt = getVisibleRecords(state.receipts).find(row => String(row.id || '') === receiptId);
   const shortfall = Math.round(Math.max(target - getTempMergeFundingTotalUSD(), 0) * 100) / 100;

@@ -3608,6 +3608,15 @@ async function saveClothesOrderFromModal(sure) {
     if (!await applyClothesOrderStockDelta({ lines }, -1)) return false; // deduct the new pieces
     const saved = await updateRecord(state.clothesOrders, editTarget.id, { ...payload, stockDeducted: true });
     if (!saved) return false;
+    // updateRecord keeps customerName as a creation stamp (receipts, ads). On a clothes order it is a
+    // plain field the form edits, as on the server, so the typed name is written here.
+    const savedAt = state.clothesOrders.findIndex(o => o && o.id === editTarget.id);
+    if (savedAt !== -1 && state.clothesOrders[savedAt].customerName !== customerName) {
+      state.clothesOrders[savedAt] = { ...state.clothesOrders[savedAt], customerName };
+      markCollectionDirty('clothesOrders');
+      saveState();
+      RenderQueue.schedule('clothesOrderCustomerName');
+    }
     showNotification(isAr ? 'تم الحفظ' : 'Saved', isAr ? 'تم تحديث الطلب.' : 'Order updated.', 'success');
   } else {
     if (!await applyClothesOrderStockDelta({ lines }, -1)) return false; // pieces leave the warehouse

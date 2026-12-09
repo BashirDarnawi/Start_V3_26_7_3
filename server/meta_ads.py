@@ -5287,6 +5287,16 @@ def _compute_partner_page_stats(
     ):
         return _public_partner_stats(state)
 
+    if not config.allowed_account_ids:
+        # No account to ask: say so. A silent, error-free zero would read as
+        # "no page spent 100 USD" when Meta was never asked at all.
+        reason = "No allowed Meta ad accounts are configured"
+        if isinstance(state.get("pages"), list):
+            # Same rule as a scan that fails below: keep the last good
+            # statistics on screen and show the reason beside them.
+            return _public_partner_stats({**state, "accountErrors": [reason]})
+        raise MetaAdsError("no_accounts", reason)
+
     client = get_meta_ads_client()
 
     # Mapping learned in earlier passes for history that predates Albayan.

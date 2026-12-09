@@ -5253,9 +5253,15 @@ function getCustomerCoverableAdDebt(customerId, statsIndex = null) {
     const legacyDue = dueRowsTotal > 0
       ? 0
       : Math.max(getAdLegacyDueMirrorUSD(ad, _legacyDueReceiptIdForAd(ad)), 0);
+    // An older Driver ad kept its paid rows only in mergedPaidAllocations (as the card's debt readers and the
+    // server's ad_funded_minor read them): ignoring them offered company money for dollars already paid.
+    const paidRows = String(ad.collectionMethod || '').trim().toLowerCase() === 'driver'
+        && !(Array.isArray(ad.receiptAllocations) && ad.receiptAllocations.length)
+      ? ad.mergedPaidAllocations
+      : ad.receiptAllocations;
     const gap = Math.max(
       effective
-        - sumRows(ad.receiptAllocations)
+        - sumRows(paidRows)
         - dueRowsTotal
         - sumRows(ad.companyFundingAllocations)
         - direct
@@ -7652,6 +7658,11 @@ async function saveRefund() {
     return;
   }
   if (_refundSavingId === adId) { showNotification(state.language === 'ar' ? 'تعذر حفظ الاسترجاع' : 'Refund Not Saved', adSaveBusyError().message, 'warning'); return; }
+  // The dialog shows the ad AS OPENED (state.modalData; live sync swaps only the array slot), so save against
+  // THAT version, as saveTopUps: the live one silently replaced or undid a colleague's refund.
+  const openLastMod = String(state.modalData?.id) === String(ad?.id) && Number.isFinite(Number(state.modalData._lastModified))
+    ? Number(state.modalData._lastModified)
+    : Number(ad._lastModified);
   const refundType = document.getElementById('refund-type').value;
   let refundAmount = parseFloat(document.getElementById('refund-amount').value) || 0;
   const refundStatus = document.getElementById('refund-status').value;
@@ -7801,19 +7812,27 @@ async function saveRefund() {
       await saveAdThroughAtomicServer(
         'update',
         adId,
-        Number(ad._lastModified),
+        openLastMod,
         buildServerAdMutationData(updates)
       );
     } else {
-      const refundSaved = await updateRecord(state.ads, adId, updates);
+      const refundSaved = await updateRecord(state.ads, adId, updates, openLastMod);
       if (!refundSaved) return;
     }
   } catch (error) {
     const conflict = isVersionConflict409(error);
+    if (conflict) {  // reload the ad and redraw the open dialog from it, so the current refund is seen first
+      try { applyValidatedServerEntityBatch([{ collection: 'ads', entity: await apiGetEntity('ads', adId) }], 'refundConflict'); } catch (_) {}
+      const fresh = state.ads.find(a => a.id === adId);
+      if (fresh && state.activeModal === 'refund' && state.modalData?.id === adId) {
+        state.modalData = fresh;
+        renderModal();
+      }
+    }
     showNotification(
       state.language === 'ar' ? 'تعذر حفظ الاسترجاع' : 'Refund Not Saved',
       error?.status === 409
-        ? describe409(error, state.language === 'ar' ? 'تم تغيير الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة.' : 'This ad changed on another device. Refresh the data, then try again.')
+        ? describe409(error, state.language === 'ar' ? 'تم تغيير الإعلان من مستخدم آخر. حمّلنا أحدث نسخة — راجع الاسترجاع الحالي ثم احفظ مرة أخرى.' : 'This ad changed on another device. We loaded the latest version — check the current refund, then save again.')
         : (_serverRefusalText(error?.message) || (state.language === 'ar' ? 'فشل حفظ الاسترجاع.' : 'The refund could not be saved.')),
       conflict ? 'warning' : 'error'
     );

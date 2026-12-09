@@ -1514,6 +1514,9 @@ function studioPgWantLog(force = false, more = false) {
   }, error => {
     if (generation !== _studioPg.generation) return;
     if (studioReadCancelled(error, signal)) return;
+    // The filter changed while this read was on its way: its failure is not the new filter's (as its
+    // answer is not, above). The redraw below starts the read for the filter now chosen.
+    if (filter !== _studioPg.logFilter) return;
     log.failedAt = Date.now();
     log.error = (error && error.studio) || studioErrorInfo(error, 'read');
   }).finally(() => {
@@ -1591,6 +1594,9 @@ function renderStudioPgLog() {
   else if (!log.loadedAt) list = renderStudioPgLoading(studioPgText('Reading the log…', 'نقرأ السجل…'), 'studio-pg-loading');
   else if (!log.rows.length) list = `<p class="studio-pg-empty" data-testid="studio-pg-log-empty">${studioEsc(_studioPg.logFilter ? studioPgText('No replies with this outcome in the last 30 days.', 'لا توجد ردود بهذه النتيجة في آخر 30 يوماً.') : studioPgText('No comments handled yet. Every comment your rules answer appears here with what happened.', 'لم تُعالج تعليقات بعد. كل تعليق تردّ عليه قواعدك يظهر هنا مع ما حدث.'))}</p>`;
   else list = `<ul class="studio-pg-list" data-testid="studio-pg-log">${log.rows.map(row => renderStudioPgLogRow(row, labels)).join('')}</ul>${log.next ? `<button type="button" class="studio-v2-action studio-pg-small" data-testid="studio-pg-log-more" onclick="studioPgLogMore()"${log.loading ? ' disabled' : ''}>${studioEsc(studioPgText('Show older', 'اعرض الأقدم'))}</button>` : ''}`;
+  // A read that failed with the log on screen (Show older, Refresh, the 30 s reread) used to be silent:
+  // the same rows were drawn again and the tap looked as if it did nothing. Say so, as the Pages card does.
+  const stalePart = log.loadedAt && log.error && !log.loading ? `<p class="studio-pg-note" role="status" data-testid="studio-pg-log-stale">${studioEsc(studioPgText('The log could not be updated just now; it shows what was read before. Try again in a moment.', 'تعذّر تحديث السجل الآن؛ يعرض ما قُرئ من قبل. أعد المحاولة بعد لحظات.'))}</p>` : '';
   return `
           <section class="studio-pg-card" data-testid="studio-pg-log-card" aria-labelledby="studio-pg-log-title">
             <div class="studio-pg-head">
@@ -1600,7 +1606,7 @@ function renderStudioPgLog() {
             <p class="studio-pg-note">${studioEsc(studioPgText(`The last ${log.windowDays || STUDIO_PG_LOG_DAYS} days. Every comment your rules handled, with what was sent and any problem in plain words.`, `آخر ${log.windowDays || STUDIO_PG_LOG_DAYS} يوماً. كل تعليق عالجته قواعدك، مع ما أُرسل وأي مشكلة بكلمات واضحة.`))}</p>
             ${tiles ? `<div class="studio-pg-tiles" data-testid="studio-pg-log-counters">${tiles}</div>` : ''}
             <div class="studio-pg-chips" role="group" aria-label="${studioEsc(studioPgText('Show', 'اعرض'))}">${chips}</div>
-            ${list}
+            ${list}${stalePart}
           </section>`;
 }
 

@@ -608,9 +608,11 @@ function studioParseAmount(raw) {
   let plain = text.replace(/،/g, ',').replace(/٫/g, '.');
   if (plain.includes(',')) {
     if (plain.includes('.')) {
-      if (!/^\d{1,3}(,\d{3})+\.\d{0,2}$/.test(plain)) return NaN;  // no comma after the point either
+      if (!/^[1-9]\d{0,2}(,\d{3})+\.\d{0,2}$/.test(plain)) return NaN;  // no comma after the point either
       plain = plain.replace(/,/g, '');
-    } else if (/^\d{1,3}(,\d{3})+$/.test(plain)) {
+    } else if (/^[1-9]\d{0,2}(,\d{3})+$/.test(plain)) {
+      // Thousands never start with 0: "0,500" is a comma decimal with three places, refused below
+      // (as "0.500" is), not five hundred.
       plain = plain.replace(/,/g, '');
     } else if (/^\d*,\d*$/.test(plain)) {
       plain = plain.replace(',', '.');

@@ -156,15 +156,28 @@ function hubWalletCard({ topUp = true, plansLink = false } = {}) {
 }
 
 // The plan catalog once per session, for price pills only: the paywall fetches afresh before buying.
+// A fetch that brought nothing (the connection dropped) may be asked again, but not before a pause, so
+// the redraw that follows a failure and offline renders do not loop.
+const HUB_PLANS_RETRY_MS = 30000;
 let _hubPlansRequested = false;
+let _hubPlansEmptyAt = 0;
 function hubEnsurePlansLoaded() {
   if (!isServerModeEnabled() || _hubPlansRequested) return;
   if (Array.isArray(state.subscriptionPlans) && state.subscriptionPlans.length) return;
   if (typeof refreshSubscriptionPlans !== 'function') return;
+  if (_hubPlansEmptyAt && Math.abs(Date.now() - _hubPlansEmptyAt) < HUB_PLANS_RETRY_MS) return;
   _hubPlansRequested = true;
-  refreshSubscriptionPlans().then(() => {
+  const settle = () => {
+    // refreshSubscriptionPlans swallows its own error, so "nothing loaded" is read from the list itself.
+    if (!(Array.isArray(state.subscriptionPlans) && state.subscriptionPlans.length)) {
+      _hubPlansRequested = false;
+      _hubPlansEmptyAt = Date.now();
+    }
+  };
+  Promise.resolve().then(() => refreshSubscriptionPlans()).then(() => {
+    settle();
     if (['services-hub', 'smart-systems', 'plans'].includes(state.currentView)) render();
-  }).catch(() => {});
+  }).catch(settle);
 }
 
 function hubGreeting() {

@@ -1681,6 +1681,7 @@ function closeSensitiveAuthenticatedUi() {
   document.querySelectorAll('.mobile-dialog-overlay').forEach(node => node.remove());
   state.activeModal = null;
   state.modalData = null;
+  markAdCreateFormClosed();  // same mark as resetClosedModalState: a lost-answer New Ad must not swallow a later one
   resetPerUserListFilters();
   state.tempAdFunding = null;
   state.tempMergeFunding = null;

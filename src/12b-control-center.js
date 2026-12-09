@@ -670,8 +670,9 @@ function planManagerSetField(index, field, value) {
     const raw = String(value ?? '').trim().replace(',', '.');
     const parsed = Number(raw);
     plan._priceText = String(value ?? '').slice(0, 20);  // a redraw shows what was typed ("12."), not "12.00"
-    if (raw === '' || !Number.isFinite(parsed)) return;
-    plan.priceMinor = Math.max(0, Math.round(parsed * 100));
+    // A stray minus ("-150") is unreadable too: before, it was clamped to 0 and the plan went live as free.
+    if (raw === '' || !Number.isFinite(parsed) || parsed < 0) return;
+    plan.priceMinor = Math.round(parsed * 100);
   }
   else if (field === 'durationDays') plan.durationDays = Math.max(1, Math.min(3660, Math.trunc(Number(value) || 30)));
   else if (field === 'sortOrder') plan.sortOrder = Math.trunc(Number(value) || 0);
@@ -733,6 +734,12 @@ async function planManagerAddBundle(sure) {
 
 async function savePlanManager() {
   if (!_planManager.plans.length || _planManager.saving) return;
+  // A price box still showing a negative number kept its previous price; saving must not pass over that in silence.
+  const minusPlan = _planManager.plans.find(p => Number(String(p._priceText ?? '').trim().replace(',', '.')) < 0);
+  if (minusPlan) {
+    showNotification(ccText('Check the plan price', 'راجع سعر الخطة'), ccText(`The price of ${minusPlan.name || minusPlan.id} is below zero. Type a price of 0 or more. Nothing was saved.`, `سعر ${minusPlan.nameAr || minusPlan.name || minusPlan.id} أقل من صفر. اكتب سعراً يساوي 0 أو أكثر. لم يتم حفظ شيء.`), 'warning');
+    return;
+  }
   _planManager.saving = true;
   const sentPlans = JSON.stringify(_planManager.plans);
   if (state.currentView === 'control-center') render();

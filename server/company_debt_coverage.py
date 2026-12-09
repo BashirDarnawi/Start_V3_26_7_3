@@ -375,8 +375,19 @@ def ad_funded_minor(ad: dict[str, Any]) -> int:
         if mirror_receipt_id:
             legacy_due = _financial_ad_due_usage(ad, mirror_receipt_id)
 
+    paid_raw = ad.get("receiptAllocations")
+    if (
+        str(ad.get("collectionMethod") or "").strip().lower() == "driver"
+        and not (isinstance(paid_raw, list) and paid_raw)
+    ):
+        # Older Driver rows kept their paid rows only in mergedPaidAllocations
+        # (as main's linked-ad debt reader and legacy_lyd_debt read them).
+        # Ignoring them offered company money for dollars the customer had
+        # already paid from another receipt.
+        paid_raw = ad.get("mergedPaidAllocations")
+
     return (
-        sum(_financial_allocation_map(ad.get("receiptAllocations")).values())
+        sum(_financial_allocation_map(paid_raw).values())
         + sum(due_rows.values())
         + sum(_financial_allocation_map(ad.get("companyFundingAllocations")).values())
         + _financial_ad_direct_coverage(ad)

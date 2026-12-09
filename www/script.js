@@ -3924,6 +3924,9 @@ function hasSubscription(serviceId) {
   // Server mode: only the server-owned subscription ledger grants access. The legacy array is
   // mutable client state and can be stale after a cancellation.
   if (isServerModeEnabled()) return false;
+  // A service bought through the ledger follows its rows: once they are canceled or expired, the
+  // legacy entry written with the purchase no longer grants access. Legacy-only grants keep working.
+  if (uid && SUBSCRIPTIONS.hasLedgerRow(uid, serviceId)) return false;
   const subs = state.currentUser.subscriptions || [];
   return subs.includes(serviceId);
 }
@@ -5423,9 +5426,32 @@ const SUBSCRIPTIONS = {
     const legacy = Array.isArray(user?.subscriptions) ? user.subscriptions.slice() : null;
     if (legacy && legacy.includes(sid)) {
       const next = legacy.filter(x => x !== sid);
-      await updateRecord(state.users, uid, { subscriptions: next });
+      if (isServerModeEnabled()) {
+        await updateRecord(state.users, uid, { subscriptions: next });
+      } else {
+        // Local mode: updateRecord drops 'subscriptions' for every non-admin (a privilege field), so a
+        // member's own cancel would leave the old entry granting access forever. The checks above
+        // already allow this cancel, and removing an entry only ever takes access away: write it directly.
+        user.subscriptions = next;
+        user._lastModified = getMonotonicTime();
+        if (state.currentUser !== user && String(state.currentUser.id) === uid && Array.isArray(state.currentUser.subscriptions)) {
+          state.currentUser.subscriptions = state.currentUser.subscriptions.filter(x => x !== sid);
+        }
+        markCollectionDirty('users');
+        saveState();
+      }
     }
     return true;
+  },
+  // True when the ledger holds any row (active, canceled or expired) for this user and service.
+  // Such a service is governed by its ledger rows alone; the legacy user.subscriptions entry that
+  // the local purchase also wrote must not outlive the row's cancel or expiry.
+  hasLedgerRow: (userId, serviceId) => {
+    const uid = String(userId || '');
+    const sid = String(serviceId || '');
+    if (!uid || !sid) return false;
+    const subs = Array.isArray(state.serviceSubscriptions) ? state.serviceSubscriptions : [];
+    return subs.some(s => s && !s._deleted && String(s.userId) === uid && String(s.serviceId) === sid);
   }
 };
 
@@ -14567,6 +14593,7 @@ function closeSensitiveAuthenticatedUi() {
   document.querySelectorAll('.mobile-dialog-overlay').forEach(node => node.remove());
   state.activeModal = null;
   state.modalData = null;
+  markAdCreateFormClosed();  // same mark as resetClosedModalState: a lost-answer New Ad must not swallow a later one
   resetPerUserListFilters();
   state.tempAdFunding = null;
   state.tempMergeFunding = null;
@@ -15679,6 +15706,22 @@ document.addEventListener('keydown', (e) => {
   else dialog.remove();
 }, true);
 
+// The photo preview and the main-photo picker open ABOVE a form. Take Escape here, in capture phase,
+// so one press closes only the top layer and never the form underneath (which lost everything typed).
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || state.commandPaletteOpen || document.getElementById('app-ask')) return;
+  const viewer = document.getElementById('receipt-photo-viewer');
+  const picker = viewer ? null : document.getElementById('ad-primary-photo-picker');
+  if (!viewer && !picker) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (viewer) {
+    if (typeof closeReceiptPhotoViewer === 'function') closeReceiptPhotoViewer();
+    else viewer.remove();
+  } else if (typeof closeAdPrimaryPhotoPicker === 'function') closeAdPrimaryPhotoPicker();
+  else picker.remove();
+}, true);
+
 // Keyboard shortcut handler
 document.addEventListener('keydown', (e) => {
   // Ctrl+K or Cmd+K for command palette
@@ -16172,6 +16215,8 @@ function render() {
                 _dirtyFields.push({ id: el.id, value: el.value, def: el.defaultValue, kind: 'text' });
               }
             });
+            // Reconciliation cards: the typed spend drives the informed box (src/16-actions-io.js).
+            const _reconciliationRestore = captureReconciliationEdits(viewContainer);
             viewContainer.innerHTML = newViewHTML;
             _dirtyFields.forEach(s => {
               const el = document.getElementById(s.id);
@@ -16184,6 +16229,7 @@ function render() {
                 el.value = s.value;
               }
             });
+            _reconciliationRestore();
             // A same-view change is an UPDATE: strip the entry animation before paint so it never
             // replays (modals live on document.body, untouched).
             viewContainer
@@ -20042,7 +20088,13 @@ function renderDeliveriesView(logOnly) {
   }
 
   const filterStatus = state.deliveryFilter?.status || 'all';
-  const filterDriver = state.deliveryFilter?.driver || 'all';
+  let filterDriver = state.deliveryFilter?.driver || 'all';
+  // A driver deleted or given another role (on any device) is no longer in the list: the select then
+  // read "All Drivers" while the log stayed filtered to them, and re-picking "All Drivers" changed nothing.
+  if (filterDriver !== 'all' && !deliveryUsers.some(u => String(u.id) === String(filterDriver))) {
+    state.deliveryFilter = { ...state.deliveryFilter, driver: 'all' };
+    filterDriver = 'all';
+  }
   const searchTerm = state.deliveryFilter?.search || '';
 
   // First what a status tab keeps (the driver and the search), so each tab can say how many jobs it would list.
@@ -20228,7 +20280,7 @@ function renderDeliveriesView(logOnly) {
           <div class="ops-section-heading"><div><p class="ops-eyebrow">${isAr ? 'كل المهام في مكان واحد' : 'Every mission in one place'}</p><h2>${isAr ? 'سجل التوصيل' : 'Delivery Log'}</h2></div><span class="ops-section-icon"><i data-lucide="list-checks" class="w-5 h-5"></i></span></div>
           <div class="ops-controls">
             <label class="ops-search" for="delivery-search-input"><span class="sr-only">${isAr ? 'بحث في التوصيلات' : 'Search deliveries'}</span><i data-lucide="search" class="w-5 h-5"></i><input id="delivery-search-input" type="search" placeholder="${isAr ? 'العميل، الهاتف أو رقم الوصل...' : 'Customer, phone or receipt number...'}" value="${esc(searchTerm)}" oninput="filterDeliveries('search', this.value)" autocomplete="off" /></label>
-            <label><span class="ops-field-label">${isAr ? 'السائق' : 'Driver'}</span><select onchange="filterDeliveries('driver', this.value)" class="ops-select"><option value="all" ${filterDriver === 'all' ? 'selected' : ''}>${isAr ? 'كل السائقين' : 'All Drivers'}</option>${deliveryUsers.map(u => `<option value="${esc(u.id)}" ${filterDriver === u.id ? 'selected' : ''}>${esc(u.name || '')}</option>`).join('')}</select></label>
+            <label><span class="ops-field-label">${isAr ? 'السائق' : 'Driver'}</span><select onchange="filterDeliveries('driver', this.value)" class="ops-select"><option value="all" ${filterDriver === 'all' ? 'selected' : ''}>${isAr ? 'كل السائقين' : 'All Drivers'}</option>${deliveryUsers.map(u => `<option value="${esc(u.id)}" ${String(filterDriver) === String(u.id) ? 'selected' : ''}>${esc(u.name || '')}</option>`).join('')}</select></label>
           </div>
           ${resultsHtml}
         </section>
@@ -20407,7 +20459,7 @@ async function checkStuckDeliveries() {
         <div class="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700">
           <div class="flex justify-between items-start mb-2">
             <div>
-              <div class="font-bold text-slate-800 dark:text-white">${Security.escapeHtml(customer?.name || (isAr ? 'غير معروف' : 'Unknown'))}</div>
+              <div class="font-bold text-slate-800 dark:text-white">${Security.escapeHtml(customer?.name || full?.customerName || d.customerName || (isAr ? 'غير معروف' : 'Unknown'))}</div>
               <div class="text-xs text-slate-500">${isAr ? 'الوصل' : 'Receipt'}: ${Security.escapeHtml(d.tempReceiptNo || d.finalReceiptNo || d.id)}</div>
             </div>
             <div class="text-right">
@@ -20734,10 +20786,10 @@ function showDeliveryDetails(itemId) {
         <div class="p-4 rounded-xl bg-gradient-to-r from-indigo-50 to-purple-50 dark:from-indigo-900/20 dark:to-purple-900/20 border border-indigo-100 dark:border-indigo-800">
           <div class="flex items-center space-x-3">
             <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white font-bold text-lg shadow-lg">
-              ${customer?.name?.charAt(0) || '?'}
+              ${Security.escapeHtml(String(customer?.name || ad.customerName || '').trim().charAt(0) || '?')}
             </div>
             <div>
-              <h3 class="font-bold text-slate-800 dark:text-white">${Security.escapeHtml(customer?.name || (isAr ? 'غير معروف' : 'Unknown'))}</h3>
+              <h3 class="font-bold text-slate-800 dark:text-white">${Security.escapeHtml(customer?.name || ad.customerName || (isAr ? 'غير معروف' : 'Unknown'))}</h3>
               <p class="text-sm text-slate-500 flex items-center space-x-1">
                 <i data-lucide="phone" class="w-3 h-3"></i>
                 <span>${ad.phoneNumber || customer?.phones?.[0] ? phoneLtrHtml(ad.phoneNumber || customer.phones[0]) : (isAr ? 'لا يوجد هاتف' : 'No phone')}</span>
@@ -20777,8 +20829,9 @@ function showDeliveryDetails(itemId) {
             <div class="text-xs text-slate-500 font-medium mb-2">${isAr ? 'السائق' : 'Driver'}</div>
             ${roleLower === 'delivery' || !canPickDriver
               ? `<div class="w-full px-3 py-2 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-200">${Security.escapeHtml(deliveryPerson?.name || (isAr ? 'غير مُعيَّن' : 'Unassigned'))}</div>`
-              : `<select onchange="assignDelivery('${ad.id}', this.value); this.closest('#app-modal').remove();" class="w-full glass-input px-3 py-2 rounded-lg text-sm font-medium">
-              <option value="">${isAr ? 'غير مُعيَّن' : 'Unassigned'}</option>
+              : `<select onchange="if (this.value) { assignDelivery('${ad.id}', this.value); this.closest('#app-modal').remove(); }" class="w-full glass-input px-3 py-2 rounded-lg text-sm font-medium">
+              ${/* assignDelivery ignores an empty driver, so "Unassigned" is only the label of a job with no listed driver, never a choice that looks like removing one (that is the Office status). */ ''}
+              ${deliveryPerson ? '' : `<option value="" selected disabled>${isAr ? 'غير مُعيَّن' : 'Unassigned'}</option>`}
               ${deliveryUsers.map(u => `<option value="${u.id}" ${ad.deliveryPersonId === u.id ? 'selected' : ''}>${Security.escapeHtml(u.name || '')}</option>`).join('')}
             </select>`}
           </div>
@@ -21108,7 +21161,7 @@ function openDeliveryCancelModal(itemId) {
           <div>
             <div class="text-lg font-bold text-slate-800 dark:text-white">${isAr ? 'إلغاء التوصيل' : 'Cancel Delivery'}</div>
             <div class="text-xs text-slate-500">
-              ${Security.escapeHtml(customer?.name || (isAr ? 'غير معروف' : 'Unknown'))}
+              ${Security.escapeHtml(customer?.name || item.customerName || (isAr ? 'غير معروف' : 'Unknown'))}
               ${ref ? ` • ${itemType === 'receipt' ? (isAr ? 'وصل' : 'Receipt') : (isAr ? 'توصيل' : 'Delivery')} ${Security.escapeHtml(ref)}` : ''}
               ${phone ? ` • ${phoneLtrHtml(phone)}` : ''}
             </div>
@@ -22990,15 +23043,28 @@ function hubWalletCard({ topUp = true, plansLink = false } = {}) {
 }
 
 // The plan catalog once per session, for price pills only: the paywall fetches afresh before buying.
+// A fetch that brought nothing (the connection dropped) may be asked again, but not before a pause, so
+// the redraw that follows a failure and offline renders do not loop.
+const HUB_PLANS_RETRY_MS = 30000;
 let _hubPlansRequested = false;
+let _hubPlansEmptyAt = 0;
 function hubEnsurePlansLoaded() {
   if (!isServerModeEnabled() || _hubPlansRequested) return;
   if (Array.isArray(state.subscriptionPlans) && state.subscriptionPlans.length) return;
   if (typeof refreshSubscriptionPlans !== 'function') return;
+  if (_hubPlansEmptyAt && Math.abs(Date.now() - _hubPlansEmptyAt) < HUB_PLANS_RETRY_MS) return;
   _hubPlansRequested = true;
-  refreshSubscriptionPlans().then(() => {
+  const settle = () => {
+    // refreshSubscriptionPlans swallows its own error, so "nothing loaded" is read from the list itself.
+    if (!(Array.isArray(state.subscriptionPlans) && state.subscriptionPlans.length)) {
+      _hubPlansRequested = false;
+      _hubPlansEmptyAt = Date.now();
+    }
+  };
+  Promise.resolve().then(() => refreshSubscriptionPlans()).then(() => {
+    settle();
     if (['services-hub', 'smart-systems', 'plans'].includes(state.currentView)) render();
-  }).catch(() => {});
+  }).catch(settle);
 }
 
 function hubGreeting() {
@@ -30125,9 +30191,15 @@ function getCustomerCoverableAdDebt(customerId, statsIndex = null) {
     const legacyDue = dueRowsTotal > 0
       ? 0
       : Math.max(getAdLegacyDueMirrorUSD(ad, _legacyDueReceiptIdForAd(ad)), 0);
+    // An older Driver ad kept its paid rows only in mergedPaidAllocations (as the card's debt readers and the
+    // server's ad_funded_minor read them): ignoring them offered company money for dollars already paid.
+    const paidRows = String(ad.collectionMethod || '').trim().toLowerCase() === 'driver'
+        && !(Array.isArray(ad.receiptAllocations) && ad.receiptAllocations.length)
+      ? ad.mergedPaidAllocations
+      : ad.receiptAllocations;
     const gap = Math.max(
       effective
-        - sumRows(ad.receiptAllocations)
+        - sumRows(paidRows)
         - dueRowsTotal
         - sumRows(ad.companyFundingAllocations)
         - direct
@@ -32524,6 +32596,11 @@ async function saveRefund() {
     return;
   }
   if (_refundSavingId === adId) { showNotification(state.language === 'ar' ? 'تعذر حفظ الاسترجاع' : 'Refund Not Saved', adSaveBusyError().message, 'warning'); return; }
+  // The dialog shows the ad AS OPENED (state.modalData; live sync swaps only the array slot), so save against
+  // THAT version, as saveTopUps: the live one silently replaced or undid a colleague's refund.
+  const openLastMod = String(state.modalData?.id) === String(ad?.id) && Number.isFinite(Number(state.modalData._lastModified))
+    ? Number(state.modalData._lastModified)
+    : Number(ad._lastModified);
   const refundType = document.getElementById('refund-type').value;
   let refundAmount = parseFloat(document.getElementById('refund-amount').value) || 0;
   const refundStatus = document.getElementById('refund-status').value;
@@ -32673,19 +32750,27 @@ async function saveRefund() {
       await saveAdThroughAtomicServer(
         'update',
         adId,
-        Number(ad._lastModified),
+        openLastMod,
         buildServerAdMutationData(updates)
       );
     } else {
-      const refundSaved = await updateRecord(state.ads, adId, updates);
+      const refundSaved = await updateRecord(state.ads, adId, updates, openLastMod);
       if (!refundSaved) return;
     }
   } catch (error) {
     const conflict = isVersionConflict409(error);
+    if (conflict) {  // reload the ad and redraw the open dialog from it, so the current refund is seen first
+      try { applyValidatedServerEntityBatch([{ collection: 'ads', entity: await apiGetEntity('ads', adId) }], 'refundConflict'); } catch (_) {}
+      const fresh = state.ads.find(a => a.id === adId);
+      if (fresh && state.activeModal === 'refund' && state.modalData?.id === adId) {
+        state.modalData = fresh;
+        renderModal();
+      }
+    }
     showNotification(
       state.language === 'ar' ? 'تعذر حفظ الاسترجاع' : 'Refund Not Saved',
       error?.status === 409
-        ? describe409(error, state.language === 'ar' ? 'تم تغيير الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة.' : 'This ad changed on another device. Refresh the data, then try again.')
+        ? describe409(error, state.language === 'ar' ? 'تم تغيير الإعلان من مستخدم آخر. حمّلنا أحدث نسخة — راجع الاسترجاع الحالي ثم احفظ مرة أخرى.' : 'This ad changed on another device. We loaded the latest version — check the current refund, then save again.')
         : (_serverRefusalText(error?.message) || (state.language === 'ar' ? 'فشل حفظ الاسترجاع.' : 'The refund could not be saved.')),
       conflict ? 'warning' : 'error'
     );
@@ -36023,9 +36108,14 @@ function selectAdPage(pageId, preserveFunding = false) {
   
   // Refresh icons and funding
   lucide.createIcons();
-  handleAdPageChange(!!preserveFunding);
+  // Receipt credit belongs to the customer, not the page: another page of the same customer keeps the
+  // chosen funds. Clearing them left the unpaid receipt, the due amount and the old budget line on
+  // screen, so Save stored only the due part and an edit released the paid credit.
+  const customerIdNow = customerIdInput?.value || '';
+  const sameCustomer = !!customerIdNow && customerIdNow === prevCustomerId;
+  handleAdPageChange(!!preserveFunding || sameCustomer);
   // The D#/unpaid-receipt list follows a changed customer (edit init refreshes via selectAdCustomer).
-  if (!preserveFunding && (customerIdInput?.value || '') !== prevCustomerId) refreshAdTempReceiptOptions();
+  if (!preserveFunding && customerIdNow !== prevCustomerId) refreshAdTempReceiptOptions();
 }
 
 // Select customer in multi-customer scenario
@@ -36902,7 +36992,12 @@ function syncMixedShopReceiptDifference() {
   if (document.getElementById('ad-collection-method')?.value !== 'in_shop') return;
   const target = normalizeAdDriverBudgetUSD(state.tempMixedReceiptTargetUSD);
   const dueInput = document.getElementById('ad-due-amount-to-use');
-  if (!dueInput || target <= 0 || !String(dueInput.dataset.receiptId || '').trim()) return;
+  if (!dueInput || target <= 0 || !String(dueInput.dataset.receiptId || '').trim()) {
+    // No paid + unpaid target to rebalance, but the budget line still adds the paid rows to the due
+    // amount: redraw it, or it shows a budget different from the one Save stores.
+    updateAdDueSummary();
+    return;
+  }
   const receiptId = String(dueInput.dataset.receiptId || '').trim();
   const receipt = getVisibleRecords(state.receipts).find(row => String(row.id || '') === receiptId);
   const shortfall = Math.round(Math.max(target - getTempMergeFundingTotalUSD(), 0) * 100) / 100;
@@ -41281,6 +41376,15 @@ function getAdMutationAttempt(action, adId, expectedLastModified, data, pinnedAd
   return attempt;
 }
 
+// A New Ad attempt whose answer never came outlives its form (a re-entered ad must not double), but
+// only until that ad is seen on this device: getAdMutationAttempt reads this mark. Every path that
+// removes the form calls this: resetClosedModalState, and closeSensitiveAuthenticatedUi (sign-out,
+// session expiry, narrowed access), which closes the form without it.
+function markAdCreateFormClosed() {
+  const leftoverAdCreate = _pendingAdMutationAttempts.get('create');
+  if (leftoverAdCreate) leftoverAdCreate.formClosed = true;
+}
+
 function completeAdMutationAttempt(attempt) {
   if (attempt && _pendingAdMutationAttempts.get(attempt.slot) === attempt) {
     _pendingAdMutationAttempts.delete(attempt.slot);
@@ -43197,10 +43301,7 @@ function resetClosedModalState(restoreViewerFocus = true) {
   window._newUserAccessPreset = '';
   state.activeModal = null;
   state.modalData = null;
-  // A New Ad attempt whose answer never came outlives its form (a re-entered ad must not double), but
-  // only until that ad is seen on this device: getAdMutationAttempt reads this mark.
-  const leftoverAdCreate = _pendingAdMutationAttempts.get('create');
-  if (leftoverAdCreate) leftoverAdCreate.formClosed = true;
+  markAdCreateFormClosed();
   // Existing-balance mode never leaks to the next receipt (showReceiptModal also
   // resets it on open, but clear it here too so a cancelled carried receipt is clean).
   _newReceiptCarried = false;
@@ -45016,6 +45117,37 @@ function updateReconciliationPreview(id) {
           ? 'تغيّر المبلغ المتبقي. أبلغ العميل بالمبلغ الجديد ثم حدّد هذا المربع مرة أخرى.'
           : 'The remaining amount changed. Tell the customer the new amount, then check this again.');
   }
+}
+
+// A live-sync redraw of the view puts typed text and ticks back (render(), src/12-views.js) but draws each
+// reconciliation card from the SAVED spend: the "I told the customer" box came back disabled, so Save
+// dropped the user's tick without a word. Call this before the swap and the returned function after it:
+// every card whose typed spend survived gets its preview again (sentence, remaining, button, box), and a
+// tick the user made stays only when the box is still open and the remaining amount is the one they saw.
+function captureReconciliationEdits(container) {
+  const prefix = 'reconciliation-spent-';
+  const edits = [];
+  Array.prototype.forEach.call(container?.querySelectorAll?.(`input[id^="${prefix}"]`) || [], el => {
+    if (el.value === el.defaultValue) return;
+    const id = String(el.id).slice(prefix.length);
+    const box = document.getElementById(`reconciliation-informed-${id}`);
+    edits.push({
+      id, value: el.value,
+      ticked: !!box && box.checked === true && box.disabled !== true,
+      remaining: document.getElementById(`reconciliation-remaining-${id}`)?.textContent
+    });
+  });
+  return () => edits.forEach(edit => {
+    const el = document.getElementById(prefix + edit.id);
+    // The redraw emitted another spend (it wins) or the card is gone: nothing typed is left to preview.
+    if (!el || el.value !== edit.value || el.value === el.defaultValue) return;
+    updateReconciliationPreview(edit.id);
+    const box = document.getElementById(`reconciliation-informed-${edit.id}`);
+    if (edit.ticked && box && box.disabled !== true
+      && document.getElementById(`reconciliation-remaining-${edit.id}`)?.textContent === edit.remaining) {
+      box.checked = true;
+    }
+  });
 }
 
 const _pendingAdStopAttempts = new Map();

@@ -957,12 +957,18 @@ def _refuse_reopen_past_cap(conn: Any, owner_id: str) -> None:
         studio_error(409, "TICKET_OPEN_LIMIT", f"You already have {MAX_OPEN_TICKETS} open tickets. Resolve one before reopening this ticket.")
 
 
+def _tiktok_cancelled(data: dict[str, Any]) -> bool:
+    """A TikTok request whose service the customer cancelled."""
+    return data.get("kind") == TIKTOK_KIND and _one_of(data.get("tiktokState"), TIKTOK_STATES, "open") == "cancelled"
+
+
 def _customer_reopens_service(conn: Any, owner_id: str, data: dict[str, Any], now: datetime) -> None:
-    """A customer's reopen of a resolved ticket (the reopen route or a new message) whose TikTok request
-    they had cancelled: the service goes back to ``open`` and takes a place among
-    MAX_OPEN_TIKTOK_REQUESTS like a new request (409 TICKET_OPEN_LIMIT past the cap). Called after
-    _refuse_reopen_past_cap, so the counter row is already locked. Any other ticket: nothing."""
-    if data.get("kind") != TIKTOK_KIND or _one_of(data.get("tiktokState"), TIKTOK_STATES, "open") != "cancelled":
+    """A customer's reopen (the reopen route or a new message) of a ticket whose TikTok request they had
+    cancelled, resolved or not (the team may have answered it since): the service goes back to
+    ``open`` and takes a place among MAX_OPEN_TIKTOK_REQUESTS like a new request (409
+    TICKET_OPEN_LIMIT past the cap). Called with the counter row locked (_refuse_reopen_past_cap or
+    _lock_counter). Any other ticket: nothing."""
+    if not _tiktok_cancelled(data):
         return
     if count_open_tiktok_requests(conn, owner_id) >= MAX_OPEN_TIKTOK_REQUESTS:
         studio_error(409, "TICKET_OPEN_LIMIT",
@@ -1049,6 +1055,11 @@ def _append_message(
             studio_error(409, "TICKET_CLOSED", f"This ticket was resolved more than {REOPEN_DAYS} days ago. Open a new ticket.")
         _refuse_reopen_past_cap(conn, str(row["created_by"] or ""))
         _customer_reopens_service(conn, str(row["created_by"] or ""), data, now)  # a cancelled TikTok request opens again
+    elif author == "customer" and _tiktok_cancelled(data):
+        # The team answered (or moved) the resolved ticket first, so it is no longer 'resolved' but its
+        # request is still 'cancelled': the customer's message opens the service again all the same.
+        _lock_counter(conn)  # as _refuse_reopen_past_cap: parallel opens and reopens count the same rows
+        _customer_reopens_service(conn, str(row["created_by"] or ""), data, now)
     count = _whole(data.get("messageCount"))
     if count >= MAX_MESSAGES:
         studio_error(409, "TICKET_MESSAGE_LIMIT", f"This ticket already holds {MAX_MESSAGES} messages. Open a new ticket.")
@@ -1109,7 +1120,21 @@ def change_status_conn(
         if status not in ("resolved", "open"):
             raise ValueError("a customer only resolves or reopens")
         if status == "open" and was != "resolved":
-            return data, False  # reopen of a ticket that is not resolved: nothing to do
+            if not _tiktok_cancelled(data):
+                return data, False  # reopen of a ticket that is not resolved: nothing to do
+            # The team answered or moved the ticket after the customer cancelled the request: the ticket
+            # keeps its status, and the reopen puts the service back to open (inside the TikTok cap).
+            _lock_counter(conn)
+            _customer_reopens_service(conn, owner_id, data, now)
+            if operation_id:
+                data["lastStatusOperationId"] = operation_id
+            _update(conn, SUPPORT_TICKETS_TYPE, row, data)
+            if audit is not None:
+                audit(conn, "ticket_status", row_id, f"Ticket {data.get('number')}: TikTok request cancelled -> open", {
+                    "number": data.get("number"), "by": by, "statusBefore": was, "status": was,
+                    "tiktokStateBefore": "cancelled", "tiktokState": data.get("tiktokState"),
+                })
+            return data, True
         if status == "open" and not _can_reopen(data, now):
             studio_error(409, "TICKET_CLOSED", f"This ticket was resolved more than {REOPEN_DAYS} days ago. Open a new ticket.")
         if status == "open":

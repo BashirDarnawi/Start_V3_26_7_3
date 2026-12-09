@@ -630,7 +630,10 @@ function studioHelpAskAbout(type, id) {
   const related = studioHelpRelated(type, id);
   if (!related) return false;
   studioHelpScope();
-  _studioHelp.draft = studioHelpNewDraft({ category: related.category, subject: related.subject, relatedType: related.type, relatedId: related.id, relatedLabel: related.label });
+  // A ticket still being sent keeps its draft (as studioHelpNew and studioHelpCancelNew): the form shows it.
+  if (!(_studioHelp.draft && _studioHelp.draft.sending)) {
+    _studioHelp.draft = studioHelpNewDraft({ category: related.category, subject: related.subject, relatedType: related.type, relatedId: related.id, relatedLabel: related.label });
+  }
   return studioHelpGo('new');
 }
 
@@ -733,7 +736,9 @@ function studioHelpSend() {
     if (generation !== _studioHelp.generation) return null;
     const ticket = studioHelpCleanTicket(raw && raw.ticket);
     const first = studioHelpCleanMessage(raw && raw.message);
-    _studioHelp.draft = null;
+    // Another draft took this one's place while it was sent: that draft and the customer's screen stay.
+    const current = _studioHelp.draft === draft;
+    if (current) _studioHelp.draft = null;
     if (ticket) {
       const slot = studioHelpThreadSlot(ticket.id);
       slot.ticket = ticket;
@@ -745,10 +750,12 @@ function studioHelpSend() {
       studioHelpNotify(true, adsStudioText('Ticket sent', 'أُرسلت التذكرة'), due
         ? adsStudioText(`${ticket.number}: we reply by ${due} (Tripoli time).`, `${ticket.number}: نرد قبل ${due} (بتوقيت طرابلس).`)
         : adsStudioText(`${ticket.number}: we reply during our working hours.`, `${ticket.number}: نرد خلال ساعات عملنا.`));
-      studioHelpGo('thread', ticket.id);
+      if (current) studioHelpGo('thread', ticket.id);
+      else studioHelpRedraw();
     } else {
       studioHelpListSlot('active').loadedAt = 0;
-      studioHelpGo('list');
+      if (current) studioHelpGo('list');
+      else studioHelpRedraw();
     }
     return ticket;
   }, error => {
@@ -762,6 +769,8 @@ function studioHelpSend() {
     } else if (code === 'SERVICE_OFF' && typeof studioLoadMe === 'function') {
       studioLoadMe(0);
     }
+    // The form no longer draws this draft: say that the ticket was not sent.
+    if (_studioHelp.draft !== draft) studioHelpNotify(false, adsStudioText('Ticket not sent', 'لم تُرسل التذكرة'), draft.error);
     studioHelpRedraw();
     return null;
   });
@@ -1193,11 +1202,24 @@ function renderStudioHelpClassic() {
 // The Account screen is v2 only: a customer back on the classic layout still sees the WhatsApp number
 // saved there with consent and can remove it (the Account screen's own read, sheet and PUT, 15m). Help is
 // a service that may be off for them, so the classic Overview draws the card too (renderStudioClassicWhatsapp).
+let _studioHelpWhatsappFailedAt = 0;  // when this card first drew a failed profile read (0: none waiting)
+
 function renderStudioHelpClassicWhatsapp() {
   if (typeof studioAccountLoad !== 'function' || !studioHelpServer()) return '';
   studioAccountScope();
   const account = _studioAccount;
+  if (account.profile || !account.error) _studioHelpWhatsappFailedAt = 0;
   if (!account.profile && !account.error && !account.loading) studioAccountLoad().then(() => studioHelpRedraw());
+  else if (!account.profile && account.error && !account.loading) {
+    // Classic has no Try again for this read (the v2 Account screen has): a failed read is asked again
+    // by a draw after the usual wait, so one bad moment does not hide the card until a reload.
+    const now = Date.now();
+    if (!_studioHelpWhatsappFailedAt) _studioHelpWhatsappFailedAt = now;
+    else if (now - _studioHelpWhatsappFailedAt >= STUDIO_HELP_RETRY_MS) {
+      _studioHelpWhatsappFailedAt = 0;
+      studioAccountLoad(true).then(() => studioHelpRedraw());
+    }
+  }
   const number = account.profile ? account.profile.whatsappNumber : '';
   if (!number) return '';
   return `
@@ -1710,6 +1732,7 @@ function studioStaffMore() {
 
 function studioStaffRetry() {
   studioStaffListSlot().failedAt = 0;
+  if (_studioStaff.openId) studioStaffWantThread(_studioStaff.openId, true);  // Refresh reads the expanded ticket too
   studioStaffWant(true);
   studioHelpRedraw();
 }
@@ -1960,6 +1983,9 @@ function renderStudioStaffRemover() {
 
 function renderStudioStaffThread(id) {
   const slot = studioStaffThreadSlot(id);
+  // As the customer thread: every draw asks (fresh and failed reads wait their time), so a row left
+  // expanded shows the customer's newer messages and a cancelled first read is asked again.
+  studioStaffWantThread(id);
   const ticket = slot.ticket;
   if (!ticket) {
     return slot.error

@@ -373,7 +373,7 @@ function socialOpenLinkSheet() {
   if (!isCurrentUserAdmin()) return;
   const context = captureSocialStudioContext();
   _social.linkSheetOpen = true;
-  _social.linkOwnerId = _social.linkOwnerId || String(state.currentUser?.id || '');
+  socialLinkOwnerListedId();
   // Each open reads again (one read at a time, only on a tap; the server allows 30 a minute): a failed read
   // or a list from before a page was added on Meta is never kept for the session.
   if (!_social.availableBusy) {
@@ -413,17 +413,27 @@ function socialLinkOwnerOptions() {
   return rows;
 }
 
+// The customer the page is linked for is always one the select lists. A customer picked earlier in the session
+// who has since left the list (subscription ended, or deleted) would leave no option selected: the browser then
+// shows the first option while the remembered one is sent. The choice falls back to the current user instead.
+function socialLinkOwnerListedId(owners = socialLinkOwnerOptions()) {
+  const chosen = String(_social.linkOwnerId || '');
+  if (!chosen || !owners.some(u => String(u.id) === chosen)) _social.linkOwnerId = String(state.currentUser?.id || '');
+  return _social.linkOwnerId;
+}
+
 function renderSocialLinkSheet() {
   const isAr = adsStudioIsAr();
   const available = Array.isArray(_social.availablePages) ? _social.availablePages.filter(p => !p.alreadyLinked) : [];
   const owners = socialLinkOwnerOptions();
+  const linkOwnerId = socialLinkOwnerListedId(owners);
   return `
     <div class="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/60 backdrop-blur-sm p-0 sm:items-center sm:p-4" onclick="socialCloseLinkSheet()">
       <div class="w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-white dark:bg-slate-900 p-5 max-h-[90dvh] overflow-y-auto custom-scrollbar" onclick="event.stopPropagation()" role="dialog" aria-modal="true" dir="${isAr ? 'rtl' : 'ltr'}">
         <div class="flex items-center justify-between gap-3 mb-4"><h3 class="text-lg font-extrabold text-slate-900 dark:text-white">${socialText('Link a page', 'ربط صفحة')}</h3><button type="button" onclick="socialCloseLinkSheet()" class="touch-target flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800" aria-label="${socialText('Close', 'إغلاق')}"><i data-lucide="x" class="w-4 h-4"></i></button></div>
         <label class="block text-xs font-bold text-slate-500 mb-1" for="social-link-owner">${socialText('Link for customer', 'الربط لصالح العميل')}</label>
         <select id="social-link-owner" onchange="socialSetLinkOwner(this.value)" class="w-full glass-input rounded-xl px-3 py-2.5 mb-4 text-sm">
-          ${owners.map(u => `<option value="${socialEsc(u.id)}" ${String(u.id) === _social.linkOwnerId ? 'selected' : ''}>${socialEsc(u.name || u.email || u.id)}</option>`).join('')}
+          ${owners.map(u => `<option value="${socialEsc(u.id)}" ${String(u.id) === linkOwnerId ? 'selected' : ''}>${socialEsc(u.name || u.email || u.id)}</option>`).join('')}
         </select>
         <div class="text-xs font-bold uppercase tracking-[0.06em] text-slate-400 mb-2">${socialText('Pages on the Albayan Meta account', 'الصفحات في حساب ميتا الخاص بالبيان')}</div>
         ${_social.availableBusy || _social.availablePages === null ? `<div class="py-6 text-center text-sm text-slate-500"><div class="w-6 h-6 mx-auto mb-2 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>${socialText('Loading pages…', 'جاري تحميل الصفحات…')}</div>`
@@ -446,7 +456,7 @@ async function socialLinkPage(metaPageId, platform, igUserId) {
   _social.busy = true;
   render();
   try {
-    await socialApi('/pages/link', { method: 'POST', body: { ownerId: _social.linkOwnerId || String(state.currentUser?.id || ''), metaPageId: String(metaPageId), platform: String(platform), name: entry?.name || '', igUserId: String(igUserId || '') } });
+    await socialApi('/pages/link', { method: 'POST', body: { ownerId: socialLinkOwnerListedId(), metaPageId: String(metaPageId), platform: String(platform), name: entry?.name || '', igUserId: String(igUserId || '') } });
     if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Page linked', 'تم ربط الصفحة'), entry?.name || '', 'success');
     _social.availablePages = null;

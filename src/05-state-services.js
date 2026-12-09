@@ -686,9 +686,32 @@ const SUBSCRIPTIONS = {
     const legacy = Array.isArray(user?.subscriptions) ? user.subscriptions.slice() : null;
     if (legacy && legacy.includes(sid)) {
       const next = legacy.filter(x => x !== sid);
-      await updateRecord(state.users, uid, { subscriptions: next });
+      if (isServerModeEnabled()) {
+        await updateRecord(state.users, uid, { subscriptions: next });
+      } else {
+        // Local mode: updateRecord drops 'subscriptions' for every non-admin (a privilege field), so a
+        // member's own cancel would leave the old entry granting access forever. The checks above
+        // already allow this cancel, and removing an entry only ever takes access away: write it directly.
+        user.subscriptions = next;
+        user._lastModified = getMonotonicTime();
+        if (state.currentUser !== user && String(state.currentUser.id) === uid && Array.isArray(state.currentUser.subscriptions)) {
+          state.currentUser.subscriptions = state.currentUser.subscriptions.filter(x => x !== sid);
+        }
+        markCollectionDirty('users');
+        saveState();
+      }
     }
     return true;
+  },
+  // True when the ledger holds any row (active, canceled or expired) for this user and service.
+  // Such a service is governed by its ledger rows alone; the legacy user.subscriptions entry that
+  // the local purchase also wrote must not outlive the row's cancel or expiry.
+  hasLedgerRow: (userId, serviceId) => {
+    const uid = String(userId || '');
+    const sid = String(serviceId || '');
+    if (!uid || !sid) return false;
+    const subs = Array.isArray(state.serviceSubscriptions) ? state.serviceSubscriptions : [];
+    return subs.some(s => s && !s._deleted && String(s.userId) === uid && String(s.serviceId) === sid);
   }
 };
 

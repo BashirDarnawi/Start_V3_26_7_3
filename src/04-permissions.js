@@ -604,6 +604,9 @@ function hasSubscription(serviceId) {
   // Server mode: only the server-owned subscription ledger grants access. The legacy array is
   // mutable client state and can be stale after a cancellation.
   if (isServerModeEnabled()) return false;
+  // A service bought through the ledger follows its rows: once they are canceled or expired, the
+  // legacy entry written with the purchase no longer grants access. Legacy-only grants keep working.
+  if (uid && SUBSCRIPTIONS.hasLedgerRow(uid, serviceId)) return false;
   const subs = state.currentUser.subscriptions || [];
   return subs.includes(serviceId);
 }

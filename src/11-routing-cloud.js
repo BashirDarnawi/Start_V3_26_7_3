@@ -850,6 +850,22 @@ document.addEventListener('keydown', (e) => {
   else dialog.remove();
 }, true);
 
+// The photo preview and the main-photo picker open ABOVE a form. Take Escape here, in capture phase,
+// so one press closes only the top layer and never the form underneath (which lost everything typed).
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || state.commandPaletteOpen || document.getElementById('app-ask')) return;
+  const viewer = document.getElementById('receipt-photo-viewer');
+  const picker = viewer ? null : document.getElementById('ad-primary-photo-picker');
+  if (!viewer && !picker) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (viewer) {
+    if (typeof closeReceiptPhotoViewer === 'function') closeReceiptPhotoViewer();
+    else viewer.remove();
+  } else if (typeof closeAdPrimaryPhotoPicker === 'function') closeAdPrimaryPhotoPicker();
+  else picker.remove();
+}, true);
+
 // Keyboard shortcut handler
 document.addEventListener('keydown', (e) => {
   // Ctrl+K or Cmd+K for command palette

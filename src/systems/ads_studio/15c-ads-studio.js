@@ -2317,6 +2317,12 @@ function adsStudioSetDraftField(field, value) {
     if (field === 'sourcePostRef' && String(_adsStudioDraft.boostType || '') === 'boost_post') {
       const oldRef = String(_adsStudioDraft.sourcePostRef || '').trim();
       if (oldRef && String(_adsStudioDraft.destination || '').trim() === oldRef) _adsStudioDraft.destination = '';
+      // A typed link is another post than the one picked from the list: the picked post's id goes
+      // with it (kept as '' so the save clears it), so the request never names two posts.
+      if (String(_adsStudioDraft.sourcePostId || '') && String(value ?? '').trim() !== oldRef) {
+        _adsStudioDraft.sourcePostId = '';
+        _adsStudioDraft.sourcePostPlatform = '';
+      }
     }
     _adsStudioDraft[field] = String(value ?? '').slice(0, 4000);
   }

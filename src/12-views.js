@@ -228,6 +228,8 @@ function render() {
                 _dirtyFields.push({ id: el.id, value: el.value, def: el.defaultValue, kind: 'text' });
               }
             });
+            // Reconciliation cards: the typed spend drives the informed box (src/16-actions-io.js).
+            const _reconciliationRestore = captureReconciliationEdits(viewContainer);
             viewContainer.innerHTML = newViewHTML;
             _dirtyFields.forEach(s => {
               const el = document.getElementById(s.id);
@@ -240,6 +242,7 @@ function render() {
                 el.value = s.value;
               }
             });
+            _reconciliationRestore();
             // A same-view change is an UPDATE: strip the entry animation before paint so it never
             // replays (modals live on document.body, untouched).
             viewContainer
@@ -4098,7 +4101,13 @@ function renderDeliveriesView(logOnly) {
   }
 
   const filterStatus = state.deliveryFilter?.status || 'all';
-  const filterDriver = state.deliveryFilter?.driver || 'all';
+  let filterDriver = state.deliveryFilter?.driver || 'all';
+  // A driver deleted or given another role (on any device) is no longer in the list: the select then
+  // read "All Drivers" while the log stayed filtered to them, and re-picking "All Drivers" changed nothing.
+  if (filterDriver !== 'all' && !deliveryUsers.some(u => String(u.id) === String(filterDriver))) {
+    state.deliveryFilter = { ...state.deliveryFilter, driver: 'all' };
+    filterDriver = 'all';
+  }
   const searchTerm = state.deliveryFilter?.search || '';
 
   // First what a status tab keeps (the driver and the search), so each tab can say how many jobs it would list.
@@ -4284,7 +4293,7 @@ function renderDeliveriesView(logOnly) {
           <div class="ops-section-heading"><div><p class="ops-eyebrow">${isAr ? 'كل المهام في مكان واحد' : 'Every mission in one place'}</p><h2>${isAr ? 'سجل التوصيل' : 'Delivery Log'}</h2></div><span class="ops-section-icon"><i data-lucide="list-checks" class="w-5 h-5"></i></span></div>
           <div class="ops-controls">
             <label class="ops-search" for="delivery-search-input"><span class="sr-only">${isAr ? 'بحث في التوصيلات' : 'Search deliveries'}</span><i data-lucide="search" class="w-5 h-5"></i><input id="delivery-search-input" type="search" placeholder="${isAr ? 'العميل، الهاتف أو رقم الوصل...' : 'Customer, phone or receipt number...'}" value="${esc(searchTerm)}" oninput="filterDeliveries('search', this.value)" autocomplete="off" /></label>
-            <label><span class="ops-field-label">${isAr ? 'السائق' : 'Driver'}</span><select onchange="filterDeliveries('driver', this.value)" class="ops-select"><option value="all" ${filterDriver === 'all' ? 'selected' : ''}>${isAr ? 'كل السائقين' : 'All Drivers'}</option>${deliveryUsers.map(u => `<option value="${esc(u.id)}" ${filterDriver === u.id ? 'selected' : ''}>${esc(u.name || '')}</option>`).join('')}</select></label>
+            <label><span class="ops-field-label">${isAr ? 'السائق' : 'Driver'}</span><select onchange="filterDeliveries('driver', this.value)" class="ops-select"><option value="all" ${filterDriver === 'all' ? 'selected' : ''}>${isAr ? 'كل السائقين' : 'All Drivers'}</option>${deliveryUsers.map(u => `<option value="${esc(u.id)}" ${String(filterDriver) === String(u.id) ? 'selected' : ''}>${esc(u.name || '')}</option>`).join('')}</select></label>
           </div>
           ${resultsHtml}
         </section>
@@ -4463,7 +4472,7 @@ async function checkStuckDeliveries() {
         <div class="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700">
           <div class="flex justify-between items-start mb-2">
             <div>
-              <div class="font-bold text-slate-800 dark:text-white">${Security.escapeHtml(customer?.name || (isAr ? 'غير معروف' : 'Unknown'))}</div>
+              <div class="font-bold text-slate-800 dark:text-white">${Security.escapeHtml(customer?.name || full?.customerName || d.customerName || (isAr ? 'غير معروف' : 'Unknown'))}</div>
               <div class="text-xs text-slate-500">${isAr ? 'الوصل' : 'Receipt'}: ${Security.escapeHtml(d.tempReceiptNo || d.finalReceiptNo || d.id)}</div>
             </div>
             <div class="text-right">
@@ -4790,10 +4799,10 @@ function showDeliveryDetails(itemId) {
         <div class="p-4 rounded-xl bg-gradient-to-r from-indigo-50 to-purple-50 dark:from-indigo-900/20 dark:to-purple-900/20 border border-indigo-100 dark:border-indigo-800">
           <div class="flex items-center space-x-3">
             <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white font-bold text-lg shadow-lg">
-              ${customer?.name?.charAt(0) || '?'}
+              ${Security.escapeHtml(String(customer?.name || ad.customerName || '').trim().charAt(0) || '?')}
             </div>
             <div>
-              <h3 class="font-bold text-slate-800 dark:text-white">${Security.escapeHtml(customer?.name || (isAr ? 'غير معروف' : 'Unknown'))}</h3>
+              <h3 class="font-bold text-slate-800 dark:text-white">${Security.escapeHtml(customer?.name || ad.customerName || (isAr ? 'غير معروف' : 'Unknown'))}</h3>
               <p class="text-sm text-slate-500 flex items-center space-x-1">
                 <i data-lucide="phone" class="w-3 h-3"></i>
                 <span>${ad.phoneNumber || customer?.phones?.[0] ? phoneLtrHtml(ad.phoneNumber || customer.phones[0]) : (isAr ? 'لا يوجد هاتف' : 'No phone')}</span>
@@ -4833,8 +4842,9 @@ function showDeliveryDetails(itemId) {
             <div class="text-xs text-slate-500 font-medium mb-2">${isAr ? 'السائق' : 'Driver'}</div>
             ${roleLower === 'delivery' || !canPickDriver
               ? `<div class="w-full px-3 py-2 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-200">${Security.escapeHtml(deliveryPerson?.name || (isAr ? 'غير مُعيَّن' : 'Unassigned'))}</div>`
-              : `<select onchange="assignDelivery('${ad.id}', this.value); this.closest('#app-modal').remove();" class="w-full glass-input px-3 py-2 rounded-lg text-sm font-medium">
-              <option value="">${isAr ? 'غير مُعيَّن' : 'Unassigned'}</option>
+              : `<select onchange="if (this.value) { assignDelivery('${ad.id}', this.value); this.closest('#app-modal').remove(); }" class="w-full glass-input px-3 py-2 rounded-lg text-sm font-medium">
+              ${/* assignDelivery ignores an empty driver, so "Unassigned" is only the label of a job with no listed driver, never a choice that looks like removing one (that is the Office status). */ ''}
+              ${deliveryPerson ? '' : `<option value="" selected disabled>${isAr ? 'غير مُعيَّن' : 'Unassigned'}</option>`}
               ${deliveryUsers.map(u => `<option value="${u.id}" ${ad.deliveryPersonId === u.id ? 'selected' : ''}>${Security.escapeHtml(u.name || '')}</option>`).join('')}
             </select>`}
           </div>
@@ -5164,7 +5174,7 @@ function openDeliveryCancelModal(itemId) {
           <div>
             <div class="text-lg font-bold text-slate-800 dark:text-white">${isAr ? 'إلغاء التوصيل' : 'Cancel Delivery'}</div>
             <div class="text-xs text-slate-500">
-              ${Security.escapeHtml(customer?.name || (isAr ? 'غير معروف' : 'Unknown'))}
+              ${Security.escapeHtml(customer?.name || item.customerName || (isAr ? 'غير معروف' : 'Unknown'))}
               ${ref ? ` • ${itemType === 'receipt' ? (isAr ? 'وصل' : 'Receipt') : (isAr ? 'توصيل' : 'Delivery')} ${Security.escapeHtml(ref)}` : ''}
               ${phone ? ` • ${phoneLtrHtml(phone)}` : ''}
             </div>

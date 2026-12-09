@@ -9408,7 +9408,8 @@ def _financial_prepare_unpaid_receipt_ad_updates(
             )
         refuse_unpriced_lyd_debt(ad, unsettle_receipt_id=receipt_id, receipt_row=lambda rid: _clothes_lock_row(conn, "receipts", rid, postgres=False), ad_id=ad_id)  # u1#3, names the ad
         due_map = _financial_allocation_map(ad.get("dueAllocations"))
-        if any(rid != receipt_id for rid in due_map):
+        legacy_due_id = _financial_legacy_due_receipt_id(ad)  # an old debt kept only as the scalar mirror (no due row) is debt too
+        if any(rid != receipt_id for rid in due_map) or (legacy_due_id and legacy_due_id != receipt_id and _financial_ad_due_usage(ad, legacy_due_id) > 0):
             raise HTTPException(
                 status_code=409,
                 detail="A receipt funding an ad that owes another receipt must remain paid",
@@ -12186,7 +12187,8 @@ def update_collection_item(
                 updates["remainingDue"] = remaining_due
                 updates["feeDifferenceStatus"] = fee_status
                 updates["feeDiff"] = fee_diff
-                updates["deliveredAt"] = updates.get("deliveredAt") or now
+                updates["deliveredAt"] = _iso_utc()  # server clock, never the phone's: it dates the collected cash
+                updates.pop("collectionDate", None)
 
                 # Revenue: delivery fee is NOT business revenue. Only amountCollectedFromCustomer counts.
                 updates["amountLocal"] = float(amt_collected)
@@ -12276,6 +12278,8 @@ def update_collection_item(
         if not _mark_collected_patch and not _delivery_ok:
             raise HTTPException(status_code=403, detail="Forbidden")
         delivery_grant_patch = _delivery_ok
+        if _delivery_ok and body.expectedLastModified is None:  # no version sent: pin the row these checks read, so the atomic write 409s if the job moved since
+            body.expectedLastModified = int(existing.get("lastModified") or 0)
         grant_echo_fields = _DELIVERY_WORKFLOW_FIELDS if _delivery_ok else _RECEIPT_COLLECTION_FIELDS
 
     if collection in {"ads", "receipts"} and not delivery_grant_patch and role_lower != "delivery":

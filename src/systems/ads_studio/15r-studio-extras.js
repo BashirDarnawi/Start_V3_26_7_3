@@ -537,6 +537,9 @@ function renderStudioTikTokSection() {
             <p class="studio-help-note">${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.cancelHint))}</p>`;
     if (slot.nextCursor) list += `<button type="button" class="studio-v2-action studio-help-small" data-testid="studio-tiktok-more" onclick="studioTikTokMore()"${slot.loading ? ' disabled' : ''}>${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.older))}</button>`;
   }
+  // A Refresh, re-read or "Show older" that failed while a list is held: say so, the rows may be out of date.
+  const stale = slot.loadedAt && slot.error && !slot.loading
+    ? `<p class="studio-help-note" role="status" data-testid="studio-tiktok-stale">${studioEsc(adsStudioText('The list could not be refreshed; it shows what we know.', 'تعذّر تحديث القائمة؛ تعرض ما نعرفه.'))}</p>` : '';
   const sent = slot.sentId && slot.items.some(item => item.id === slot.sentId)
     ? `<p class="studio-tiktok-sent" role="status" data-testid="studio-tiktok-sent">${studioExtrasIcon('circle-check', 'studio-help-status-icon')}<span>${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.sent))}</span></p>` : '';
   return `
@@ -558,6 +561,7 @@ function renderStudioTikTokSection() {
               <h2 id="studio-tiktok-yours" class="studio-help-h2">${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.yours))}</h2>
               <button type="button" class="studio-help-link" data-testid="studio-tiktok-refresh" onclick="studioTikTokRetry()"${slot.loading ? ' disabled' : ''}>${studioExtrasIcon('refresh-cw', 'studio-help-ask-icon')}<span>${studioEsc(adsStudioText('Refresh', 'تحديث'))}</span></button>
             </div>
+            ${stale}
             ${list}
           </section>
         </div>`;

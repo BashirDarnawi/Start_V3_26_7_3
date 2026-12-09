@@ -10,11 +10,11 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 | | |
 |---|---|
 | Source files read | 50 |
-| Places where a text with an Arabic side is written | 8260 |
-| …of which have their English beside them | 8096 |
-| Different English/Arabic pairs | 6149 |
+| Places where a text with an Arabic side is written | 8265 |
+| …of which have their English beside them | 8101 |
+| Different English/Arabic pairs | 6153 |
 | Arabic texts with no English beside them in the code | 122 (in 164 places) |
-| English texts written with more than one Arabic | 243 |
+| English texts written with more than one Arabic | 242 |
 
 ## The same English, more than one Arabic
 
@@ -116,7 +116,6 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Remove photo | إزالة الصورة (2) · حذف الصورة (2) |
 | Sent | أُرسل (3) · أُرسلت (1) |
 | Serial | الرقم (3) · الرقم التسلسلي (1) |
-| This ad changed on another device. Refresh the data, then try again. | تم تغيير هذا الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة. (3) · تم تغيير الإعلان من مستخدم آخر. حدّث البيانات ثم أعد المحاولة. (1) |
 | Undo | تراجع (3) · إلغاء (1) |
 | USER | المستخدم (2) · مستخدم (2) |
 | Users | المستخدمون (3) · المستخدمين (1) |
