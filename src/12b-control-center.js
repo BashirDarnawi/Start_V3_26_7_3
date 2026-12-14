@@ -98,6 +98,7 @@ function controlCenterKeepSession() {
   const userId = String(state.currentUser?.id || '');
   if (_controlCenter.userId === userId) return;
   Object.assign(_controlCenter, { userId, loadedAt: 0, operations: null, meta: null, error: '', studio: null, studioFailed: false, check: null, checking: false, tab: 'today' });
+  resetPlanManagerSession();
   closeControlCenterDialog(true);
 }
 
@@ -229,6 +230,7 @@ function getControlCenterAttention(today, studio) {
   const group = (id, title, lines) => { const shown = lines.filter(Boolean); if (shown.length) groups.push({ id, title, lines: shown }); };
   const line = (id, count, tone, title, detail, label, open, icon = '') => (count > 0 ? { id, count, tone, title, detail, label, open, icon } : null);
   const unpriced = Number(facts.snapshot?.unpricedSpendUSD) || 0;
+  const openAlerts = typeof _officeAlerts === 'object' && _officeAlerts ? Math.max(0, Math.trunc(Number(_officeAlerts.open) || 0)) : 0;
 
   group('office', ccText('Office', 'المكتب'), [
     line('ads-setup', facts.setupAds.length, 'amber',
@@ -254,7 +256,12 @@ function getControlCenterAttention(today, studio) {
     line('reconciliation', today.reconciliation, 'blue',
       ccText(one(today.reconciliation, 'finished ad is waiting for reconciliation', 'finished ads are waiting for reconciliation'), one(today.reconciliation, 'إعلان منتهٍ بانتظار التسوية', 'إعلانات منتهية بانتظار التسوية')),
       ccText('Enter the real spend and return the rest.', 'أدخل الإنفاق الفعلي وأعد الباقي.'),
-      ccText('Open', 'فتح'), "navigateTo('reconciliation')")
+      ccText('Open', 'فتح'), "navigateTo('reconciliation')"),
+    // Office alerts: the server's count of open ones (officeAlertsPulse), the Alerts screen's own list.
+    line('office-alerts', openAlerts, 'amber',
+      ccText(one(openAlerts, 'alert is open', 'alerts are open'), one(openAlerts, 'تنبيه مفتوح', 'تنبيهات مفتوحة')),
+      ccText('Found by the server checks and still waiting for someone.', 'رصدتها فحوصات الخادم وما زالت بانتظار المتابعة.'),
+      ccText('Open alerts', 'فتح التنبيهات'), "navigateTo('alerts')")
   ]);
 
   group('deliveries', ccText('Deliveries', 'التوصيل'), [
@@ -611,7 +618,15 @@ async function runControlCenterBackup() {
 }
 
 // ---- Subscription plans manager (owner pricing without redeploys) ----
-let _planManager = { loading: false, loadedAt: 0, failedAt: 0, version: 0, plans: [], error: '', dirty: false, saving: false, addOpen: false };
+let _planManager = { loading: false, loadedAt: 0, failedAt: 0, version: 0, plans: [], error: '', dirty: false, saving: false, addOpen: false, session: 0 };
+
+// Unsaved prices and the copy of the catalog belong to the admin who typed and loaded them: another sign-in
+// (controlCenterKeepSession) and sign-out (resetAuthenticatedServerCaches, 10) empty the editor, and the next
+// draw loads the catalog again. Before, the next admin on this tab got the unsaved prices, and Save put them live.
+// `session` changes, so a load or save still on its way for the emptied editor never lands in the new one.
+function resetPlanManagerSession() {
+  Object.assign(_planManager, { loading: false, loadedAt: 0, failedAt: 0, version: 0, plans: [], error: '', dirty: false, saving: false, addOpen: false, session: (Number(_planManager.session) || 0) + 1 });
+}
 // Mirrors the server's KNOWN_SERVICE_IDS; the server re-validates anyway.
 const PLAN_MANAGER_SERVICE_IDS = ['international_shipping', 'local_shipping', 'warehouse', 'smart_systems', 'clothes_system', 'ad_maker'];
 
@@ -632,10 +647,13 @@ async function loadPlanManager(force = false) {
   if (!force && _planManager.failedAt && Date.now() - _planManager.failedAt < 30000) return;
   _planManager.loading = true;
   _planManager.error = '';
+  // The editor this answer is for: emptied for another sign-in meanwhile, the answer (or failure) is dropped.
+  const session = _planManager.session;
   // The rows as they stood when the request left, to spot what is typed or added while it is on its way.
   const before = new Map(_planManager.plans.map(p => [String(p.id), JSON.stringify(p)]));
   try {
     const payload = await apiJson('/api/admin/subscription-plans', { method: 'GET' });
+    if (session !== _planManager.session) return;
     const serverPlans = Array.isArray(payload?.plans) ? payload.plans : [];
     // Typed or added during the request (after a save, or on first load): before, the answer replaced
     // it and cleared "unsaved changes" without a word. Those rows stay, marked unsaved; the rest is the server's.
@@ -652,11 +670,14 @@ async function loadPlanManager(force = false) {
     _planManager.dirty = kept.length > 0;
     if (clash.length) showNotification(ccText('Duplicate id', 'معرّف مكرر'), ccText(`A plan with the id ${clash.map(p => p.id).join(', ')} already exists, so the new bundle was not added.`, `توجد خطة بالمعرّف ${clash.map(p => p.id).join('، ')} بالفعل، لذلك لم تتم إضافة الباقة الجديدة.`), 'warning');
   } catch (error) {
+    if (session !== _planManager.session) return;
     _planManager.failedAt = Date.now();
     _planManager.error = ccErrorText(error, 'Could not load the plan catalog', 'تعذّر تحميل كتالوج الخطط');
   } finally {
-    _planManager.loading = false;
-    if (state.currentView === 'control-center') render();
+    if (session === _planManager.session) {
+      _planManager.loading = false;
+      if (state.currentView === 'control-center') render();
+    }
   }
 }
 
@@ -741,6 +762,7 @@ async function savePlanManager() {
     return;
   }
   _planManager.saving = true;
+  const session = _planManager.session;
   const sentPlans = JSON.stringify(_planManager.plans);
   if (state.currentView === 'control-center') render();
   try {
@@ -757,6 +779,11 @@ async function savePlanManager() {
       active: p.active !== false,
       sortOrder: Math.trunc(Number(p.sortOrder) || 0)
     })), _planManager.version);
+    // The catalog changed on the server for everyone: the shop's copy is refreshed whoever is signed in now.
+    if (typeof refreshSubscriptionPlans === 'function') refreshSubscriptionPlans(true).catch(() => {});
+    // Saved from an editor emptied since for another sign-in: its version, "unsaved" mark and "Plans saved" note
+    // are not the new admin's (the old copy marked unsaved under the new version would undo this save on their Save).
+    if (session !== _planManager.session) return;
     _planManager.version = Number(payload?.version || _planManager.version + 1);
     // Typed while this save was on its way: before, the reload below replaced it with the server's
     // copy and the "unsaved" hint went away without a word. It stays, marked unsaved, for the next save.
@@ -764,13 +791,15 @@ async function savePlanManager() {
     _planManager.dirty = editedMeanwhile;
     _planManager.loadedAt = editedMeanwhile ? Date.now() : 0;
     showNotification(ccText('Plans saved', 'تم حفظ الخطط'), ccText(`Catalog version ${_planManager.version} is live — new purchases use it immediately.`, `الإصدار ${_planManager.version} من الكتالوج أصبح فعالاً — المشتريات الجديدة تستخدمه فوراً.`), 'success');
-    if (typeof refreshSubscriptionPlans === 'function') refreshSubscriptionPlans(true).catch(() => {});
     if (!editedMeanwhile) loadPlanManager(true);
   } catch (error) {
+    if (session !== _planManager.session) return;
     showNotification(ccText('Could not save plans', 'تعذر حفظ الخطط'), ccErrorText(error, 'Save failed', 'لم تُحفظ الخطط. أعد التحميل ثم حاول مرة أخرى.'), 'error');
   } finally {
-    _planManager.saving = false;
-    if (state.currentView === 'control-center') render();
+    if (session === _planManager.session) {
+      _planManager.saving = false;
+      if (state.currentView === 'control-center') render();
+    }
   }
 }
 

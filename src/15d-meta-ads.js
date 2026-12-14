@@ -127,6 +127,15 @@ function metaInsightsPageRow(page, isAr, currency) {
   </div>`;
 }
 
+// The server's notes on the active-pages scan are English; the two it sends get Arabic here.
+function metaInsightsNoteText(note, isAr) {
+  const raw = String(note || '');
+  if (!isAr) return raw;
+  if (raw === "Meta has more ads with spend than one refresh reads, so some spend is not counted and the count may be lower than Meta's.") return 'لدى Meta إعلانات ذات إنفاق أكثر مما يقرؤه تحديث واحد، لذلك لم يُحتسب بعض الإنفاق وقد يكون العدد أقل من رقم Meta.';
+  const other = /^Spend in (.+) was excluded \(the Meta partner metric counts USD\)\.$/.exec(raw);
+  return other ? `استُبعد الإنفاق بعملة ${other[1]} (معيار شريك Meta يحتسب بالدولار فقط).` : raw;
+}
+
 function metaInsightsRenderModal() {
   // Never re-create the dialog after the user closed it: an in-flight load
   // finishing later must not resurrect a dismissed overlay.
@@ -153,6 +162,10 @@ function metaInsightsRenderModal() {
   const computedText = stats?.computedAt ? metaAdsFormatDate(stats.computedAt, true) : '';
   const shownOthers = otherPages.slice(0, 15);
   const accountErrors = Array.isArray(stats?.accountErrors) ? stats.accountErrors : [];
+  // Every note the server sends (at most 5), in its order: its capped-scan note comes first and must not hide
+  // the excluded-currency note after it.
+  const notesHtml = (Array.isArray(stats?.notes) ? stats.notes : []).map(note => metaInsightsNoteText(note, isAr)).filter(Boolean)
+    .map(text => `<div class="mt-2 text-xs text-slate-500">${Security.escapeHtml(text)}</div>`).join('');
 
   modal.innerHTML = `<div class="glass-panel w-full max-w-2xl overflow-y-auto rounded-2xl p-4 shadow-2xl custom-scrollbar sm:p-6" style="max-height:85dvh" dir="${isAr ? 'rtl' : 'ltr'}" onclick="event.stopPropagation()">
     <div class="flex items-start justify-between gap-3">
@@ -166,7 +179,7 @@ function metaInsightsRenderModal() {
     <div data-role="meta-active-remaining" class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 dark:border-emerald-800 dark:bg-emerald-950/20">
       <div class="flex items-center gap-2 font-black text-emerald-800 dark:text-emerald-200"><i data-lucide="wallet" class="h-4 w-4"></i>${isAr ? 'الميزانية المتبقية — كل الإعلانات النشطة معاً' : 'Total remaining budget — all active ads combined'}</div>
       <div class="mt-2 text-3xl font-black text-emerald-700 dark:text-emerald-300">${Security.escapeHtml(metaAdsFormatMoney(summary.totalMinor, summary.currency))}</div>
-      <div class="mt-1 text-xs text-slate-500">${isAr ? `${summary.count} إعلان نشط على Meta الآن (المستوردة تلقائياً + المربوطة يدوياً)` : `${summary.count} ad(s) currently ACTIVE on Meta (auto-imported + manually linked)`}${summary.openEnded ? ` · ${isAr ? `${summary.openEnded} إعلان مفتوح بدون ميزانية إجمالية (غير محسوب)` : `${summary.openEnded} open-ended ad(s) without a total budget (not counted)`}` : ''}</div>
+      <div class="mt-1 text-xs text-slate-500">${isAr ? `${summary.count} إعلان نشط على Meta الآن (المستوردة تلقائياً + المربوطة يدوياً)` : `${summary.count} ad(s) currently ACTIVE on Meta (auto-imported + manually linked)`}${summary.openEnded ? ` · ${isAr ? `${summary.openEnded} إعلان مفتوح بدون ميزانية إجمالية (غير محسوب)` : `${summary.openEnded} open-ended ad(s) without a total budget (not counted)`}` : ''}${summary.otherCurrency ? ` · ${isAr ? `${summary.otherCurrency} إعلان بعملة أخرى أو غير معروفة بعد (غير محسوب)` : `${summary.otherCurrency} ad(s) in another or not yet known currency (not counted)`}` : ''}</div>
       ${summary.byAccount.length ? `<div class="mt-3 space-y-1.5">${summary.byAccount.map(account => `<div class="flex items-center justify-between gap-2 rounded-lg bg-white/70 px-3 py-1.5 text-xs dark:bg-slate-900/40"><span class="min-w-0 break-words font-bold text-slate-700 dark:text-slate-200">${Security.escapeHtml(account.name)} <span class="font-normal text-slate-400">(${account.count})</span></span><span class="shrink-0 font-black text-emerald-700 dark:text-emerald-300">${Security.escapeHtml(metaAdsFormatMoney(account.totalMinor, summary.currency))}</span></div>`).join('')}</div>` : ''}
     </div>
 
@@ -185,7 +198,7 @@ function metaInsightsRenderModal() {
         <div class="mt-2 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"><div class="h-full rounded-full bg-indigo-600" style="width:${progressPercent.toFixed(1)}%"></div></div>
         ${computedText ? `<div class="mt-1 text-[10px] text-slate-400">${isAr ? 'آخر حساب' : 'Last calculated'}: ${Security.escapeHtml(computedText)}</div>` : ''}
         ${accountErrors.length ? `<div class="mt-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">${Security.escapeHtml(accountErrors[0])}</div>` : ''}
-        ${Array.isArray(stats.notes) && stats.notes.length ? `<div class="mt-2 text-xs text-slate-500">${Security.escapeHtml(stats.notes[0])}</div>` : ''}
+        ${notesHtml}
         ${Number(stats.unmatchedAdCount) ? `<div class="mt-2 text-xs text-slate-500">${isAr ? `لا يزال ${Number(stats.unmatchedAdCount)} إعلان قديم قيد التحليل — الرقم يقترب من رقم Meta مع كل تحديث.` : `${Number(stats.unmatchedAdCount)} older ad(s) still being analyzed — the number converges to Meta's with each refresh.`}</div>` : ''}
         <div class="mt-3 space-y-2">
           ${qualifiedPages.length ? `<div class="text-xs font-black text-emerald-700 dark:text-emerald-300">${isAr ? `الصفحات المؤهلة (${qualifiedPages.length})` : `Qualified pages (${qualifiedPages.length})`}</div>` : `<div class="rounded-xl bg-white/60 p-4 text-center text-sm text-slate-500 dark:bg-slate-900/40">${isAr ? 'لا توجد صفحات مؤهلة بعد.' : 'No qualified pages yet.'}</div>`}
@@ -748,9 +761,12 @@ function metaFbCopyRedirect() {
 async function metaFbConnect() {
   const isAr = metaAdsIsArabic();
   if (metaFbIsPhoneApp()) return;
+  // Leave only from the opening that asked: Meta Sync closed while /start ran (X, tap outside, Back,
+  // sign-out) or opened again cancels the trip to Facebook, as a closed dialog is never redrawn.
+  const seq = metaFbUi.seq;
   const result = await metaFbPost('connect', '/start', {});
   const url = String(result?.authorizeUrl || '');
-  if (!result) return;
+  if (!result || !metaAdsUi.open || seq !== metaFbUi.seq) return;
   // Only ever leave for Facebook's own sign-in page.
   if (!url.startsWith('https://www.facebook.com/')) {
     metaFbUi.error = isAr ? 'وصل عنوان تسجيل دخول غير متوقع، لذلك لم يُفتح شيء.' : 'Albayan received an unexpected sign-in address, so nothing was opened.';

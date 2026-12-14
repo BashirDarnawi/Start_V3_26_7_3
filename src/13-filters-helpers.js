@@ -1249,9 +1249,10 @@ function getCustomerStats(customerId, statsIndex = null) {
     if (creditableUSD > 0) {
       // Only old, paid, rowless ads use the historical pooled-rate fallback.
       // Unallocated debt is always valued at the ad/debt receipt's own rate.
+      // _legacyRowless: stored without the arrays that load normalization adds.
       const legacyPaid = getAdPaymentState(ad) === 'paid'
-        && !Array.isArray(ad.receiptAllocations) && !Array.isArray(ad.dueAllocations);
-      const fallbackRate = legacyPaid && !linkedReceipt && totalPaidUSD > 0
+        && (ad._legacyRowless || !Array.isArray(ad.receiptAllocations) && !Array.isArray(ad.dueAllocations));
+      const fallbackRate = legacyPaid && !linkedReceipt && totalPaidUSD > 0.005 && totalPaidLYD > 0
         ? totalPaidLYD / totalPaidUSD : adRate;
       totalSpentLYD += creditableUSD * (receiptRateById.get(linkedReceiptId) || fallbackRate);
     }
@@ -1901,7 +1902,7 @@ let _editTapSeq = 0;
 async function editAd(id) {
   // Permission check for editing ads
   let ad = state.ads.find(a => a.id === id);
-  if (!canActOnRecord('ads', 'edit', ad?.creatorId)) {
+  if (!canActOnRecord('ads', 'edit', ad?.createdBy || ad?.creatorId)) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لتعديل الإعلانات' : 'You do not have permission to edit this ad', 'error');
     return;
   }
@@ -3243,7 +3244,7 @@ async function openAdPrimaryPhotoPicker(adId, triggerButton = null) {
     return;
   }
   let ad = (state.ads || []).find(item => item && !item._deleted && String(item.id) === String(adId));
-  if (!ad || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) {
+  if (!ad || !canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) {
     showNotification(
       state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied',
       state.language === 'ar' ? 'لا يمكنك تغيير الصورة الرئيسية لهذا الإعلان.' : 'You cannot change this ad\'s main photo.',
@@ -3325,7 +3326,9 @@ async function openAdPrimaryPhotoPicker(adId, triggerButton = null) {
 async function setAdPrimaryPhoto(adId, index, button = null) {
   const ad = (state.ads || []).find(item => item && !item._deleted && String(item.id) === String(adId));
   const photos = getAdPhotoSources(ad);
-  if (!ad || !can('ads', 'viewPhotos') || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) return;
+  if (!ad || !can('ads', 'viewPhotos') || !canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) return;
+  // A synced newer row has no photos loaded: redraw from it, never pick blind.
+  if (!photos.length) { closeAdPrimaryPhotoPicker(false); return openAdPrimaryPhotoPicker(adId, _adPrimaryPhotoPickerReturnFocus); }
   if (!Number.isSafeInteger(index) || index < 0 || index >= photos.length) return;
   const picker = document.getElementById('ad-primary-photo-picker');
   picker?.querySelectorAll('button').forEach(item => { item.disabled = true; });
@@ -3614,7 +3617,7 @@ function updateReceiptDeliveryCompletionComputed() {
   const receipt = _findReceiptForDeliveryModal(rid);
   if (!receipt) return;
 
-  const debt = getReceiptCollectionTarget(receipt).amountLocal;
+  const debt = _deliveryDebtLocal(receipt);
   const quoted = Number(receipt.quotedDeliveryFee ?? 0) || 0;
 
   // Normalize Arabic-Indic digits at the READ site too (not only oninput) so
@@ -3626,14 +3629,15 @@ function updateReceiptDeliveryCompletionComputed() {
   const collected = collectedTotals.totalR1;   // LYD — compared against the debt
   const actualFee = _readDeliveryFeeLyd();     // LYD — compared against the quoted fee
   const totalEl = document.getElementById('delivery-collected-total');
-  if (totalEl) totalEl.textContent = `${fmtLyd(collected)}` + (collectedTotals.totalR2 ? ` (${fmtUsd(collectedTotals.totalR2)})` : '');
+  const truth = {}, lyd = _deliveryEffectiveCollectedLyd(receipt, _readDeliveryPaymentRows('delivery-collected-payments'), collected, truth), usd = truth.usd ?? collectedTotals.totalR2;
+  if (totalEl) totalEl.textContent = `${fmtLyd(lyd)}` + (usd ? ` (${fmtUsd(usd)})` : '');
   const notes = String(document.getElementById('delivery-driver-notes')?.value || '').trim();
 
   const imgData = String(document.getElementById('delivery-receipt-image-data')?.dataset?.imageData || '').trim();
 
   // Compute comparisons
   const feeCmp = compareFees(quoted, actualFee);
-  const debtCmp = compareDebt(debt, collected);
+  const debtCmp = compareDebt(debt, _deliveryEffectiveCollectedLyd(receipt, _readDeliveryPaymentRows('delivery-collected-payments'), collected));
 
   const isArC = state.language === 'ar';
   const feeEl = document.getElementById('delivery-fee-compare');
@@ -3711,12 +3715,38 @@ function _deliveryDefaultRate1(method) {
   return _deliveryReceiptRate() || 1;
 }
 
-// The open receipt's own rate (the server credits at it), else today's.
+// Receipt's own rate (a stored 1 too: the server re-prices rows at it), never 0.001; else today's.
 function _deliveryReceiptRate() {
   const openId = String(_deliveryCompletionOpen?.id || '');
   const open = openId ? (state.receipts || []).find(r => r && String(r.id) === openId) : null;
   const receiptRate = Number(open?.exchangeRate);
-  return Number.isFinite(receiptRate) && receiptRate > 0 ? receiptRate : (Number(state.defaultExchangeRate) || 0);
+  return Number.isFinite(receiptRate) && receiptRate > 0.001 ? receiptRate : (Number(state.defaultExchangeRate) || 0);
+}
+
+// Paid in the office before the run (server receipt_paid_before_completion): nothing to collect.
+function _paidBeforeRun(r) { return String(r?.status || '') === 'Paid' || r?.isPaid === true; }
+function _deliveryDebtLocal(r) { return _paidBeforeRun(r) ? 0 : getReceiptCollectionTarget(r).amountLocal; }
+
+// The server's effective_local (settlement_truth): dollar rows the form priced at a stored rate that is not LYD
+// per USD (a junk 1, a one-row Libyana/Madar plan's Rate 2) count at the debt's ratio; `out` gets what it stores.
+function _deliveryEffectiveCollectedLyd(r, rows, collected, out = {}) {
+  const pp = r?.plannedPayments, plan = (Array.isArray(pp) ? pp.length : pp) ? pp : r?.payments;
+  const one = Array.isArray(plan) ? plan.filter(p => Number(p?.amount) > 0) : [];
+  const rate1 = Number(one[0]?.rate), stored = Number(r?.exchangeRate), usd = m => _DELIVERY_USD_METHODS.includes(m);
+  const units = one.length === 1 && !usd(one[0].method) && Number.isFinite(rate1) && rate1 > 0.001 && rate1 !== 1;
+  const g = getReceiptGrossCollectionTarget(r), ratio = g.amountUSD > 0 && g.amountLocal > 0 ? g.amountLocal / g.amountUSD : 0;
+  const real = v => Number.isFinite(v) && v > 0.001 && v <= 1000, c = Math.round(collected * 100) / 100;
+  if (!real(stored) || !(stored === 1 || units) || !real(ratio)) return c;
+  const at = p => usd(p.method) && p.amount > 0 && Math.abs(Number(p.rate) - stored) <= 0.005;
+  const sum = (rows || []).reduce((t, p) => t + (at(p) ? p.amount * p.rate : 0), 0);
+  const priced = Math.min(c, Math.round(sum * 100) / 100);
+  const lyd = priced > 0 ? Math.round((c - priced + Math.round(priced / stored * 100) / 100 * ratio) * 100) / 100 : c;
+  out.usd = Math.round(((c - priced) / ratio + priced / stored) * 100) / 100;
+  out.rows = (rows || []).map(p => {
+    const r1 = at(p) && Math.round(p.rate * ratio / stored * 1e4) / 1e4, r2 = r1 ? r1 * stored / p.rate : usd(p.method) ? ratio : p.rate > 0.001 ? ratio / p.rate : 0;
+    return { ...p, rate: r1 || p.rate, rate2: real(r2) ? r2 : 0 };
+  });
+  return lyd;
 }
 
 function _deliveryPaymentRowHtml(payment, opts = {}) {
@@ -3869,7 +3899,7 @@ async function openReceiptDeliveryCompletionModal(receiptId) {
 
   const customer = state.customers.find(c => c && !c._deleted && String(c.id) === String(receipt.customerId));
   const phone = String(receipt.phoneNumber || customer?.phones?.[0] || '').trim();
-  const debt = getReceiptCollectionTarget(receipt).amountLocal;
+  const debt = _deliveryDebtLocal(receipt);
   const quoted = Number(receipt.quotedDeliveryFee ?? 0) || 0;
   const tempNo = String(receipt.tempReceiptNo || '').trim();
   let finalNo = String(receipt.finalReceiptNo || receipt.serialNumber || '').trim();
@@ -3881,7 +3911,7 @@ async function openReceiptDeliveryCompletionModal(receiptId) {
   // Cash (LYD) => Rate1 1, Rate2 the receipt's own rate.
   const _dRate = _deliveryReceiptRate();
   const _cashLyd = PAYMENT_METHODS.includes('Cash (LYD)') ? 'Cash (LYD)' : PAYMENT_METHODS[0];
-  let _storedCollected = Array.isArray(receipt.payments) && receipt.payments.length
+  let _storedCollected = !_paidBeforeRun(receipt) && Array.isArray(receipt.payments) && receipt.payments.length
     ? receipt.payments.map(p => ({ method: p.method, amount: p.amount, rate1: p.rate, rate2: p.rate2 }))
     : [{ method: _cashLyd, amount: (receipt.amountCollectedFromCustomer ?? ''), rate1: 1, rate2: _dRate }];
   // Fee prefill: stored rows first (old rate-based rows normalize to LYD via
@@ -4191,21 +4221,24 @@ async function submitReceiptDeliveryCompletion(receiptId) {
     return;
   }
 
-  // NET of company coverage: the driver compares what they collected against
-  // the customer's remaining share only (mirrors the server's completion truth).
-  const collectionTarget = getReceiptCollectionTarget(receipt);
+  const paidBefore = _paidBeforeRun(receipt);
   // The frozen debt history keeps the GROSS pre-coverage debt.
   const grossCollectionTarget = getReceiptGrossCollectionTarget(receipt);
-  const debtLocal = collectionTarget.amountLocal;
+  // NET of company coverage: the driver compares what they collected against
+  // the customer's remaining share only (mirrors the server's completion truth).
+  const debtLocal = _deliveryDebtLocal(receipt);
   const quoted = Number(receipt.quotedDeliveryFee ?? 0) || 0;
-  const debtCmp = compareDebt(debtLocal, collected);
+  const effective = _deliveryEffectiveCollectedLyd(receipt, collectedPayments, collected);  // real LYD, as the server stores it
+  const debtCmp = compareDebt(debtLocal, effective);
   const feeCmp = compareFees(quoted, actualFee);
 
   const rate = Number(receipt.exchangeRate || state.defaultExchangeRate || 1) || 1;
-  // USD from the rows (each method's Rate2); the single-rate conversion only when they give none.
-  const collectedUSD = collectedUSDFromRows > 0
+  // USD as the server credits it, else from the rows (each method's Rate2), else at the single rate.
+  const truth = {};
+  _deliveryEffectiveCollectedLyd(receipt, collectedPayments, collected, truth);
+  const collectedUSD = truth.usd ?? (collectedUSDFromRows > 0
     ? collectedUSDFromRows
-    : (rate > 0 ? (collected / rate) : 0);
+    : (rate > 0 ? (collected / rate) : 0));
 
   const nextHistory = Array.isArray(receipt.deliveryHistory) ? [...receipt.deliveryHistory] : [];
   nextHistory.push({
@@ -4246,7 +4279,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
     ownerCoveredExtraFee: receipt.ownerCoveredExtraFee ?? 0,
     status: newStatus,
     isPaid: newIsPaid,
-    amountLocal: collected,
+    amountLocal: effective,
     amountUSD: collectedUSD,
     // The collected money as receipt-shaped payment rows (HOW it was paid; the fee keeps its own
     // row). The server's debt check still reads amountCollectedFromCustomer (one LYD total), so a
@@ -4258,6 +4291,10 @@ async function submitReceiptDeliveryCompletion(receiptId) {
       : (collectedPayments[0]?.method || 'Cash (LYD)'),
     deliveryHistory: nextHistory
   };
+  if (paidBefore) {
+    'paymentResult overpaidAmount remainingDue amountLocal amountUSD status isPaid payments paymentMethod'.split(' ').forEach(k => delete updates[k]);
+    updates.amountCollectedFromCustomer = 0;
+  }
 
   // Server-confirmed save for Delivery users: only show success when backend confirms.
   if (isServerModeEnabled()) {
@@ -4412,7 +4449,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
             try {
               const debtEl = document.getElementById('delivery-complete-debt');
               const quotedEl = document.getElementById('delivery-complete-quoted');
-              if (debtEl) debtEl.textContent = `${fmtLyd(getReceiptCollectionTarget(latestData).amountLocal)}`;
+              if (debtEl) debtEl.textContent = `${fmtLyd(_deliveryDebtLocal(latestData))}`;
               if (quotedEl) quotedEl.textContent = `${fmtLyd((Number(latestData.quotedDeliveryFee ?? 0) || 0))}`;
             } catch (_) {}
             updateReceiptDeliveryCompletionComputed();
@@ -4505,6 +4542,9 @@ async function submitReceiptDeliveryCompletion(receiptId) {
       return;
     }
   } else {
+    // The server writes these itself (it reads the typed rows and refuses customerOutstandingUSD).
+    if (!paidBefore) Object.assign(updates, truth.rows && { payments: truth.rows, amountCollectedFromCustomer: effective },
+      { customerOutstandingUSD: debtLocal > 0 ? Math.round(debtCmp.remainingDue / debtLocal * getReceiptCollectionTarget(receipt).amountUSD * 100) / 100 : 0 });
     const saved = await updateRecord(state.receipts, receipt.id, updates);
     if (!saved) return;
     _clearDeliveryCompletionDraft(receipt.id);
@@ -6213,7 +6253,7 @@ function manageTopUps(adId) {
   if (!ad) return;
   // A top-up raises the ad's budget/end date (server enforces ads.edit), so it
   // must be gated by edit permission — not by ad STATE alone. Mirrors editAd.
-  if (!canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) {
+  if (!canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لتعديل الإعلانات' : 'You do not have permission to edit this ad', 'error');
     return;
   }
@@ -6255,7 +6295,7 @@ function manageRefund(adId) {
   if (!ad) return;
   // Refund mutates the ad's money exactly like editAd (server enforces ads.edit),
   // so gate it identically — mirrors editAd/stopAd/deleteAd's canActOnRecord guard.
-  if (!canActOnRecord('ads', 'edit', ad.creatorId)) {
+  if (!canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لاسترجاع الإعلانات' : 'You do not have permission to refund this ad', 'error');
     return;
   }
@@ -7152,14 +7192,17 @@ async function saveSplitPayments() {
   const _existing = state.receipts.find(r => r.id === receiptId);
   const _curSerial = String(_existing?.serialNumber || '').trim().toUpperCase();
   const _methods = payments.map(p => p.method).filter(Boolean);
+  // Renumber only for a changed method mix (or no number); bare digits stay only on a stored S-group receipt.
+  const _stored = (Array.isArray(_existing?.payments) && _existing.payments.length ? _existing.payments.map(p => p?.method) : [_existing?.paymentMethod]).filter(m => m && m !== 'Split Payment');
+  const _changed = String([...new Set(_methods)].sort()) !== String([...new Set(_stored)].sort());
   const _anyManual = _methods.some(m => !getAutoSerialPrefix(m));
   const _autoMethod = _anyManual ? null : _methods.find(m => getAutoSerialPrefix(m));
   const _serialUpdate = {};
   if (_autoMethod) {
     const _prefix = getAutoSerialPrefix(_autoMethod);
     const _inThisGroup = isAutoSerialNumber(_curSerial) && _curSerial.startsWith(_prefix);
-    const _legacyS = _prefix === 'S' && /^\d+$/.test(_curSerial);
-    if (!_inThisGroup && !_legacyS) {
+    const _legacyS = _prefix === 'S' && /^\d+$/.test(_curSerial) && _stored.some(m => getAutoSerialPrefix(m) === 'S') && _stored.every(getAutoSerialPrefix);
+    if ((_changed || !_curSerial) && !_inThisGroup && !_legacyS) {
       const _next = getNextAutoSerialNumber(_autoMethod);
       if (_next) { _serialUpdate.serialNumber = _next; _serialUpdate.finalReceiptNo = _next; }
     }
@@ -7473,7 +7516,7 @@ async function saveTopUps() {
   if (!ad) return;
   // Defense-in-depth: a view-only role never saves a top-up via a restored modal / direct call (silent
   // close; manageTopUps already shows Access Denied).
-  if (!canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) { closeModal(); return; }
+  if (!canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) { closeModal(); return; }
   // Defense-in-depth: never charge/extend a terminal or refunded ad (manageTopUps blocks opening it).
   if (!_isAdToppable(ad)) { closeModal(); return; }
   const isArTU = state.language === 'ar';
@@ -7653,7 +7696,7 @@ async function saveRefund() {
   const adId = state.modalData.id;
   const ad = state.ads.find(a => a.id === adId) || state.modalData;
   // Defense-in-depth: a view-only role never saves a refund via a restored modal / direct call (as editAd).
-  if (!canActOnRecord('ads', 'edit', ad?.creatorId)) {
+  if (!canActOnRecord('ads', 'edit', ad?.createdBy || ad?.creatorId)) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لاسترجاع الإعلانات' : 'You do not have permission to refund this ad', 'error');
     return;
   }

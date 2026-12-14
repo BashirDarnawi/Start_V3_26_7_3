@@ -2086,7 +2086,9 @@ def _execute_rule_actions(
     temporary Meta condition (pause, outage), so the scheduler may try again
     instead of the comment being lost, even when another action went out (r8
     #8: a retry sends only what is missing, never an action saved on the row;
-    a timed-out send may have landed, so it never counts as temporary). Each
+    a timed-out send may have landed, so it never counts as temporary and is
+    never resent, but beside a temporary failure it no longer closes the row:
+    bug hunt r5; timeouts alone are not retryable). Each
     action is marked in flight on the row as its own request leaves, after the
     page lane's wait (R2; _mark_in_flight: a failed mark raises, that action
     is not sent). The tuple also
@@ -2221,7 +2223,10 @@ def _execute_rule_actions(
                 temporary += 1 if (error.retryable and error.code != "timeout") else 0  # a timed-out send may have landed: never resend blindly
     _page_health_after_meta(page, page_reasons[0] if page_reasons else "", succeeded=bool(actions),
                             failed_at=auth_failed[0] if auth_failed else None)
-    retryable = failures > 0 and temporary == failures  # r8 #8: also when another action went out
+    # r8 #8: also when another action went out. Bug hunt r5: also when another action timed out; that one
+    # goes into skipActions (_timed_out_patch) and is never resent (_rule_for_resend), so closing the row
+    # only lost the action Meta refused for a temporary reason. Timeouts alone still close the row.
+    retryable = temporary > 0 and temporary + len(timed_out) == failures
     return _ReplyOutcome.of(actions, errors, retryable, auth_codes, auth_failed[0] if auth_failed else None, timed_out,
                             skipped, sent_at)
 
@@ -2608,10 +2613,10 @@ def process_comment(
         patch.update(kept)
         patch["attempts"] = 1
     elif retryable:
-        # Every failure was temporary: keep the claim and let the scheduler try
-        # again instead of losing the comment for good. What went out already
-        # is on the row and never resent (r8 #8: a private reply that hit a
-        # temporary error is still owed when the like or public reply landed).
+        # Every failure was temporary (or timed out: in skipActions, never resent): keep
+        # the claim and let the scheduler try again instead of losing the comment for good.
+        # What went out already is on the row and never resent (r8 #8: a private reply that
+        # hit a temporary error is still owed when the like or public reply landed).
         patch["retryAfter"] = _retry_after_iso(1)
         patch["attempts"] = 1
     try:
@@ -3798,8 +3803,12 @@ def create_social_studio_router(
         _editable(entity)
         _live = any(isinstance(r, dict) and r.get("metaPostId") for r in (entity["data"].get("results") or []))
         _body = body or {}
+        try:  # bug hunt r5: the caption as _clean_post saves it (edges trimmed, '<' and '>' removed), not as typed
+            _caption = _text_field(ctx, _body.get("caption"), "caption", MAX_CAPTION_CHARS, plain_text=True)
+        except HTTPException:
+            _caption = None  # _clean_post refuses it below (400): a change, so a live post still answers 409 first
         # A media value that is not a list is left to _clean_post's 400 (list(5) would be a 500 here).
-        _changed = ("caption" in _body and str(_body.get("caption") or "") != str(entity["data"].get("caption") or "")) or (
+        _changed = ("caption" in _body and _caption != str(entity["data"].get("caption") or "")) or (
             "media" in _body and isinstance(_body.get("media") or [], list)
             and list(_body.get("media") or []) != list(entity["data"].get("media") or []))
         if _live and _changed:  # the composer always sends caption/media; only a real change diverges the live post

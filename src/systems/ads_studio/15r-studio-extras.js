@@ -468,7 +468,8 @@ function renderStudioTikTokNote(request) {
 
 function renderStudioTikTokRequest(request, service) {
   const ago = studioExtrasAgo(request.stateAt || request.lastMessageAt || request.updatedAt || request.createdAt);
-  const fresh = request.id === _studioTikTok.sentId;
+  // The request sent here is highlighted only while it still waits for the team (as the card's "received" line).
+  const fresh = request.id === _studioTikTok.sentId && request.state === 'open';
   return `
               <li class="studio-help-row studio-tiktok-item${fresh ? ' is-fresh' : ''}" data-testid="studio-tiktok-item-${studioEsc(request.id)}" data-state="${studioEsc(request.state)}">
                 <span class="studio-help-row-head"><span class="studio-help-number">${studioEsc(request.number)}</span>${renderStudioTikTokHandle(request)}${renderStudioTikTokState(request)}</span>
@@ -540,7 +541,9 @@ function renderStudioTikTokSection() {
   // A Refresh, re-read or "Show older" that failed while a list is held: say so, the rows may be out of date.
   const stale = slot.loadedAt && slot.error && !slot.loading
     ? `<p class="studio-help-note" role="status" data-testid="studio-tiktok-stale">${studioEsc(adsStudioText('The list could not be refreshed; it shows what we know.', 'تعذّر تحديث القائمة؛ تعرض ما نعرفه.'))}</p>` : '';
-  const sent = slot.sentId && slot.items.some(item => item.id === slot.sentId)
+  // "We received your request… within one business day" only while that request still waits for the team (state
+  // open, PLAN.md J9): never beside its own In progress, Done, Not possible or Cancelled badge.
+  const sent = slot.sentId && slot.items.some(item => item.id === slot.sentId && item.state === 'open')
     ? `<p class="studio-tiktok-sent" role="status" data-testid="studio-tiktok-sent">${studioExtrasIcon('circle-check', 'studio-help-status-icon')}<span>${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.sent))}</span></p>` : '';
   return `
         <div class="studio-help studio-tiktok" data-testid="studio-tiktok" data-open="${open ? '1' : '0'}">

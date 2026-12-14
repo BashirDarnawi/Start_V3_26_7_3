@@ -38,7 +38,9 @@ function analyticsEscape(value) {
 }
 
 function analyticsDateValue(value) {
-  const day = /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')) ? `${value}T00:00:00` : value;  // local midnight, like the lots
+  // A stored day (YYYY-MM-DD, or the ad form's same day at T00:00:00.000Z) is local midnight, like the lots and Home.
+  const plain = /^(\d{4}-\d{2}-\d{2})(T00:00:00(\.000)?Z)?$/.exec(String(value || ''));
+  const day = plain ? `${plain[1]}T00:00:00` : value;
   const time = new Date(day || 0).getTime();
   return Number.isFinite(time) && time > 0 ? time : 0;
 }
@@ -458,7 +460,9 @@ function openAnalyticsBreakdown(metric, granularity = 'day') {
   root.id = 'analytics-breakdown-dialog';
   root.style.position = 'fixed';
   root.style.inset = '0';
-  root.style.zIndex = '10000';
+  // Under the toasts (100) and the question box (150), so a message or a question shown over this
+  // dialog is seen (at 10000 they were drawn behind it). The dollar ledger (99) stays above it.
+  root.style.zIndex = '98';
   document.body.appendChild(root);
   document.body.classList.add('overflow-hidden');
   renderAnalyticsBreakdownDialog();
@@ -563,7 +567,9 @@ function openDollarPurchaseManager() {
   root.id = 'dollar-purchase-dialog';
   root.style.position = 'fixed';
   root.style.inset = '0';
-  root.style.zIndex = '10001';
+  // Above the breakdown (98), under the toasts (100) and the Delete question (150): at 10001 the
+  // question opened behind this ledger, so Delete looked dead and every message was hidden.
+  root.style.zIndex = '99';
   document.body.appendChild(root);
   document.body.classList.add('overflow-hidden');
   renderDollarPurchaseDialog();

@@ -75,13 +75,17 @@ def wanted_scopes() -> tuple[str, ...]:
 class ConnectError(Exception):
     """A refusal with a stable code and a fixed English text (never Meta's own words)."""
 
-    def __init__(self, code: str, message: str, *, status: int = 400, meta_code: str = "", missing: tuple[str, ...] = ()):
+    def __init__(
+        self, code: str, message: str, *, status: int = 400, meta_code: str = "", missing: tuple[str, ...] = (),
+        retryable: bool = False,
+    ):
         super().__init__(code)
         self.code = code
         self.message = message
         self.status = status
         self.meta_code = meta_code
         self.missing = tuple(missing)
+        self.retryable = bool(retryable)  # Meta answered "wait and try again" (_meta_retryable), not a refusal
 
 
 def _refusal(error: ConnectError) -> JSONResponse:
@@ -157,6 +161,23 @@ def _meta_code(payload: Any, status: int) -> str:
     return re.sub(r"\D", "", str(error.get("code") or status))[:10]
 
 
+# Meta's "wait and try again" codes, as meta_ads.MetaAdsClient._safe_error reads them: its limits (4/17/32/613,
+# the 80xxx family) and its passing faults (1 unknown error, 2 service unavailable).
+_META_RETRY_CODES = frozenset({
+    "1", "2", "4", "17", "32", "613",
+    "80000", "80001", "80002", "80003", "80004", "80005", "80006", "80008", "80009", "80014",
+})
+
+
+def _meta_retryable(payload: Any, status: int, code: str) -> bool:
+    """A failed answer that is not a lasting refusal: a limit or a passing fault (HTTP 429 or 5xx, a code above,
+    Meta's own is_transient), or no Meta error object at all (an HTML page; a 200 then reads as code 200)."""
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return True
+    return status == 429 or status >= 500 or code in _META_RETRY_CODES or error.get("is_transient") is True
+
+
 def _graph(
     method: str,
     path: str,
@@ -197,7 +218,8 @@ def _graph(
         payload = None
     if not isinstance(payload, dict) or "error" in payload or not 200 <= status < 300:
         code = _meta_code(payload, status)
-        raise ConnectError(fail_code, f"{fail_text} (code {code}).", status=502, meta_code=code)
+        raise ConnectError(fail_code, f"{fail_text} (code {code}).", status=502, meta_code=code,
+                           retryable=_meta_retryable(payload, status, code))
     return payload
 
 
@@ -272,13 +294,28 @@ def _require_scopes(scope: list[str], missing: list[str]) -> None:
 
 
 def system_user_candidates(user_token: str) -> list[dict[str, str]]:
+    """The system users of every business the admin granted.
+
+    A business whose system-user list Meta refuses (the admin is only an employee there, or the business
+    is restricted) is skipped, so it cannot block the others; the first refusal is raised only when no
+    business gave a candidate. When Meta could not be reached (no Meta code) or said "try again" (a limit or a
+    passing fault: ConnectError.retryable) Connect stops as before: a retry helps, and a list missing a business
+    that may hold the system user must not decide the one-candidate finish."""
     businesses = _paged("me/businesses", user_token, "id,name", BUSINESS_CAP)
     candidates: list[dict[str, str]] = []
+    refusal: ConnectError | None = None
     for business in businesses:
         business_id = str(business.get("id") or "")
         if not _META_ID_RE.fullmatch(business_id):
             continue
-        users = _paged(f"{business_id}/system_users", user_token, "id,name,role", SYSTEM_USER_CAP)
+        try:
+            users = _paged(f"{business_id}/system_users", user_token, "id,name,role", SYSTEM_USER_CAP)
+        except ConnectError as error:
+            if not error.meta_code or error.retryable:
+                raise
+            if refusal is None:
+                refusal = error
+            continue
         for user in users:
             user_id = str(user.get("id") or "")
             if not _META_ID_RE.fullmatch(user_id):
@@ -290,6 +327,8 @@ def system_user_candidates(user_token: str) -> list[dict[str, str]]:
                 "systemUserName": meta_ads._clean_text(user.get("name"), 120),
                 "role": meta_ads._clean_text(user.get("role"), 40),
             })
+    if not candidates and refusal is not None:
+        raise refusal
     return candidates
 
 
@@ -371,10 +410,14 @@ def _save_result(
 
 
 def _initial_selection(available: list[dict[str, str]]) -> list[str]:
-    """Keep the previous connection's ticks when possible, else the hosting allowlist, else none."""
+    """Keep the previous connection's ticks the new key can see, else the hosting allowlist, else none.
+
+    An empty stored list is kept too: it is the admin's "NO account, never all" (meta_connection), so a
+    Reconnect must not turn it back into the hosting allowlist. The allowlist seeds only a first Connect
+    (no record) or a record that never had a selection (missing means unknown, not empty)."""
     ids = {row["id"] for row in available}
     previous = mc.load_record(mc.CONNECTION_ID).get("selectedAccountIds")
-    if isinstance(previous, list) and previous:
+    if isinstance(previous, list):
         return [str(v) for v in previous if str(v) in ids]
     picked: list[str] = []
     for value in (os.getenv("ALBAYAN_META_AD_ACCOUNT_IDS") or "").split(","):

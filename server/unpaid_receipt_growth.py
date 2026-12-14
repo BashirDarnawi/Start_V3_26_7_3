@@ -662,6 +662,12 @@ def reconcile_unpaid_receipt_debt(
         )
 
     prepared: list[tuple[str, Any, dict[str, Any], Any]] = []
+    # Moving an ad to another customer releases the receipt the server grew
+    # for it under the PREVIOUS customer. Checking that release against the
+    # new customer refused the move (400) only when the old receipt had ever
+    # been grown. Growth still needs the new customer's receipt, and the new
+    # receipt is checked again when the ad is derived.
+    previous_customer_id = str((existing_ad or {}).get("customerId") or "")
     for receipt_id, row, receipt, current_minor, target_minor in plans:
         if current_minor == target_minor:
             continue
@@ -673,7 +679,12 @@ def reconcile_unpaid_receipt_debt(
             record_creator_id=str(receipt_creator or ""),
         ):
             raise HTTPException(status_code=403, detail="Forbidden")
-        if str(receipt.get("customerId") or "") != customer_id:
+        receipt_customer_id = str(receipt.get("customerId") or "")
+        if receipt_customer_id != customer_id and not (
+            target_minor < current_minor
+            and previous_customer_id
+            and receipt_customer_id == previous_customer_id
+        ):
             raise HTTPException(
                 status_code=400,
                 detail="The unpaid receipt must belong to the ad customer",

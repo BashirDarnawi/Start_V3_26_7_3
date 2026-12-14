@@ -245,8 +245,11 @@ function studioBuilderLocationLabel(key, language) {
   return (language || (adsStudioIsAr() ? 'ar' : 'en')) === 'ar' ? hit.ar : hit.en;
 }
 
+// The places on screen: the chips' names, else the free-text places as written (a request saved by the
+// classic wizard whose places are not all chips: they stay until a chip is chosen).
 function studioBuilderPlacesText(draft) {
-  return studioBuilderLocationKeys(draft).map(key => studioBuilderLocationLabel(key)).join(adsStudioIsAr() ? '، ' : ', ');
+  const keys = studioBuilderShownKeys(draft);
+  return (keys.length ? keys.map(key => studioBuilderLocationLabel(key)) : studioBuilderTypedPlaces(draft)).join(adsStudioIsAr() ? '، ' : ', ');
 }
 
 function studioBuilderCleanOptions(reply) {
@@ -651,6 +654,37 @@ function studioBuilderLocationKeys(draft) {
   return unique.includes(STUDIO_BUILDER_LIBYA) && unique.length > 1 ? unique.filter(key => key !== STUDIO_BUILDER_LIBYA) : unique;
 }
 
+// The free-text places (all the classic wizard writes: its "Cities or countries" box has no chips, so a
+// request saved there has `locations` such as ['Libya'] and no locationKeys). An old entry may still hold
+// several, split here as that box splits them.
+function studioBuilderTypedPlaces(draft) {
+  return (Array.isArray(draft.locations) ? draft.locations : [])
+    .flatMap(item => String(item === null || item === undefined ? '' : item).split(/[,\n،]/))
+    .map(item => item.replace(/[\u0000-\u001f\u007f]/g, ' ').trim()).filter(Boolean);
+}
+
+// The chip a free-text place names: its key, English or Arabic name in any case or spacing (as the
+// server's libya_location_key reads them, less its other spellings such as 'Misurata', which ad-options
+// does not send: such a place is shown as written); '' when it is none of the chips.
+function studioBuilderPlaceKey(place) {
+  const plain = value => String(value || '').toLowerCase().replace(/[\s\-.'’_]+/g, '_').replace(/^_+|_+$/g, '');
+  const wanted = plain(place);
+  const hit = wanted ? studioBuilderLocationList().find(item => [item.key, item.en, item.ar].some(name => plain(name) === wanted)) : null;
+  return hit ? hit.key : '';
+}
+
+// The chips drawn pressed, counted by the places check and toggled from: the draft's own, else the ones
+// its free-text places name when every one of them is a chip. Nothing is guessed: places that are not all
+// chips (or the whole country with a city, or more than the 25 chips a request may hold) press none and are
+// shown as written. These keys are never sent; the payload sends places only once a chip is chosen
+// (studioBuilderPayload).
+function studioBuilderShownKeys(draft) {
+  const own = studioBuilderLocationKeys(draft);
+  if (own.length) return own;
+  const keys = Array.from(new Set(studioBuilderTypedPlaces(draft).map(studioBuilderPlaceKey)));
+  return keys.length && keys.length <= 25 && !keys.includes('') && !(keys.includes(STUDIO_BUILDER_LIBYA) && keys.length > 1) ? keys : [];
+}
+
 function studioBuilderPhotos(draft) {
   return (Array.isArray(draft.creativeImages) ? draft.creativeImages : []).filter(isSafeAdsStudioCreativeSource).slice(0, 3);
 }
@@ -689,7 +723,7 @@ function studioBuilderPayload(d, session) {
   const destination = studioBuilderDestination(d.destination);
   if (destination !== null) out.destination = destination || (boost === 'boost_post' && ref ? ref : '');
   // Places: the chips' keys, and their English names for the staff (an older request that has only
-  // free-text places keeps them until a chip is chosen).
+  // free-text places keeps them until a chip is chosen; the chips they name are drawn, never sent).
   const keys = studioBuilderLocationKeys(d);
   if (keys.length) {
     out.locationKeys = keys;
@@ -1034,7 +1068,8 @@ function studioBuilderStepProblems(session, key) {
     if (destination === null) out.destination = studioBuilderT('Use a link that starts with https:// or a phone number such as 091 234 5678.', 'استخدم رابطاً يبدأ بـ https:// أو رقم هاتف مثل 091 234 5678.');
     else if (!destination) out.destination = studioBuilderT('Add where people should go: a link or a phone number.', 'أضف وجهة الناس: رابطاً أو رقم هاتف.');
   }
-  if ((key === 'audience' || (key === 'budget' && session.kind === 'boost')) && !studioBuilderLocationKeys(d).length) {
+  // Stored free-text places count (the server's submit accepts `locations` alone).
+  if ((key === 'audience' || (key === 'budget' && session.kind === 'boost')) && !studioBuilderShownKeys(d).length && !studioBuilderTypedPlaces(d).length) {
     out.locations = studioBuilderT('Choose at least one place.', 'اختر مكاناً واحداً على الأقل.');
   }
   if (key === 'audience') {
@@ -1274,7 +1309,7 @@ function studioBuilderToggleLocation(index) {
   const item = studioBuilderLocationList()[Number(index)];
   if (!session || !item) return;
   const d = session.draft;
-  let keys = studioBuilderLocationKeys(d);
+  let keys = studioBuilderShownKeys(d);  // a classic request's places that are chips are kept: a tap adds or removes one
   if (item.key === STUDIO_BUILDER_LIBYA) keys = [STUDIO_BUILDER_LIBYA];
   else {
     keys = keys.filter(key => key !== STUDIO_BUILDER_LIBYA);
@@ -1965,16 +2000,19 @@ function studioBuilderContentStep(session) {
 // ---- audience (full 4; the places also on the quick boost's budget step)
 
 function studioBuilderLocationChips(session) {
-  const keys = studioBuilderLocationKeys(session.draft);
+  const keys = studioBuilderShownKeys(session.draft);
   const options = _studioBuilder.options;
   studioBuilderLoadOptions();
   const chips = studioBuilderLocationList().map((item, index) => studioBuilderChip(
     adsStudioIsAr() ? item.ar : item.en, keys.includes(item.key), `studioBuilderToggleLocation(${index})`, `studio-builder-place-${item.key}`, item.key === STUDIO_BUILDER_LIBYA ? 'map' : ''
   )).join('');
+  // Saved places that press no chip are named, so the customer sees what a tap would replace.
+  const typed = keys.length ? '' : studioBuilderTypedPlaces(session.draft).join(adsStudioIsAr() ? '، ' : ', ');
+  const saved = typed ? studioBuilderNote(studioEsc(studioBuilderT(`Saved places: ${typed}. Choosing a place here replaces them.`, `الأماكن المحفوظة: ${typed}. اختيار مكان هنا يستبدلها.`)), '', 'map-pin') : '';
   const more = options.state === 'failed'
     ? studioBuilderNote(studioEsc(studioBuilderT('The list of cities could not be loaded.', 'تعذّر تحميل قائمة المدن.')), 'warn', 'triangle-alert')
     : (options.state !== 'done' ? studioBuilderNote(studioEsc(studioBuilderT('Loading the cities…', 'نحمّل المدن…')), '', 'loader') : '');
-  return `<div class="studio-b-chips" role="group" aria-label="${studioEsc(studioBuilderT('Places', 'الأماكن'))}">${chips}</div>${more}`;
+  return `<div class="studio-b-chips" role="group" aria-label="${studioEsc(studioBuilderT('Places', 'الأماكن'))}">${chips}</div>${saved}${more}`;
 }
 
 function studioBuilderAudienceStep(session) {

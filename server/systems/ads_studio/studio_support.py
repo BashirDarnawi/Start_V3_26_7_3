@@ -1400,7 +1400,8 @@ def _limit(raw: Any) -> int:
     if raw is None or raw == "":
         return PAGE_DEFAULT
     value = str(raw).strip()
-    if not (value.isascii() and value.isdigit()) or not 1 <= int(value) <= PAGE_MAX:
+    # The length first: int() refuses more than 4300 digits (a ValueError, a 500 instead of this 400).
+    if not (value.isascii() and value.isdigit() and len(value) <= len(str(PAGE_MAX))) or not 1 <= int(value) <= PAGE_MAX:
         studio_error(400, "INVALID_VALUE", f"limit must be a whole number from 1 to {PAGE_MAX}")
     return int(value)
 

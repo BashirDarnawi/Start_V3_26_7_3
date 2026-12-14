@@ -539,18 +539,19 @@ function chargeWalletInstructions(created) {
   const template = entry && entry.instructions ? String(isAr ? entry.instructions.ar : entry.instructions.en) : '';
   const lyd = d.amountMinorLYD ? fmt2(d.amountMinorLYD / 100) : '';
   const usd = String(d.currency || 'USD') === 'USD' ? fmt2(Number(d.amountMinor || 0) / 100) : '';
+  const once = d.maybePaid ? ' ' + hubText(`If you already paid ${d.reference}, do not pay it again.`, `إن كنت دفعت ${d.reference} بالفعل فلا تدفعه مرة أخرى.`) : '';
   // A figure this request does not carry used to read "Pay — LYD": the plain sentence instead (the amount is on the card).
   if (!template || (!lyd && template.includes('{amountLYD}')) || (!usd && template.includes('{amountUSD}'))) {
     return hubText(
       `Pay with reference ${d.reference || ''} — the wallet fills up as soon as the payment is confirmed.`,
       `ادفع بذكر الرمز ${d.reference || ''} — تتعبأ المحفظة فور تأكيد الدفع.`
-    );
+    ) + once;
   }
   return template
     .split('{reference}').join(String(d.reference || ''))
     .split('{amountLYD}').join(lyd)
     .split('{amountUSD}').join(usd)
-    .split('{rate}').join(String(d.lydRate || ''));
+    .split('{rate}').join(String(d.lydRate || '')) + once;
 }
 
 async function chargeWalletCreateRequest() {
@@ -569,8 +570,11 @@ async function chargeWalletCreateRequest() {
   render();
   try {
     const method = _chargeWallet.method;  // this press's method (the picker stays live while it is sent)
+    const kept = _chargeWalletIdem.key;
     const idem = chargeWalletIdemKey(amountMinor, currency, _chargeWallet.method);
     let created = await apiWalletPaymentRequestCreate(amountMinor, _chargeWallet.method, idem, currency);
+    // A resent key's waiting request may be the lost one, seen and paid on an Ads Studio wallet: pay it only once.
+    const maybePaid = idem === kept && created?.data?.status === 'pending';
     if (['canceled', 'confirmed'].includes(created?.data?.status)) {
       // The kept key replayed the request of a lost answer, since cancelled or confirmed: never "created"
       // again. The key is spent; a new key makes the new request (once: it finds no older request).
@@ -579,6 +583,7 @@ async function chargeWalletCreateRequest() {
     }
     _chargeWalletIdem = { fingerprint: '', key: '' };
     _chargeWallet.created = created && created.data ? created.data : created;
+    if (maybePaid) _chargeWallet.created.maybePaid = true;
     showNotification(hubText('Request created', 'تم إنشاء الطلب'), chargeWalletInstructions(_chargeWallet.created), 'success');
   } catch (e) {
     // A 422's detail is a list (String() gave "[object Object]"): apiJson already made it readable in e.message.

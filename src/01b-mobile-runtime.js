@@ -86,7 +86,8 @@ function setMobileColdStartBlocked(blocked) {
 }
 
 function showMobileConnectivityNotice({ serverReachable = _mobileServerReachable } = {}) {
-  if (!connectivityUiEnabled() || !mobileRuntimeNeedsServer()) {
+  // Local mode works offline: no banner (init draws it once server mode is known).
+  if (!connectivityUiEnabled() || !mobileRuntimeNeedsServer() || !state.serverMode) {
     removeMobileConnectivityNotice();
     return;
   }
@@ -130,7 +131,7 @@ function showMobileConnectivityNotice({ serverReachable = _mobileServerReachable
 }
 
 async function retryMobileConnection() {
-  if (!mobileRuntimeNeedsServer()) {
+  if (!mobileRuntimeNeedsServer() || (!state.serverMode && state.currentUser)) {
     removeMobileConnectivityNotice();
     return true;
   }

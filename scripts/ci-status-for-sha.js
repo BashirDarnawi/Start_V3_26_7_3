@@ -62,6 +62,8 @@ const IGNORED = [
 
 const CI_WORKFLOW_FILE = 'ci.yml';
 const COUNTED_EVENTS = new Set(['push']);
+// Job conclusions a run's cancel leaves on the jobs it cut short (not a test result).
+const CUT_SHORT = new Set(['cancelled', 'skipped']);
 
 function jobsFor(req, jobs) {
   return jobs.filter(job => (req.prefix ? job.name.startsWith(req.name) : job.name === req.name));
@@ -114,9 +116,14 @@ function evaluate(runs, jobsByRunId, repo) {
       // A newer push to the branch cancels the run (ci.yml: cancel-in-progress), often while only the
       // slow phone-app builds are still going. Those builds never gate a server release, so a run
       // whose required jobs all succeeded before the cancel proved the commit, the same as a run whose
-      // iOS job failed. Anything less (a required job cut short, no jobs) stays "cancelled".
-      const judged = judgeRun(jobsByRunId[run.id] || [], 'completed');
+      // iOS job failed. A required job that really failed before the cancel (failure, timed out) is
+      // as red as in a run that finished, so it is final below. Anything else (a required job cut
+      // short, no jobs) stays "cancelled".
+      const jobs = jobsByRunId[run.id] || [];
+      const judged = judgeRun(jobs, 'completed');
       if (judged.state === 'passed') return { ...judged, runId: run.id, url: run.html_url };
+      const red = judgeRun(jobs.filter(job => !CUT_SHORT.has(job.conclusion)), 'completed');
+      if (red.state === 'failed') return { ...red, runId: run.id, url: run.html_url };
       return { state: 'cancelled', reason: `the CI run for this commit was ${run.conclusion}`, runId: run.id, url: run.html_url };
     }
     const verdict = judgeRun(jobsByRunId[run.id] || [], run.status);
@@ -167,7 +174,14 @@ function findToken() {
   // then the login git itself uses to push (read-only use, same account).
   const gh = spawnSync('gh', ['auth', 'token'], { encoding: 'utf8', shell: false });
   if (gh.status === 0 && (gh.stdout || '').trim()) return gh.stdout.trim();
-  const fill = spawnSync('git', ['credential', 'fill'], { input: 'protocol=https\nhost=github.com\n\n', encoding: 'utf8', shell: false });
+  // A silent lookup, never a prompt: with no stored login git would ask "Username for
+  // 'https://github.com':" on the terminal itself (piped input does not stop it), or open an askpass
+  // or Git Credential Manager sign-in window, and the release would wait there unexplained. Failing
+  // instead leaves the token empty and the check asks GitHub unauthenticated.
+  const fill = spawnSync('git', ['credential', 'fill'], {
+    input: 'protocol=https\nhost=github.com\n\n', encoding: 'utf8', shell: false,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '', GCM_INTERACTIVE: 'never' },
+  });
   const match = fill.status === 0 ? (fill.stdout || '').match(/^password=(.+)$/m) : null;
   return match ? match[1].trim() : '';
 }

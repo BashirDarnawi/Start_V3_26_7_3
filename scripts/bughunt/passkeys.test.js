@@ -8,6 +8,8 @@
 // Run: node scripts/bughunt/passkeys.test.js
 'use strict';
 const nodeCrypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const loadBrowserSource = require('../helpers/load-browser-source.js');
 
 let failed = 0;
@@ -29,6 +31,10 @@ const hex = bytes => Buffer.from(bytes).toString('hex');
 function fixture() {
   const f = loadBrowserSource();
   const { sandbox } = f;
+  // Adding and removing a passkey ship in admin-tools.js (src/04b-passkey-setup.js): run them on top, and the
+  // startup stubs (removePasskey, passkeyRegisterCurrentUser) find them without a download.
+  f.run(fs.readFileSync(path.join(__dirname, '..', '..', 'src', '04b-passkey-setup.js'), 'utf8'));
+  sandbox.ensureAdminToolsLoaded = async () => {};
   const wc = nodeCrypto.webcrypto;
   const cryptoShim = { getRandomValues: v => wc.getRandomValues(v), subtle: wc.subtle, randomUUID: () => wc.randomUUID() };
   Object.assign(sandbox, { crypto: cryptoShim, TextEncoder, TextDecoder,

@@ -29,7 +29,8 @@ Where the items come from:
   wallet_payments.wallet_ledger_rows) and ad_ended from the owner's adCampaignResults rows
   (``deliveryEndedAt``, written by the Meta sync, studio_results_sync.py; the item's time is
   ``deliveryEndedNoticedAt``, when that sync saw the end, so it is never older than a seen marker set
-  before the sync ran).
+  before the sync ran; an end the sync noticed only after the request was settled (Stopped, or a
+  ``settleBasis``; its ``stoppedAt``) makes no item, because the settled item already said what came back).
 
 A row never holds free text: its kind, the related type and id, and a few plain values (amounts in
 minor units, a review reason code, the studio code, a ticket number). The titles and bodies are built
@@ -52,7 +53,7 @@ from ...wallet_payments import WALLET_PAYMENT_COLLECTION, wallet_ledger_rows
 from .ad_campaign_actions import REVIEW_REASON_LABELS
 from .studio_diagnostics import parse_time
 from .studio_errors import studio_error
-from .studio_results import RESULTS_TYPE, normalize_results, results_id
+from .studio_results import RESULTS_TYPE, load_owner_requests, normalize_results, results_id
 from .studio_types import STUDIO_ACTIVITY_TYPE, STUDIO_PROFILES_TYPE, created_by_or_none, derived_id
 
 ACTIVITY_TYPE = STUDIO_ACTIVITY_TYPE
@@ -330,13 +331,28 @@ def _payment_items(conn: Any, owner_id: str) -> list[dict[str, Any]]:
     return items
 
 
+def _settled_at(conn: Any, owner_id: str) -> dict[str, datetime]:
+    """{request id: when it was settled} of the owner's settled requests (Stopped, or a settleBasis; the staff
+    stop that settles writes stoppedAt). A request with no readable stoppedAt is left out: unknown, not settled."""
+    out: dict[str, datetime] = {}
+    for request in load_owner_requests(conn, owner_id, include_archived=True):
+        closed = str(request.get("status") or "") == "Stopped" or bool(str(request.get("settleBasis") or "").strip())
+        moment = parse_time(request.get("stoppedAt")) if closed else None
+        if moment is not None:
+            out[request["id"]] = moment
+    return out
+
+
 def _ended_items(conn: Any, owner_id: str) -> list[dict[str, Any]]:
-    """ad_ended: the owner's results rows whose delivery ended (the Meta sync's deliveryEndedAt)."""
+    """ad_ended: the owner's results rows whose delivery ended (the Meta sync's deliveryEndedAt). An end the
+    sync noticed only after the request was settled makes no item: the settled item already said what came
+    back, and this one would promise a return that never comes (an ad paused in Meta after its settle, or a
+    settled request's row that an older sync ended on Meta's zero time, read again)."""
     rows = conn.execute(
         text("SELECT id, data_json FROM entities WHERE type = :type AND deleted = false AND created_by = :uid"),
         {"type": RESULTS_TYPE, "uid": owner_id},
     ).mappings().all()
-    items = []
+    ended_rows = []
     for row in rows:
         data = normalize_results(json_loads(row["data_json"]))
         campaign_id = data["campaignId"]
@@ -346,10 +362,14 @@ def _ended_items(conn: Any, owner_id: str) -> list[dict[str, Any]]:
         # The item's time is when the sync noticed the end (deliveryEndedAt can be Meta's earlier end
         # time, older than a seen marker set meanwhile); the id keeps the end time, so it stays stable.
         noticed = parse_time(data.get("deliveryEndedNoticedAt"))
-        moment = max(ended, noticed) if noticed is not None else ended
-        items.append(_item(activity_id(owner_id, "ad_ended", campaign_id, _iso(ended)), _ms(moment), "ad_ended", "campaign",
-                           campaign_id, {}))
-    return items
+        ended_rows.append((campaign_id, ended, max(ended, noticed) if noticed is not None else ended))
+    settled = _settled_at(conn, owner_id) if ended_rows else {}
+    return [
+        _item(activity_id(owner_id, "ad_ended", campaign_id, _iso(ended)), _ms(moment), "ad_ended", "campaign",
+              campaign_id, {})
+        for campaign_id, ended, moment in ended_rows
+        if not (campaign_id in settled and moment > settled[campaign_id])
+    ]
 
 
 def derived_items(conn: Any, owner_id: str) -> list[dict[str, Any]]:

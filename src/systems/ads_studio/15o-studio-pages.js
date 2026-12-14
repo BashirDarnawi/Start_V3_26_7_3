@@ -960,14 +960,34 @@ function renderStudioPgChannels() {
           </details>`;
 }
 
+// The auto-reply master row says only what the settings read says (review loop r5 #89): it used to fall back
+// to "Auto-reply is on" (the switch on) while the settings were unknown, for an owner who had paused it. Now a
+// read on its way says so, a failed one says that with Try again, and the switch waits for the real state.
+function renderStudioPgMasterRow(settings) {
+  if (!settings.value) {
+    const failed = !!settings.error && !settings.loading;
+    const title = failed ? studioPgText('Could not check auto-reply', 'تعذّر التحقق من الرد التلقائي') : studioPgText('Checking auto-reply…', 'نتحقق من الرد التلقائي…');
+    const note = failed ? `<span class="studio-pg-note">${studioEsc(settings.error.text || studioPgText('This could not be loaded.', 'تعذّر التحميل.'))}</span>` : '';
+    const retry = failed ? `<button type="button" class="studio-v2-action studio-pg-small" data-testid="studio-pg-master-retry" onclick="studioPgRetry()">${studioEsc(studioPgText('Try again', 'أعد المحاولة'))}</button>` : '';
+    return `
+            <div class="studio-pg-master" data-testid="studio-pg-master-row"${failed ? '' : ' aria-busy="true"'}>
+              <span class="studio-pg-master-text"><span class="studio-pg-master-title">${studioEsc(title)}</span>${note}</span>${retry}
+            </div>`;
+  }
+  const master = settings.value.masterEnabled;
+  return `
+            <div class="studio-pg-master" data-testid="studio-pg-master-row">
+              <span class="studio-pg-master-text"><span class="studio-pg-master-title">${studioEsc(master ? studioPgText('Auto-reply is on', 'الرد التلقائي مفعّل') : studioPgText('Auto-reply is paused', 'الرد التلقائي متوقف'))}</span><span class="studio-pg-note">${studioEsc(master ? studioPgText('Your rules run on every new comment.', 'تعمل قواعدك على كل تعليق جديد.') : studioPgText('No reply is sent while it is paused.', 'لا يُرسل أي رد أثناء الإيقاف.'))}</span></span>
+              ${studioPgSwitch(master, 'studioPgMaster()', studioPgText('Auto-reply master switch', 'مفتاح الرد التلقائي'), 'studio-pg-master', _studioPg.busy.has('master'))}
+            </div>`;
+}
+
 function renderStudioPgRules() {
   const slot = studioPgSlot('rules');
   const settings = studioPgSlot('settings');
   studioPgWant('rules');
   studioPgWant('settings');
   studioPgWant('pages');
-  const master = settings.value ? settings.value.masterEnabled : true;
-  const masterBusy = _studioPg.busy.has('master') || !settings.value;
   let list = '';
   if (!slot.loadedAt && slot.error) list = renderStudioPgProblem(slot.error, 'studioPgRetry()');
   else if (!slot.loadedAt) list = renderStudioPgLoading(studioPgText('Reading your rules…', 'نقرأ قواعدك…'), 'studio-pg-loading');
@@ -980,10 +1000,7 @@ function renderStudioPgRules() {
               <h2 id="studio-pg-rules-title" class="studio-pg-h2">${studioEsc(studioPgText('Reply rules', 'قواعد الرد'))}</h2>
               <button type="button" class="studio-v2-action is-primary studio-pg-small" data-testid="studio-pg-rule-new" onclick="studioPgGo('rules', 'new')">${studioPgIcon('plus')}<span>${studioEsc(studioPgText('New rule', 'قاعدة جديدة'))}</span></button>
             </div>
-            <div class="studio-pg-master" data-testid="studio-pg-master-row">
-              <span class="studio-pg-master-text"><span class="studio-pg-master-title">${studioEsc(master ? studioPgText('Auto-reply is on', 'الرد التلقائي مفعّل') : studioPgText('Auto-reply is paused', 'الرد التلقائي متوقف'))}</span><span class="studio-pg-note">${studioEsc(master ? studioPgText('Your rules run on every new comment.', 'تعمل قواعدك على كل تعليق جديد.') : studioPgText('No reply is sent while it is paused.', 'لا يُرسل أي رد أثناء الإيقاف.'))}</span></span>
-              ${studioPgSwitch(master, 'studioPgMaster()', studioPgText('Auto-reply master switch', 'مفتاح الرد التلقائي'), 'studio-pg-master', masterBusy)}
-            </div>
+            ${renderStudioPgMasterRow(settings)}
             ${noPages ? `<p class="studio-pg-note" data-testid="studio-pg-rules-nopages">${studioEsc(studioPgText('Rules need a linked page. Ask us to link one from the Pages section first.', 'تحتاج القواعد إلى صفحة مربوطة. اطلب ربط صفحة من قسم الصفحات أولاً.'))}</p>` : ''}
             ${list}
           </section>
@@ -1218,7 +1235,7 @@ function studioPgRuleSave() {
     }
     studioPgWrote('rules');  // before the re-read below, so that read's answer is used
     // Only this draft and its own editor (review loop r4 #37): the owner may have opened another rule
-    // (or another section) meanwhile; that draft and screen stay as they are.
+    // (or another section, or this rule again in a new draft) meanwhile; that draft and screen stay as they are.
     const here = studioPgEditorOnScreen(draft);
     draft.sending = false;
     if (_studioPg.editor === draft) _studioPg.editor = null;
@@ -1230,7 +1247,7 @@ function studioPgRuleSave() {
     if (generation !== _studioPg.generation) return null;
     draft.sending = false;
     draft.error = studioPgErrorText(error, 'action');
-    // The owner left the editor while the save was on its way: the refusal is not left unseen.
+    // The owner left the editor while the save was on its way (or reopened the rule in a new draft): the refusal is not left unseen.
     if (!studioPgEditorOnScreen(draft)) studioPgNotify(false, studioPgText('The rule was not saved', 'لم تُحفظ القاعدة'), draft.error);
     studioPgRedraw();
     return null;
@@ -1240,8 +1257,13 @@ function studioPgRuleSave() {
   });
 }
 
-// True while the editor of this draft is the screen on show (the v2 address, or the classic tab's own state).
-function studioPgEditorOnScreen(draft) {
+// True while the editor of this draft is the screen on show (the v2 address, or the classic tab's own state)
+// and still draws this draft (review loop r5 #88): the same rule opened again after another rule replaced
+// the draft on its way shows a new draft, built from the list, on the same address; an answer for this one
+// leaves that screen alone and says what it has to say. anyDraft: the editor of this draft's rule, whichever
+// draft it draws (a deleted rule's editor goes back to the list).
+function studioPgEditorOnScreen(draft, anyDraft = false) {
+  if (!anyDraft && _studioPg.editor !== draft) return false;
   if (typeof state === 'undefined' || !state || state.currentView !== 'ads-studio') return false;
   if (studioPgInV2()) {
     const route = typeof studioV2Route === 'function' && typeof studioV2ReadAddress === 'function' ? studioV2Route(studioV2ReadAddress(), 'customer') : null;
@@ -1280,7 +1302,7 @@ function studioPgDeleteConfirm() {
     const rules = studioPgSlot('rules');
     if (rules.value) rules.value.rules = rules.value.rules.filter(rule => rule.id !== id);
     studioPgWrote('rules');
-    const here = studioPgEditorOnScreen(draft);  // as a save (review loop r4 #37): only its own editor
+    const here = studioPgEditorOnScreen(draft, true);  // as a save (review loop r4 #37): only this rule's editor, whichever draft it draws (the rule is gone)
     if (_studioPg.editor === draft) _studioPg.editor = null;
     studioPgNotify(true, studioPgText('Rule deleted', 'حُذفت القاعدة'), '');
     studioPgWant('rules', true);
@@ -1290,7 +1312,7 @@ function studioPgDeleteConfirm() {
     if (generation !== _studioPg.generation) return null;
     draft.sending = false;
     draft.error = studioPgErrorText(error, 'action');
-    // As a save: the owner left the editor while the delete was on its way, so the refusal is not left unseen.
+    // As a save: the owner left the editor while the delete was on its way (or reopened the rule in a new draft), so the refusal is not left unseen.
     if (!studioPgEditorOnScreen(draft)) studioPgNotify(false, studioPgText('The rule was not deleted', 'لم تُحذف القاعدة'), draft.error);
     studioPgRedraw();
     return null;

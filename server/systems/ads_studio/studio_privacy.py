@@ -80,7 +80,7 @@ _ACTOR_SUFFIXES = ("By", "ById", "ByUserId")
 _ACTOR_KEYS = frozenset({"creatorId", "actorId", "authorUserId", "reviewerId", "staffId", "staffUserId"})
 _NAME_SUFFIX = "ByName"
 # Staff-only link details: a mistaken link could otherwise show a customer another client's campaign name.
-_STAFF_ONLY_KEYS = frozenset({"previousMetaName", "collisionRepairId", "restoreProblem", "removedManagerCopies", "keptManagerCopies"})
+_STAFF_ONLY_KEYS = frozenset({"previousMetaName", "previousMetaNameExact", "collisionRepairId", "restoreProblem", "removedManagerCopies", "keptManagerCopies"})
 _NOT_A_PERSON = frozenset({"system", TEAM_ID})
 
 # ------------------------------------------------------------------ P1-05 redaction

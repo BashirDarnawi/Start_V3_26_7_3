@@ -36,6 +36,7 @@ NOT_YET_MOVED = {
 PLATFORM_TYPES = {
     "walletTransactions", "walletPaymentRequests", "serviceSubscriptions", "appSettings", "users",
     "metaImportState", "metaProviderState", "metaPartnerState", "metaFundsState", "metaHealthState",
+    "officeAlerts", "officeAlertState",  # server/office_alerts.py (router-only)
 }
 # Platform modules a system may import. Adding a door is a reviewed, one-line change here.
 PLATFORM_DOORS = {

@@ -288,6 +288,16 @@ def normalize_results(data: Any) -> dict[str, Any]:
         out[field] = _int_or_none(raw.get(field))
     for field in _TIME_FIELDS:
         out[field] = _iso_or_none(raw.get(field))
+    # Meta's zero "no end date" time (1970) is no end (meta_ads._real_end_time: no Meta ad ended before 2010).
+    # A results sync before that rule (2026-11-16) stored it as a passed end and stamped the delivery end,
+    # the final read, the drift watch and the never-delivered mark from it: none of them is known. The
+    # sync's due check reads the stored fields raw, so such a row is still read again at once.
+    for field in ("adsetEndTime", "campaignStopTime"):
+        if out[field] and out[field] < "2010-01-01":
+            out[field] = None
+    if out["deliveryEndedAt"] and out["deliveryEndedAt"] < "2010-01-01":
+        out.update({"deliveryEndedAt": None, "deliveryEndedNoticedAt": None, "settleReadDueAt": None,
+                    "settleReadAt": None, "driftWatchUntil": None, "neverDelivered": False})
     for field, limit in _TEXT_FIELDS.items():
         out[field] = _text(raw.get(field), limit)
     insights = str(raw.get("insightsState") or "")

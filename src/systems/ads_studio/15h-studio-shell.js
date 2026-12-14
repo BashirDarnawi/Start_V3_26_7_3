@@ -88,10 +88,12 @@ const STUDIO_V2_CLASSIC_KEY = 'albayan.studio.v2.classic';  // sessionStorage (t
 // the studio's first draw of this session (Date.now(); the clock of studioV2RestoreOpeningAddress);
 // openedAt: the first v2 draw (the clock of the reapply). Both run from the studio's own moments,
 // never from the page's navigation start, so a slow sign-in keeps its deep link. classicFor: the user
-// id that chose the classic view in this page (the memory copy of STUDIO_V2_CLASSIC_KEY).
+// id that chose the classic view in this page (the memory copy of STUDIO_V2_CLASSIC_KEY). classicFrom:
+// {uid, route} the Team desk section "Classic view" walked back from (studioV2ChooseClassic), which
+// "New studio" opens again in this visit; null otherwise.
 const _studioV2 = {
   shown: '', waitFor: '', waitUntil: 0, waitTimer: null, docRendered: false, warned: false,
-  layout: null, repin: false, session: -1, fromApp: false, popping: false, opening: null, reapplied: false, enteredAt: 0, openedAt: 0, classicFor: ''
+  layout: null, repin: false, session: -1, fromApp: false, popping: false, opening: null, reapplied: false, enteredAt: 0, openedAt: 0, classicFor: '', classicFrom: null
 };
 const STUDIO_V2_OPENING_WINDOW_MS = 15000;
 const _studioV2Screens = new Map();  // tab -> draw(route): the body of that tab's screen root (studioV2RegisterScreen)
@@ -146,19 +148,28 @@ function studioV2ClassicChosen() {
 function studioV2ChooseClassic(classic) {
   const uid = studioMeUserId();
   const on = !!classic && !!uid;
+  const address = studioV2ReadAddress();
+  const desk = on && studioV2Frame() === 'staff';
   // From a v2-only screen above Home (Account): the classic Overview takes Home's own entry. Rewriting
   // this one left an unmarked entry above Home that "New studio" marked as a second Home (a dead Back).
-  const chain = on && !studioV2ClassicTabKnown(studioV2ReadAddress().tab) ? studioV2HistoryChain() : null;
+  // From a Team desk section (More): the classic review takes the Requests entry. The desk writes its addresses
+  // as ?tab=review, so the Requests entry under More drew the same classic review again (a dead Back).
+  const chain = on && (desk || !studioV2ClassicTabKnown(address.tab)) ? studioV2HistoryChain() : null;
+  // "New studio" opens that desk section again (the e2e round trip lands back on More).
+  const from = !on && _studioV2.classicFrom && _studioV2.classicFrom.uid === uid ? _studioV2.classicFrom.route : null;
+  _studioV2.classicFrom = desk && chain && chain.length > 1 ? { uid, route: studioV2Route(address, 'staff') } : null;
   _studioV2.classicFor = on ? uid : '';
   try {
     if (on) window.sessionStorage.setItem(STUDIO_V2_CLASSIC_KEY, uid);
     else window.sessionStorage.removeItem(STUDIO_V2_CLASSIC_KEY);
   } catch (_) { /* a private window: the memory copy holds the choice for this page */ }
   if (chain && chain.length > 1) {
-    studioV2AfterPop(studioV2Rerender);
+    // The desk's classic screen stays the review, whatever ?tab= its Requests entry kept (?tab=dashboard after a new sign-in).
+    studioV2AfterPop(() => (desk && _adsStudioActiveTab !== 'review' && state.currentView === 'ads-studio' ? setAdsStudioTab('review') : studioV2Rerender()));
     studioV2HistoryGo(-(chain.length - 1));
     return on;
   }
+  if (from && studioV2Frame() === 'staff' && studioV2Go(from)) return on;
   studioV2Rerender();  // the draw that follows marks or rebuilds the history path as any v2 draw does
   return on;
 }
@@ -216,12 +227,14 @@ function studioV2NoteVisit() {
     _studioV2.reapplied = false;
     _studioV2.enteredAt = 0;
     _studioV2.openedAt = 0;
+    _studioV2.classicFrom = null;  // a sign-in lands on its own address (a desk deep link), not the last session's section
     _studioV2.waitFor = '';  // the same user signing in again waits for their first /me read again
     _studioV2.waitUntil = 0;
     if (_studioV2.waitTimer) { clearTimeout(_studioV2.waitTimer); _studioV2.waitTimer = null; }
   }
   const previous = typeof _lastRenderedView !== 'undefined' ? _lastRenderedView : null;
   if (!previous || previous === 'ads-studio') return;
+  _studioV2.classicFrom = null;  // "New studio" in a later visit draws the address on screen
   _studioV2.fromApp = !IS_STUDIO_SHELL && !_studioV2.popping && !studioV2HistoryChain();
   if (studioMeLoading()) _studioV2.repin = true;
   else _studioV2.layout = null;
@@ -747,7 +760,19 @@ restoreAdsStudioTabFromUrl = function restoreAdsStudioTabFromUrlForLayout() {
   if (_studioV2ClassicRestoreTab) _studioV2ClassicRestoreTab();
   // The v2-only addresses mean something only in the v2 layout: while /me is on its way, failed or
   // says classic, the classic rule alone applies (an address it does not know keeps the tab on screen).
-  if (!studioV2Frame()) return;
+  // One exception while this tab chose the classic view of the customer layout: Home's entry (?tab=home,
+  // or the entry marked Home, which may carry no ?tab=) is the classic Overview. Keeping the classic
+  // Posts tab of the posts handover there made the Back onto it change nothing (a dead press).
+  if (!studioV2Frame()) {
+    try {
+      if (studioV2ClassicChosen() && studioV2FrameOf(studioV2Layout()) === 'customer') {
+        const tab = new URLSearchParams(window.location.search || '').get('tab') || '';
+        const chain = studioV2HistoryChain();
+        if (tab === 'home' || (!!chain && chain.length === 1 && chain[0] === studioV2Key(studioV2Home('customer')))) _adsStudioActiveTab = 'dashboard';
+      }
+    } catch (_) { /* the classic rule's tab stays */ }
+    return;
+  }
   try {
     const tab = String(new URLSearchParams(window.location.search || '').get('tab') || '');
     if (tab === 'home') _adsStudioActiveTab = 'dashboard';

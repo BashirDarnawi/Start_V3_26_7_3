@@ -7,7 +7,7 @@ one wallet and one set of subscriptions; the code of each system is kept apart.
 
 | Part | Where the code lives | Record types it owns |
 |---|---|---|
-| Platform (shared) | `server/*.py` platform modules (db, security, rbac, user_directory, wallet_payments, payment_methods, subscription_plans, meta_ads client, operations, audit_routes, http_security, …); startup bundle `script.js` (login, routing, design, wallet/plan screens) | `users`, `walletTransactions`, `walletPaymentRequests`, `serviceSubscriptions`, `appSettings` |
+| Platform (shared) | `server/*.py` platform modules (db, security, rbac, user_directory, wallet_payments, payment_methods, subscription_plans, meta_ads client, operations, audit_routes, http_security, office_alerts, …); startup bundle `script.js` (login, routing, design, wallet/plan screens) | `users`, `walletTransactions`, `walletPaymentRequests`, `serviceSubscriptions`, `appSettings`, `officeAlerts`, `officeAlertState` (the office alerts and their one settings/job row: `server/office_alerts.py`, routes `/api/office-alerts`; router-only, the generic collections API refuses both) |
 | Albayan Manager | `server/main.py` core routes; startup bundle views | `ads`, `receipts`, `customers`, `pages`, `exchangeRateHistory`, `dollarPurchases`, financial closes |
 | **Albayan Ads Studio** (`ad_maker`) | `server/systems/ads_studio/`, `src/systems/ads_studio/` → `studio.js` | see `server/systems/ads_studio/__init__.py` `OWNED_TYPES` |
 | Clothes System (`clothes_system`) | still `server/main.py` + `src/15b-clothes.js` → `clothes.js` (moves in task CL-01) | `clothesProducts`, `clothesShipments`, `clothesOrders`, `clothesSettings`, clothes mutation markers |

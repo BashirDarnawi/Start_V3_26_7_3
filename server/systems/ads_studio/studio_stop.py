@@ -59,8 +59,9 @@ request opens a queue row AND a ticket, so the desk badge adds ``openTickets + (
 stopTicketsOpen)`` and counts one stop request once); alerts = studio alerts of the last 24 hours nobody
 acknowledged; ``paymentsWaiting`` (charge requests waiting for confirmation, the platform door
 wallet_payments.pending_payment_requests_count) exists for admins only and is reused for up to a
-minute. ``toLaunch`` and ``toSettle`` (admins only, for the owner dashboard's two Ads Studio lines;
-``launch_and_settle_counts``) are the lengths of the desk's own Launch and Settle lists: live
+minute. ``toLaunch`` (admins only) and ``toSettle`` (every staff member: the owner dashboard's two Ads
+Studio lines and the desk's Settle badge; ``launch_and_settle_counts``) are the lengths of the desk's own
+Launch and Settle lists: live
 Approved requests with no Meta campaign id, and live Approved requests without a ``settleBasis``
 whose display stage is 10 (ended) by the same ``derive_display_stage`` and results row the desk's
 read answers with; both are reused for up to a minute as well, so right after a link or a
@@ -345,7 +346,9 @@ def meta_handled_stop(item: dict[str, Any], results: dict[str, Any] | None, now:
     was asked (PURE): the queue row saw it delivering at the request (``deliveringAtRequest``), and
     a Meta read since the request shows no ad delivering or in review, with every ad paused, deleted
     or archived, the campaign paused/deleted/archived, or a Meta end time passed. An ad in Meta
-    review, with issues, without ads yet or that never started delivering is NOT handled."""
+    review, with issues, without ads yet or that never started delivering is NOT handled. A deleted
+    or archived campaign counts even with no ads listed: its ads take its status, and Meta leaves
+    deleted and archived ads out of the campaign's ads read."""
     if not results or item.get("deliveringAtRequest") is not True:
         return False
     requested = parse_time(item.get("requestedAt"))
@@ -354,7 +357,10 @@ def meta_handled_stop(item: dict[str, Any], results: dict[str, Any] | None, now:
         return False  # no Meta read since the request yet
     counts = results["adStatusCounts"]
     total = sum(counts.values())
-    if not total or any(counts.get(status, 0) for status in REVIEW_STATUSES):
+    # No ads listed is "no ads yet" only while the campaign itself is still there: the row saw an ad
+    # delivering at the request, so a deleted or archived campaign read with no ads took them with it.
+    gone = results["campaignEffectiveStatus"] in ("DELETED", "ARCHIVED")
+    if (not total and not gone) or any(counts.get(status, 0) for status in REVIEW_STATUSES):
         return False
     ended = meta_time_ended_at(results, now) is not None
     if (counts.get("ACTIVE", 0) > 0 or results["anyAdDelivering"]) and not ended:
@@ -771,6 +777,8 @@ def staff_pulse(conn: Any, viewer_id: str, *, admin: bool, now: datetime) -> dic
     if admin:
         pulse["paymentsWaiting"] = _payments_waiting(conn)
         pulse.update(_launch_and_settle(conn, now))  # the owner dashboard's two lines
+    else:  # the desk's Settle badge (15p studioDeskSettleCount): a count of requests reviewers already see
+        pulse["toSettle"] = _launch_and_settle(conn, now)["toSettle"]
     pulse["updatedAt"] = _iso(now)
     return pulse
 

@@ -1203,8 +1203,8 @@ check('customer card LYD debt is exact to the cent (no whole-number rounding)', 
   // Rounding to whole LYD hid real debt: receipts of 5019.10 + 1392.00
   // rendered as a 6411 balance while 6411.10 was actually owed.
   const viewsSource = fs.readFileSync(path.join(__dirname, '..', 'src', '12-views.js'), 'utf8');
-  assert(viewsSource.includes('fmt2(stats.totalSpentLYD)'), 'card Spent rounds LYD to whole numbers');
-  assert(viewsSource.includes('fmt2(stats.totalPaidLYD)'), 'card Paid rounds LYD to whole numbers');
+  assert(viewsSource.includes('fmt2(Math.round(stats.totalSpentLYD * 100) / 100)'), 'card Spent shows LYD to the cent, rounded half-up like shellLyd');
+  assert(viewsSource.includes('fmt2(Math.round(stats.totalPaidLYD * 100) / 100)'), 'card Paid shows LYD to the cent, rounded half-up like shellLyd');
   assert(viewsSource.includes('fmt2(stats.balanceLYD)'), 'card Balance rounds LYD to whole numbers');
   assert(viewsSource.includes('fmtLyd(stats.receiptDebtLYD)'), 'the unpaid receipt debt line rounds LYD');
 
@@ -2018,7 +2018,8 @@ check('updateExchangeRate works WITH settings.manageExchangeRate', () => {
 check('exportData (full backup) is Admin only', () => {
   loginAs(employee({ settings: ['view', 'edit'], auditLogs: ['view', 'export'] }));
   clearNotes();
-  sandbox.exportData();
+  // exportData() is the startup stub: it loads admin-tools.js and then runs exportDataNow().
+  sandbox.exportDataNow();
   assert(lastNote() && /Access Denied/i.test(lastNote().t), 'full backup export was not blocked');
 });
 

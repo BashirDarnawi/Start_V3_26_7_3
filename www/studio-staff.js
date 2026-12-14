@@ -23,6 +23,7 @@ const STUDIO_HEALTH_RELOAD_MS = 60000;
 const STUDIO_HEALTH_META_TIMEOUT_MS = 45000; // a Meta refresh or test makes several paced calls
 const STUDIO_HEALTH_DIAG_MAX_AGE_MS = 10 * 60000;  // the heartbeat and lanes come from /diagnostics: at most every 10 min
 const STUDIO_HEALTH_ALERT_KEY = 'alert';  // the busy / results slot of the alert-channel test
+const STUDIO_HEALTH_NOTE_MS = 60000;  // how long a Refresh from Meta answer ("just now") holds; a paused one holds until the pause is over
 let _studioHealthGeneration = 0;
 
 const _studioHealth = {
@@ -39,7 +40,7 @@ const _studioHealth = {
   diagAt: 0,        // when it was last READ (a failed read keeps it, so the next 60 s reload asks again; Refresh from Meta clears it)
   diagError: '',
   refreshing: false,
-  refreshNote: null,
+  refreshNote: null,  // the last Refresh from Meta answer: {report, at} or {text, at} (a refused press); worded at each draw
   busy: Object.create(null),
   results: Object.create(null),
   igForm: Object.create(null)
@@ -238,9 +239,17 @@ async function studioHealthEnsureLoaded(force = false) {
   }
 }
 
-function studioHealthRefreshNote(report) {
+// A Refresh from Meta answer in words, as of now. It speaks of the moment it came (at): "just now", "another
+// admin is refreshing", "try again in about N min". So it is worded again at each draw and is gone (null) once
+// that no longer holds: a minute after it came, or, for a paused answer, when the pause is over.
+function studioHealthRefreshNote(report, at = Date.now()) {
   const meta = report?.meta || {};
   const facts = report?.facts || {};
+  const since = Math.max(0, Date.now() - (Number(at) || 0));
+  const holdMs = meta.paused && !meta.refreshed
+    ? Math.max(STUDIO_HEALTH_NOTE_MS, (Number(meta.retryAfterSeconds) || 0) * 1000)
+    : STUDIO_HEALTH_NOTE_MS;
+  if (since >= holdMs) return null;
   const kept = (facts.f?.accounts || []).filter(row => row && row.kept).length + (Number(facts.i?.kept) || 0);
   if (meta.refreshed) {
     return kept
@@ -248,12 +257,20 @@ function studioHealthRefreshNote(report) {
       : { tone: 'emerald', text: studioHealthText('Read from Meta just now.', 'قُرئت من ميتا الآن.') };
   }
   if (meta.paused) {
-    const minutes = Math.max(1, Math.ceil((Number(meta.retryAfterSeconds) || 0) / 60));
+    const minutes = Math.max(1, Math.ceil((holdMs - since) / 60000));  // counted down to the end of the pause
     return { tone: 'amber', text: studioHealthText(`Meta is paused; showing the last reading. Try again in about ${minutes} min.`, `ميتا متوقفة مؤقتاً؛ تظهر آخر قراءة. أعد المحاولة بعد نحو ${minutes} دقيقة.`) };
   }
   if (meta.busy) return { tone: 'amber', text: studioHealthText('Another admin is refreshing. The saved reading is shown.', 'مدير آخر يحدّث الآن. تظهر القراءة المحفوظة.') };
   if (meta.configured === false) return { tone: 'amber', text: studioHealthText('Meta is not connected, so nothing was read.', 'ميتا غير مربوطة، لذلك لم يُقرأ شيء.') };
   return { tone: 'amber', text: studioHealthText('Nothing new was read from Meta. The last good values are kept and the errors are shown beside them.', 'لم يُقرأ شيء جديد من ميتا. بقيت آخر قيم سليمة وتظهر الأخطاء بجانبها.') };
+}
+
+// The note under Refresh from Meta: the last answer as of now (a refused press holds a minute too).
+function studioHealthRefreshNoteNow() {
+  const answer = _studioHealth.refreshNote;
+  if (!answer) return null;
+  if (typeof answer.text !== 'string') return studioHealthRefreshNote(answer.report, answer.at);
+  return Date.now() - answer.at < STUDIO_HEALTH_NOTE_MS ? { tone: 'rose', text: answer.text } : null;
 }
 
 async function studioHealthRefreshFacts() {
@@ -266,10 +283,10 @@ async function studioHealthRefreshFacts() {
     const facts = await studioHealthApi('/api/studio/admin/facts?refresh=1', {}, { timeoutMs: STUDIO_HEALTH_META_TIMEOUT_MS });
     if (!studioHealthContextIsCurrent(context)) return;
     _studioHealth.facts = facts;
-    _studioHealth.refreshNote = studioHealthRefreshNote(facts);
+    _studioHealth.refreshNote = { report: facts, at: Date.now() };
   } catch (error) {
     if (!studioHealthContextIsCurrent(context)) return;
-    _studioHealth.refreshNote = { tone: 'rose', text: studioHealthErrorText(error) };
+    _studioHealth.refreshNote = { text: studioHealthErrorText(error), at: Date.now() };
   } finally {
     if (studioHealthGenerationIsCurrent(context)) {
       _studioHealth.refreshing = false;
@@ -439,7 +456,10 @@ async function studioHealthTestAlertChannel() {
     _studioHealth.results[key] = studioHealthAlertResult(result);
   } catch (error) {
     if (!studioHealthContextIsCurrent(context)) return;
-    _studioHealth.results[key] = { tone: 'amber', text: studioHealthAlertErrorText(error) };
+    const note = { tone: 'amber', text: studioHealthAlertErrorText(error) };
+    // A 429's "try again in about N min" speaks of this moment: the draw counts it down and drops it when the wait is over.
+    if (Number(error?.status) === 429) note.until = Date.now() + (Number(error?.retryAfter) || 600) * 1000;
+    _studioHealth.results[key] = note;
   } finally {
     if (studioHealthGenerationIsCurrent(context)) { delete _studioHealth.busy[key]; studioHealthRerender(); }
   }
@@ -823,6 +843,14 @@ function renderStudioHealthPage(page) {
     </div>`;
 }
 
+// The alert test's last answer as of now: a 429's wait is worded again from the time left and goes once it is over.
+function studioHealthAlertNote() {
+  const note = _studioHealth.results[STUDIO_HEALTH_ALERT_KEY];
+  if (!note || !note.until) return note || null;
+  const left = (note.until - Date.now()) / 1000;
+  return left > 0 ? { tone: note.tone, text: studioHealthAlertErrorText({ status: 429, retryAfter: left }) } : null;
+}
+
 // The staff alert channel (P3-25): one test press, its answer in words.
 function renderStudioHealthAlertChannel() {
   const busy = !!_studioHealth.busy[STUDIO_HEALTH_ALERT_KEY];
@@ -832,7 +860,7 @@ function renderStudioHealthAlertChannel() {
         <button type="button" data-testid="studio-health-alert-test" onclick="studioHealthTestAlertChannel()" ${busy ? 'disabled aria-busy="true"' : ''} class="touch-target min-h-11 rounded-xl border border-blue-200 dark:border-blue-800 px-3 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/20 disabled:opacity-60 inline-flex items-center gap-1.5"><i data-lucide="send" class="w-3.5 h-3.5" aria-hidden="true"></i>${busy ? studioHealthText('Sending…', 'جارٍ الإرسال…') : studioHealthText('Test alert channel', 'اختبار قناة التنبيهات')}</button>
       </div>
       ${studioHealthSteps('alert-channel', studioHealthSetting('ALBAYAN_ALERT_WEBHOOK_URL'))}
-      ${studioHealthNote(_studioHealth.results[STUDIO_HEALTH_ALERT_KEY], 'studio-health-alert-result')}
+      ${studioHealthNote(studioHealthAlertNote(), 'studio-health-alert-result')}
     </div>`;
 }
 
@@ -851,7 +879,7 @@ function renderStudioHealthSection() {
         </div>
       </div>
       ${report ? `<p class="mb-3 text-[11px] text-slate-500">${studioHealthText('Meta readings are kept 24 h; refresh at most twice in 10 minutes.', 'تُحفظ قراءات ميتا 24 ساعة؛ التحديث مرتان كحد أقصى كل 10 دقائق.')}</p>` : ''}
-      ${studioHealthNote(_studioHealth.refreshNote)}
+      ${studioHealthNote(studioHealthRefreshNoteNow())}
       ${renderStudioHealthAlertChannel()}
       <div class="mt-3">${renderStudioHealthFacts()}</div>
       <h3 id="studio-health-pages" class="mt-6 mb-3 text-lg font-black text-slate-900 dark:text-white">${studioHealthText('Linked pages: Meta tests', 'الصفحات المربوطة: اختبارات ميتا')}</h3>
@@ -1252,7 +1280,9 @@ function studioDeskDecision(id) {
   if (!draft) {
     const request = findVisibleAdsStudioCampaign(key);
     const legacy = typeof adsStudioIsLegacyDailyRequest === 'function' && adsStudioIsLegacyDailyRequest(request);
-    draft = { reason: legacy ? 'budget_dates' : '', note: legacy && typeof adsStudioLegacyDailyNote === 'function' ? adsStudioLegacyDailyNote() : '', error: '', outcome: null,
+    // prefill: the D33 send-back text this desk wrote into the note box (in the language of that moment).
+    const prefill = legacy && typeof adsStudioLegacyDailyNote === 'function' ? String(adsStudioLegacyDailyNote() || '') : '';
+    draft = { reason: legacy ? 'budget_dates' : '', note: prefill, prefill, error: '', outcome: null,
       cycle: String((request && request.submittedAt) || '') };  // the send this draft is for
     _studioDesk.decisions.set(key, draft);
   }
@@ -1496,7 +1526,11 @@ function studioDeskDecide(id, decision, button = null, confirmed = false, versio
   }
   if (button) setAdsStudioActionButtonBusy(button, true);
   const pinned = Number(version) || Number(draft.version) || 0;
-  const operation = studioDeskDecideOnce(requestId, decision, note, decision === 'Approved' ? '' : draft.reason, pinned)
+  // The pre-filled send-back text of a legacy daily request ("send it again, the held amount goes back")
+  // is for Send back: an approval leaves it out (the approve sheet never shows it), a note the reviewer
+  // wrote or changed still goes with it.
+  const sent = decision === 'Approved' && draft.prefill && note === Security.plainText(draft.prefill, 1000) ? '' : note;
+  const operation = studioDeskDecideOnce(requestId, decision, sent, decision === 'Approved' ? '' : draft.reason, pinned)
     .catch(error => ({ ok: false, text: studioDeskErrorInfo(error).text }));
   _studioDesk.runs.set(key, operation);
   const cleanup = () => {
@@ -2058,7 +2092,7 @@ function renderStudioDeskMore(route) {
 function studioDeskCleanPulse(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const whole = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
-  return {
+  const clean = {
     waitingReview: whole(raw.waitingReview),
     stopRequests: whole(raw.stopRequests),
     openTickets: whole(raw.openTickets),
@@ -2066,6 +2100,27 @@ function studioDeskCleanPulse(raw) {
     alerts: whole(raw.alerts),
     paymentsWaiting: Number.isSafeInteger(raw.paymentsWaiting) ? whole(raw.paymentsWaiting) : null
   };
+  // The server's length of the desk's Settle list (studio_stop.launch_and_settle_counts), only when it sends one.
+  if (Number.isSafeInteger(raw.toSettle) && raw.toSettle >= 0) clean.toSettle = raw.toSettle;
+  return clean;
+}
+
+// The Settle badge. The desk's own Settle list counts a desk-linked ad as ended only once this desk has
+// read its Meta answer (GET …/results), and only Launch and Settle start those reads: on Requests or
+// Tickets an ad that ended in Meta was missing from the badge. The pulse's toSettle is the server's
+// length of that same list (the same results rows, worked out at most a minute ago), so the badge takes
+// it, never below the list itself; while every Meta answer the list needs was read lately, the list is
+// exact and is the count (a settlement made here shows at once, before the server's next count).
+function studioDeskSettleCount(pulse) {
+  const ended = studioDeskEndedList().length;
+  if (!pulse || !Number.isSafeInteger(pulse.toSettle)) return ended;
+  const now = Date.now();
+  const fresh = item => {
+    const entry = _studioDesk.results.get(String(item.id));
+    return !!entry && entry.state === 'done' && now - entry.at < STUDIO_DESK_RESULTS_TTL_MS;
+  };
+  const allRead = studioDeskApproved().every(item => String(item.settleBasis || '').trim() || !studioDeskWasLinked(item) || fresh(item));
+  return allRead ? ended : Math.max(ended, pulse.toSettle);
 }
 
 function studioDeskStopsNotTicketed(pulse) {
@@ -2128,7 +2183,7 @@ function studioDeskBadgeCounts() {
   return {
     requests: pulse ? pulse.waitingReview : 0,
     launch: studioDeskLaunchQueue().length,
-    settle: studioDeskEndedList().length,
+    settle: studioDeskSettleCount(pulse),
     tickets: pulse ? pulse.openTickets + studioDeskStopsNotTicketed(pulse) : 0,
     health: pulse ? pulse.alerts : 0,
     more: pulse && pulse.paymentsWaiting ? pulse.paymentsWaiting : 0

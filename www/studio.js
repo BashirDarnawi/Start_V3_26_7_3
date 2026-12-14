@@ -19,6 +19,12 @@ let _adsStudioEditingBaseline = 0;
 let _adsStudioDraft = null;
 let _adsStudioSearch = '';
 let _adsStudioPhotoToken = 0;
+// The token of the photo pick still compressing (0 = none): it belongs to the open draft while it equals
+// _adsStudioPhotoToken. "Save & submit" waits for it (saveAndSubmitAdsStudioDraftOnce).
+let _adsStudioPhotoBusyToken = 0;
+// Each opening of the builder tab (setAdsStudioTab, an address restore): a slow Duplicate tapped before it never
+// replaces the draft the customer went back to, also once they closed it again (duplicateAdsStudioCampaign).
+let _adsStudioBuilderOpens = 0;
 let _adsStudioConfirmationChecked = false;
 let _adsStudioSavePromise = null;
 let _adsStudioSaveAndSubmitPromise = null;
@@ -221,6 +227,7 @@ function adsStudioTabsForUser() {
 function setAdsStudioTab(tabId) {
   if (!adsStudioTabsForUser().some(tab => tab.id === tabId)) return;
   if (tabId === 'builder' && !_adsStudioDraft) beginAdsStudioCampaign();
+  if (tabId === 'builder') _adsStudioBuilderOpens++;
   _adsStudioActiveTab = tabId;
   try { updateUrlParams({ tab: tabId }, true); } catch (_) {}
   render();
@@ -232,6 +239,7 @@ function restoreAdsStudioTabFromUrl() {
     if (tab && adsStudioTabsForUser().some(item => item.id === tab)) {
       _adsStudioActiveTab = tab;
       if (tab === 'builder' && !_adsStudioDraft) beginAdsStudioCampaign();
+      if (tab === 'builder') _adsStudioBuilderOpens++;
     }
   } catch (_) {}
 }
@@ -321,7 +329,7 @@ function getVisibleAdsStudioCampaigns() {
   let records = getVisibleRecords(state.adCampaignRequests || []);
   if (!isCurrentUserAdmin() && !currentUserHasPermission('adCampaignRequests', 'view')) {
     const uid = String(state.currentUser?.id || '');
-    records = records.filter(item => String(item?.createdBy || '') === uid);
+    records = records.filter(item => uid && String(item?.createdBy || '') === uid);  // a session without an id owns nothing
   }
   // A review-only employee must not browse a customer's unfinished copy or
   // targeting. Only workflow-visible states belong in the staff portal.
@@ -1466,7 +1474,8 @@ async function adsStudioReloadCampaign(id) {
 
 // One key per (amount, method) until the request is created: a retry after
 // a lost reply replays the same request instead of piling up duplicates on
-// the admin's pending list.
+// the admin's pending list. `listed`: the list under the form has shown the
+// request this key made.
 let _adsStudioChargeIdem = { fingerprint: '', key: '' };
 function adsStudioOpenChargeForm(amountMinor = 0) {
   // The v2 customer layout draws its screens from the address, never from the classic tab: the paywall's
@@ -2131,6 +2140,11 @@ async function duplicateAdsStudioCampaign(id, button = null, extend = false) {
   if (!adsStudioCanCreate()) return;
   let campaign = findVisibleAdsStudioCampaign(id);
   if (!campaign) return;
+  // As startAdsStudioCampaign: the tap is counted now, so whatever the customer starts while the photos load
+  // (New request, Edit, another copy, a sign-out, or Continue back to the open draft) wins over this copy.
+  const copyToken = ++_adsStudioPhotoToken;
+  const copyUserId = String(state.currentUser?.id || '');
+  const copyOpens = _adsStudioBuilderOpens;
   setAdsStudioActionButtonBusy(button, true);
   try {
     try {
@@ -2139,6 +2153,8 @@ async function duplicateAdsStudioCampaign(id, button = null, extend = false) {
       showNotification(adsStudioText('Could not load creative', 'تعذر تحميل الصور'), adsStudioText('Check the connection and try again.', 'تحقق من الاتصال وحاول مرة أخرى.'), 'error');
       return;
     }
+    if (copyToken !== _adsStudioPhotoToken || copyUserId !== String(state.currentUser?.id || '')
+      || copyOpens !== _adsStudioBuilderOpens) return;
     if (campaign._mediaOmitted === true && getEntityPhotoCountHint('adCampaignRequests', campaign) > 0 && !isEntityMediaHydrated('adCampaignRequests', campaign)) {
       showNotification(adsStudioText('Could not load creative', 'تعذر تحميل الصور'), adsStudioText('Check the connection and try again.', 'تحقق من الاتصال وحاول مرة أخرى.'), 'error');
       return;
@@ -2147,7 +2163,6 @@ async function duplicateAdsStudioCampaign(id, button = null, extend = false) {
     // The copy keeps the source's number of days (its durationDays, or its dates for an older request).
     const sourceDays = adsStudioCampaignDays(src);
     const durationDays = sourceDays >= 1 && sourceDays <= 366 ? sourceDays : 7;
-    _adsStudioPhotoToken++;
     _adsStudioEditingId = _adsStudioNewDraftId = '';
     _adsStudioEditingBaseline = 0;
     _adsStudioWizardStep = 1;
@@ -2935,6 +2950,7 @@ async function uploadAdsStudioCreativeFiles(fileList) {
     showNotification(adsStudioText('Selection too large', 'الصور المحددة كبيرة جداً'), adsStudioText('Select up to 40 MB of original images at one time.', 'اختر صوراً أصلية بحجم إجمالي لا يتجاوز 40 ميجابايت في المرة الواحدة.'), 'warning');
     return;
   }
+  _adsStudioPhotoBusyToken = token;
   try {
     const compressed = [];
     for (const file of selected) {
@@ -2949,7 +2965,10 @@ async function uploadAdsStudioCreativeFiles(fileList) {
       state.currentView !== 'ads-studio' ||
       _adsStudioActiveTab !== 'builder'
     ) return;
-    const next = existing.concat(compressed.filter(Boolean));
+    // Added to the photos the draft holds NOW, not to those it held at the pick: a photo removed meanwhile
+    // stays removed, so removing one no longer has to cancel these (removeAdsStudioCreative).
+    const kept = Array.isArray(draftRef.creativeImages) ? draftRef.creativeImages : [];
+    const next = kept.concat(compressed.filter(Boolean)).slice(0, 3);
     const totalBytes = next.reduce((sum, src) => sum + adsStudioDataUrlDecodedBytes(src), 0);
     if (totalBytes > ADS_STUDIO_MAX_TOTAL_CREATIVE_BYTES) {
       showNotification(adsStudioText('Images too large', 'الصور كبيرة جداً'), adsStudioText('Combined images must be 5 MB or less after compression.', 'يجب ألا يتجاوز الحجم الإجمالي للصور 5 ميجابايت بعد الضغط.'), 'error');
@@ -2959,6 +2978,8 @@ async function uploadAdsStudioCreativeFiles(fileList) {
     refreshAdsStudioCreativePreview();
   } catch (_) {
     showNotification(adsStudioText('Upload failed', 'تعذر رفع الصورة'), adsStudioText('Please choose another image.', 'يرجى اختيار صورة أخرى.'), 'error');
+  } finally {
+    if (_adsStudioPhotoBusyToken === token) _adsStudioPhotoBusyToken = 0;
   }
 }
 
@@ -3006,10 +3027,11 @@ function adsStudioIsValidBoostRef(value) {
   return ['facebook.com', 'fb.watch', 'instagram.com'].some(h => host === h || host.endsWith('.' + h));
 }
 
+// No photo token bump: a photo still compressing joins the photos left when it ends (uploadAdsStudioCreativeFiles
+// reads them then), so the one removed never comes back and the new one is not lost.
 function removeAdsStudioCreative(index) {
   if (!_adsStudioDraft) return;
   _adsStudioDraft.creativeImages = (Array.isArray(_adsStudioDraft.creativeImages) ? _adsStudioDraft.creativeImages : []).filter((_, i) => i !== Number(index));
-  _adsStudioPhotoToken++;
   refreshAdsStudioCreativePreview();
 }
 
@@ -3511,6 +3533,7 @@ function sanitizedAdsStudioDraft() {
     callToAction: text(d.callToAction, 80),
     destination,
     locations: list(d.locations, ...ADS_STUDIO_LIST_LIMITS.locations),
+    locationKeys: [],  // this wizard edits places as text: a v2 chip kept from before would no longer match them
     ageMin: Math.max(18, Math.min(65, Math.trunc(Number(d.ageMin) || 18))),
     ageMax: Math.max(18, Math.min(65, Math.trunc(Number(d.ageMax) || 65))),
     genders: list(d.genders, 3),
@@ -3602,18 +3625,22 @@ async function saveAdsStudioDraftOnce(closeAfter = true, stabilityAttempt = 0) {
   if (!sameSaveContext) return null;
   _adsStudioEditingId = id;
   _adsStudioNewDraftId = '';
-  if (current) {
+  if (current && _adsStudioDraft) {
     const liveDraft = _adsStudioDraft;
-    _adsStudioDraft = {
+    const merged = {
       ...current,
       ...liveDraft,
       creativeImages: Array.isArray(liveDraft?.creativeImages) ? liveDraft.creativeImages.slice(0, 3) : payload.creativeImages
     };
+    // Folded into the open draft, never swapped for a new object: a photo still compressing for this draft
+    // lands in it (uploadAdsStudioCreativeFiles drops a photo whose draft object changed, as a New request,
+    // an Edit or a sign-out do). The draft stays one object per request, as the v2 builder (15l) relies on.
+    for (const key of Object.keys(merged)) if (key !== '__proto__') liveDraft[key] = merged[key];
     // The echo is the lean copy: _mediaOmitted/_photoCount describe the photos IT left out. The builder
     // holds its photos itself, so the markers never come along; kept, they let a draft whose last photo
     // was removed pass the photo check (adsStudioValidateStep) on the old count.
-    delete _adsStudioDraft._mediaOmitted;
-    delete _adsStudioDraft._photoCount;
+    delete liveDraft._mediaOmitted;
+    delete liveDraft._photoCount;
   }
   // A customer can continue typing while a slow mobile upload is in flight.
   // Save the newest revision before closing or submitting; after three rapid
@@ -3761,6 +3788,12 @@ function saveAndSubmitAdsStudioDraft(button = null) {
 }
 
 async function saveAndSubmitAdsStudioDraftOnce() {
+  // A photo the customer added that is still compressing would be left out of the request: the send closes
+  // the builder and the late photo has no draft to join (the optional photo of a boosted post, or a 2nd/3rd).
+  if (_adsStudioPhotoBusyToken && _adsStudioPhotoBusyToken === _adsStudioPhotoToken) {
+    showNotification(adsStudioText('Photos still loading', 'الصور قيد التحميل'), adsStudioText('Wait a few seconds until your photos are ready, then send again.', 'انتظر بضع ثوانٍ حتى تصبح صورك جاهزة، ثم أرسل مرة أخرى.'), 'warning');
+    return;
+  }
   const errors = adsStudioValidateStep(4);
   if (errors.length) { showNotification(adsStudioText('Campaign incomplete', 'الحملة غير مكتملة'), errors[0], 'error'); return; }
   const confirmation = document.getElementById('ads-studio-confirm-accurate');
@@ -4064,6 +4097,10 @@ async function refreshAdsStudioWallet() {
     // Never show one account's wallet rows to another after a user switch.
     if (forUser === String(state.currentUser?.id || '')) {
       _adsStudioWalletMine = Array.isArray(mine?.requests) ? mine.requests : [];
+      // A lost create reply's request is now a card under the form, with how to pay it: its replay is never
+      // "created" again (adsStudioCreateWalletCharge). The mark lives on the key: a Refresh that fails keeps it.
+      const kept = _adsStudioChargeIdem.key;
+      if (kept && _adsStudioWalletMine.some(row => row?.data?.idempotencyKey === kept)) _adsStudioChargeIdem.listed = true;
       _adsStudioWalletPendingAll = pendingAll;
       _adsStudioWalletForUser = forUser;
       _adsStudioWalletLoadFailed = false;
@@ -4122,7 +4159,13 @@ async function adsStudioCreateWalletCharge() {
   }
   _adsStudioChargeBusy = true;
   try {
-    let created = await apiWalletPaymentRequestCreate(amountMinor, method, adsStudioChargeIdemKey(amountMinor, `${method}|${currency}`), currency);
+    const key = adsStudioChargeIdemKey(amountMinor, `${method}|${currency}`);
+    // Read before the send: a list that arrives while it is on its way was not seen before this press.
+    const listed = _adsStudioChargeIdem.listed === true;
+    let created = await apiWalletPaymentRequestCreate(amountMinor, method, key, currency);
+    // A replay of a request the list already showed waiting, maybe paid: never "created" again. The key is
+    // spent below, as after any answer, so the next request is a new one.
+    const alreadyWaiting = listed && created?.data?.status === 'pending';
     if (['canceled', 'confirmed'].includes(created?.data?.status)) {
       // The kept key replayed the request of a lost reply, since cancelled or confirmed: never "created"
       // again. The key is spent; a new key makes the new request (once: it finds no older request).
@@ -4131,7 +4174,15 @@ async function adsStudioCreateWalletCharge() {
     }
     _adsStudioChargeIdem = { fingerprint: '', key: '' };
     adsStudioChargeDraft().amount = '';  // a later redraw never offers the same amount again
-    showNotification(adsStudioText('Charge request created', 'تم إنشاء طلب الشحن'), adsStudioPayInstruction(created?.data || {}), 'success');
+    if (alreadyWaiting) {
+      const ref = String(created.data.reference || '');
+      showNotification(adsStudioText('Request already waiting', 'الطلب قيد الانتظار بالفعل'), adsStudioText(
+        `${ref} is already in My charge requests: pay it only once. To add more money, create a new request.`,
+        `الطلب ${ref} موجود بالفعل في «طلبات الشحن الخاصة بي»: ادفعه مرة واحدة فقط. لإضافة رصيد آخر أنشئ طلباً جديداً.`
+      ), 'warning');
+    } else {
+      showNotification(adsStudioText('Charge request created', 'تم إنشاء طلب الشحن'), adsStudioPayInstruction(created?.data || {}), 'success');
+    }
   } catch (e) {
     showNotification(adsStudioText('Could not create the charge', 'تعذر إنشاء طلب الشحن'), adsStudioWalletRefusal(e), 'error');
   } finally {
@@ -4572,6 +4623,7 @@ async function socialStudioEnsureLoaded(force = false) {
   if (_social.loading) { if (force) _social.reloadAfter = true; return; }
   if (!force && _social.loadedAt && Date.now() - _social.loadedAt < SOCIAL_REFRESH_MS) return;
   const context = captureSocialStudioContext();
+  const signal = typeof studioReadSignal === 'function' ? studioReadSignal() : null;
   _social.loading = true;
   try {
     const [settings, rules, pages, posts, stats] = await Promise.allSettled([
@@ -4583,7 +4635,12 @@ async function socialStudioEnsureLoaded(force = false) {
     if (pages.status === 'fulfilled') _social.pages = Array.isArray(pages.value?.pages) ? pages.value.pages : (Array.isArray(pages.value) ? pages.value : []);
     if (posts.status === 'fulfilled') _social.posts = Array.isArray(posts.value?.posts) ? posts.value.posts : (Array.isArray(posts.value) ? posts.value : []);
     if (stats.status === 'fulfilled') _social.stats = stats.value || null;
-    const failed = [settings, rules, pages, posts, stats].find(r => r.status === 'rejected');
+    const reads = [settings, rules, pages, posts, stats];
+    // A read the app cancelled by moving on (another screen, a manual sync: 15g studioReadCancelled; a timeout
+    // is still a failure) was never answered: loadedAt and the error stay as they were, as after a dropped
+    // load, so the next draw reads again instead of showing empty lists and "Auto-reply is on" for 30 s.
+    if (typeof studioReadCancelled === 'function' && reads.some(r => r.status === 'rejected' && studioReadCancelled(r.reason, signal))) return;
+    const failed = reads.find(r => r.status === 'rejected');
     _social.error = failed ? socialErrorDetail(failed.reason, 'Some studio data did not load.', 'لم يتم تحميل بعض بيانات الاستوديو.') : '';
     _social.loadedAt = Date.now();
   } finally {
@@ -5235,7 +5292,12 @@ async function socialComposerSave(action) {
     }
     // The post is saved (and published when asked): show the result even if a
     // keystroke landed meanwhile — hiding a publish that happened is worse.
-    if (!sameDraft()) return;
+    if (!sameDraft()) {
+      // Back (or a new post) while it was publishing: said as the post card's Publish now says it ("Publishing
+      // failed" and why, or "Post published"), and the list reads again, so the answer is never silent.
+      if (action === 'now' && socialStudioContextIsCurrent(context)) { socialPublishNotice(saved); socialRefreshNow(); }
+      return;
+    }
     _social.lastDone = { action, post: saved || {}, pageNames: draft.pageIds.map(id => socialPageById(id)?.name || '').filter(Boolean), mediaCount: draft.media.length, ruleName: draft.autoReply ? (_social.rules.find(r => String(r.id) === String(draft.autoReplyRuleId))?.name || '') : '' };
     _social.composer = null;
     _social.screen = 'post-done';
@@ -5343,6 +5405,13 @@ function renderSocialPostDone() {
     </section>`;
 }
 
+// A publish answer, said one way (the post card's Publish now, and the composer's after Back): "Publishing
+// failed" in the words of its errorClass, else "Post published".
+function socialPublishNotice(res) {
+  const failed = String(res?.status) === 'failed';
+  showNotification(failed ? socialText('Publishing failed', 'فشل النشر') : socialText('Post published', 'تم نشر المنشور'), failed ? socialPostErrorText(res.errorClass) : '', failed ? 'error' : 'success');
+}
+
 async function socialPublishPost(postId) {
   if (_social.busy) return;
   const context = captureSocialStudioContext();
@@ -5353,8 +5422,7 @@ async function socialPublishPost(postId) {
   try {
     const res = socialUnwrap(await socialApi(`/posts/${encodeURIComponent(postId)}/publish`, { method: 'POST', body: {} }, { timeoutMs: 120000 /* a multi-page publish under Meta pacing takes longer than 20 s */ }), 'post') || {};
     if (!socialStudioContextIsCurrent(context)) return;
-    const failed = String(res.status) === 'failed';
-    showNotification(failed ? socialText('Publishing failed', 'فشل النشر') : socialText('Post published', 'تم نشر المنشور'), failed ? socialPostErrorText(res.errorClass) : '', failed ? 'error' : 'success');
+    socialPublishNotice(res);
     socialRefreshNow();
   } catch (e) {
     if (!socialStudioContextIsCurrent(context)) return;
@@ -5626,13 +5694,19 @@ async function socialRuleDelete() {
   _social.busy = true;
   try {
     await socialApi(`/rules/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
-    if (!isCurrent()) return;
+    // After Back (or another rule opened) too, as the v2 editor does: said, and the list reads again (the
+    // deleted rule is not left listed); only this rule's editor closes, whichever draft of it is open (Back,
+    // then the same rule again: the rule is gone).
+    if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Rule deleted', 'تم حذف القاعدة'), '', 'success');
-    _social.ruleDraft = null;
-    _social.screen = '';
+    if (String(_social.ruleDraft?.id || '') === String(r.id)) {
+      _social.ruleDraft = null;
+      if (_social.screen === 'rule') _social.screen = '';
+    }
     socialRefreshNow();
   } catch (e) {
-    if (!isCurrent()) return;
+    // After Back too, as the rule save (review loop r4 #32): a refused delete leaves the rule answering comments.
+    if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Could not delete the rule', 'تعذر حذف القاعدة'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
     if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
@@ -6476,10 +6550,12 @@ const STUDIO_V2_CLASSIC_KEY = 'albayan.studio.v2.classic';  // sessionStorage (t
 // the studio's first draw of this session (Date.now(); the clock of studioV2RestoreOpeningAddress);
 // openedAt: the first v2 draw (the clock of the reapply). Both run from the studio's own moments,
 // never from the page's navigation start, so a slow sign-in keeps its deep link. classicFor: the user
-// id that chose the classic view in this page (the memory copy of STUDIO_V2_CLASSIC_KEY).
+// id that chose the classic view in this page (the memory copy of STUDIO_V2_CLASSIC_KEY). classicFrom:
+// {uid, route} the Team desk section "Classic view" walked back from (studioV2ChooseClassic), which
+// "New studio" opens again in this visit; null otherwise.
 const _studioV2 = {
   shown: '', waitFor: '', waitUntil: 0, waitTimer: null, docRendered: false, warned: false,
-  layout: null, repin: false, session: -1, fromApp: false, popping: false, opening: null, reapplied: false, enteredAt: 0, openedAt: 0, classicFor: ''
+  layout: null, repin: false, session: -1, fromApp: false, popping: false, opening: null, reapplied: false, enteredAt: 0, openedAt: 0, classicFor: '', classicFrom: null
 };
 const STUDIO_V2_OPENING_WINDOW_MS = 15000;
 const _studioV2Screens = new Map();  // tab -> draw(route): the body of that tab's screen root (studioV2RegisterScreen)
@@ -6534,19 +6610,28 @@ function studioV2ClassicChosen() {
 function studioV2ChooseClassic(classic) {
   const uid = studioMeUserId();
   const on = !!classic && !!uid;
+  const address = studioV2ReadAddress();
+  const desk = on && studioV2Frame() === 'staff';
   // From a v2-only screen above Home (Account): the classic Overview takes Home's own entry. Rewriting
   // this one left an unmarked entry above Home that "New studio" marked as a second Home (a dead Back).
-  const chain = on && !studioV2ClassicTabKnown(studioV2ReadAddress().tab) ? studioV2HistoryChain() : null;
+  // From a Team desk section (More): the classic review takes the Requests entry. The desk writes its addresses
+  // as ?tab=review, so the Requests entry under More drew the same classic review again (a dead Back).
+  const chain = on && (desk || !studioV2ClassicTabKnown(address.tab)) ? studioV2HistoryChain() : null;
+  // "New studio" opens that desk section again (the e2e round trip lands back on More).
+  const from = !on && _studioV2.classicFrom && _studioV2.classicFrom.uid === uid ? _studioV2.classicFrom.route : null;
+  _studioV2.classicFrom = desk && chain && chain.length > 1 ? { uid, route: studioV2Route(address, 'staff') } : null;
   _studioV2.classicFor = on ? uid : '';
   try {
     if (on) window.sessionStorage.setItem(STUDIO_V2_CLASSIC_KEY, uid);
     else window.sessionStorage.removeItem(STUDIO_V2_CLASSIC_KEY);
   } catch (_) { /* a private window: the memory copy holds the choice for this page */ }
   if (chain && chain.length > 1) {
-    studioV2AfterPop(studioV2Rerender);
+    // The desk's classic screen stays the review, whatever ?tab= its Requests entry kept (?tab=dashboard after a new sign-in).
+    studioV2AfterPop(() => (desk && _adsStudioActiveTab !== 'review' && state.currentView === 'ads-studio' ? setAdsStudioTab('review') : studioV2Rerender()));
     studioV2HistoryGo(-(chain.length - 1));
     return on;
   }
+  if (from && studioV2Frame() === 'staff' && studioV2Go(from)) return on;
   studioV2Rerender();  // the draw that follows marks or rebuilds the history path as any v2 draw does
   return on;
 }
@@ -6604,12 +6689,14 @@ function studioV2NoteVisit() {
     _studioV2.reapplied = false;
     _studioV2.enteredAt = 0;
     _studioV2.openedAt = 0;
+    _studioV2.classicFrom = null;  // a sign-in lands on its own address (a desk deep link), not the last session's section
     _studioV2.waitFor = '';  // the same user signing in again waits for their first /me read again
     _studioV2.waitUntil = 0;
     if (_studioV2.waitTimer) { clearTimeout(_studioV2.waitTimer); _studioV2.waitTimer = null; }
   }
   const previous = typeof _lastRenderedView !== 'undefined' ? _lastRenderedView : null;
   if (!previous || previous === 'ads-studio') return;
+  _studioV2.classicFrom = null;  // "New studio" in a later visit draws the address on screen
   _studioV2.fromApp = !IS_STUDIO_SHELL && !_studioV2.popping && !studioV2HistoryChain();
   if (studioMeLoading()) _studioV2.repin = true;
   else _studioV2.layout = null;
@@ -7135,7 +7222,19 @@ restoreAdsStudioTabFromUrl = function restoreAdsStudioTabFromUrlForLayout() {
   if (_studioV2ClassicRestoreTab) _studioV2ClassicRestoreTab();
   // The v2-only addresses mean something only in the v2 layout: while /me is on its way, failed or
   // says classic, the classic rule alone applies (an address it does not know keeps the tab on screen).
-  if (!studioV2Frame()) return;
+  // One exception while this tab chose the classic view of the customer layout: Home's entry (?tab=home,
+  // or the entry marked Home, which may carry no ?tab=) is the classic Overview. Keeping the classic
+  // Posts tab of the posts handover there made the Back onto it change nothing (a dead press).
+  if (!studioV2Frame()) {
+    try {
+      if (studioV2ClassicChosen() && studioV2FrameOf(studioV2Layout()) === 'customer') {
+        const tab = new URLSearchParams(window.location.search || '').get('tab') || '';
+        const chain = studioV2HistoryChain();
+        if (tab === 'home' || (!!chain && chain.length === 1 && chain[0] === studioV2Key(studioV2Home('customer')))) _adsStudioActiveTab = 'dashboard';
+      }
+    } catch (_) { /* the classic rule's tab stays */ }
+    return;
+  }
   try {
     const tab = String(new URLSearchParams(window.location.search || '').get('tab') || '');
     if (tab === 'home') _adsStudioActiveTab = 'dashboard';
@@ -7406,7 +7505,7 @@ function studioDataSlot(kind) {
   const uid = studioMeUserId();
   if (_studioData.forUser !== uid) studioDataReset(uid);
   if (!_studioData.slots[kind]) {
-    _studioData.slots[kind] = { value: null, loadedAt: 0, failedAt: 0, error: null, promise: null, mark: '', again: false };
+    _studioData.slots[kind] = { value: null, loadedAt: 0, failedAt: 0, error: null, promise: null, mark: '', again: false, owed: false };
   }
   return _studioData.slots[kind];
 }
@@ -7488,8 +7587,10 @@ function studioDataRecheckLater(delayMs) {
 
 // Starts a read of one summary when it is due (see the constants above; maxAgeMs shortens the age a
 // screen accepts); force reads now (a read on its way is followed by one more, so an answer never
-// predates the action that asked). An answer counts from the moment its read started. Returns the
-// read's promise, or null when nothing was started.
+// predates the action that asked). An answer counts from the moment its read started. A read the app
+// cancels (leaving a page) learned nothing: it leaves the summary as due as it was, so the next screen
+// reads it (the rows it had not seen yet; a forced read stays owed, even within the minute). Returns
+// the read's promise, or null when nothing was started.
 function studioDataWant(kind, force = false, maxAgeMs = 0) {
   const path = STUDIO_DATA_READS[kind];
   const uid = studioMeUserId();
@@ -7501,7 +7602,7 @@ function studioDataWant(kind, force = false, maxAgeMs = 0) {
   }
   const now = Date.now();
   const mark = kind === 'pages' ? '' : studioDataMark(kind);
-  if (!force) {
+  if (!force && !slot.owed) {
     if (slot.failedAt && now - slot.failedAt < STUDIO_DATA_RETRY_MS) return null;
     const ttl = Math.min(kind === 'pages' ? STUDIO_DATA_PAGES_TTL_MS : STUDIO_DATA_TTL_MS, Number(maxAgeMs) > 0 ? Number(maxAgeMs) : Infinity);
     const age = now - slot.loadedAt;
@@ -7512,8 +7613,11 @@ function studioDataWant(kind, force = false, maxAgeMs = 0) {
     }
   }
   const generation = _studioData.generation;
+  const seen = slot.mark;
+  const owed = !!force || slot.owed;
   slot.mark = mark;
   slot.again = false;
+  slot.owed = false;
   const signal = studioReadSignal();
   const promise = studioApi(path, { method: 'GET' }).then(raw => {
     if (generation !== _studioData.generation) return;
@@ -7529,7 +7633,11 @@ function studioDataWant(kind, force = false, maxAgeMs = 0) {
     slot.error = null;
   }, error => {
     if (generation !== _studioData.generation) return;
-    if (studioReadCancelled(error, signal)) return;  // leaving a page cancels its reads (a timeout is a failure)
+    if (studioReadCancelled(error, signal)) {  // leaving a page cancels its reads (a timeout is a failure)
+      slot.mark = seen;  // a change it had not seen yet is still a change
+      slot.owed = owed;  // the money action's read still goes, on the next screen's draw
+      return;
+    }
     slot.failedAt = Date.now();
     slot.error = (error && error.studio) || studioErrorInfo(error, 'read');
   }).finally(() => {
@@ -8307,7 +8415,12 @@ function studioAdsActions(request, stage) {
   if (status === 'Submitted' && own && (offered.has('withdraw') || !stage.fromServer) && canActOnRecord('adCampaignRequests', 'submit', creator)) out.push('withdraw');
   if (status === 'Approved' && offered.has('stop_refund') && canActOnRecord('adCampaignRequests', 'stop', creator)) out.push('stop');
   if (status === 'Approved' && offered.has('ask_to_stop')) out.push('ask_stop');
-  if ((offered.has('archive') || offered.has('delete')) && studioAdsCanArchive(request) && canActOnRecord('adCampaignRequests', 'delete', creator)) out.push('archive');
+  // Archive / Delete draft needs the plan: the server's DELETE of a request does (403 once it lapsed),
+  // as the classic read-only list (u3-studio-lapsed-help#2). A lapsed plan keeps the rest; Edit opens
+  // the builder's "plan not active" banner. While a stale cache hides a renewed plan, the button waits
+  // for the startup load's redraw.
+  if ((offered.has('archive') || offered.has('delete')) && studioAdsCanArchive(request) && adsStudioCanUse()
+    && canActOnRecord('adCampaignRequests', 'delete', creator)) out.push('archive');
   if (offered.has('ask')) out.push('ask');
   return out;
 }
@@ -8988,8 +9101,11 @@ function studioBuilderLocationLabel(key, language) {
   return (language || (adsStudioIsAr() ? 'ar' : 'en')) === 'ar' ? hit.ar : hit.en;
 }
 
+// The places on screen: the chips' names, else the free-text places as written (a request saved by the
+// classic wizard whose places are not all chips: they stay until a chip is chosen).
 function studioBuilderPlacesText(draft) {
-  return studioBuilderLocationKeys(draft).map(key => studioBuilderLocationLabel(key)).join(adsStudioIsAr() ? '، ' : ', ');
+  const keys = studioBuilderShownKeys(draft);
+  return (keys.length ? keys.map(key => studioBuilderLocationLabel(key)) : studioBuilderTypedPlaces(draft)).join(adsStudioIsAr() ? '، ' : ', ');
 }
 
 function studioBuilderCleanOptions(reply) {
@@ -9394,6 +9510,37 @@ function studioBuilderLocationKeys(draft) {
   return unique.includes(STUDIO_BUILDER_LIBYA) && unique.length > 1 ? unique.filter(key => key !== STUDIO_BUILDER_LIBYA) : unique;
 }
 
+// The free-text places (all the classic wizard writes: its "Cities or countries" box has no chips, so a
+// request saved there has `locations` such as ['Libya'] and no locationKeys). An old entry may still hold
+// several, split here as that box splits them.
+function studioBuilderTypedPlaces(draft) {
+  return (Array.isArray(draft.locations) ? draft.locations : [])
+    .flatMap(item => String(item === null || item === undefined ? '' : item).split(/[,\n،]/))
+    .map(item => item.replace(/[\u0000-\u001f\u007f]/g, ' ').trim()).filter(Boolean);
+}
+
+// The chip a free-text place names: its key, English or Arabic name in any case or spacing (as the
+// server's libya_location_key reads them, less its other spellings such as 'Misurata', which ad-options
+// does not send: such a place is shown as written); '' when it is none of the chips.
+function studioBuilderPlaceKey(place) {
+  const plain = value => String(value || '').toLowerCase().replace(/[\s\-.'’_]+/g, '_').replace(/^_+|_+$/g, '');
+  const wanted = plain(place);
+  const hit = wanted ? studioBuilderLocationList().find(item => [item.key, item.en, item.ar].some(name => plain(name) === wanted)) : null;
+  return hit ? hit.key : '';
+}
+
+// The chips drawn pressed, counted by the places check and toggled from: the draft's own, else the ones
+// its free-text places name when every one of them is a chip. Nothing is guessed: places that are not all
+// chips (or the whole country with a city, or more than the 25 chips a request may hold) press none and are
+// shown as written. These keys are never sent; the payload sends places only once a chip is chosen
+// (studioBuilderPayload).
+function studioBuilderShownKeys(draft) {
+  const own = studioBuilderLocationKeys(draft);
+  if (own.length) return own;
+  const keys = Array.from(new Set(studioBuilderTypedPlaces(draft).map(studioBuilderPlaceKey)));
+  return keys.length && keys.length <= 25 && !keys.includes('') && !(keys.includes(STUDIO_BUILDER_LIBYA) && keys.length > 1) ? keys : [];
+}
+
 function studioBuilderPhotos(draft) {
   return (Array.isArray(draft.creativeImages) ? draft.creativeImages : []).filter(isSafeAdsStudioCreativeSource).slice(0, 3);
 }
@@ -9432,7 +9579,7 @@ function studioBuilderPayload(d, session) {
   const destination = studioBuilderDestination(d.destination);
   if (destination !== null) out.destination = destination || (boost === 'boost_post' && ref ? ref : '');
   // Places: the chips' keys, and their English names for the staff (an older request that has only
-  // free-text places keeps them until a chip is chosen).
+  // free-text places keeps them until a chip is chosen; the chips they name are drawn, never sent).
   const keys = studioBuilderLocationKeys(d);
   if (keys.length) {
     out.locationKeys = keys;
@@ -9777,7 +9924,8 @@ function studioBuilderStepProblems(session, key) {
     if (destination === null) out.destination = studioBuilderT('Use a link that starts with https:// or a phone number such as 091 234 5678.', 'استخدم رابطاً يبدأ بـ https:// أو رقم هاتف مثل 091 234 5678.');
     else if (!destination) out.destination = studioBuilderT('Add where people should go: a link or a phone number.', 'أضف وجهة الناس: رابطاً أو رقم هاتف.');
   }
-  if ((key === 'audience' || (key === 'budget' && session.kind === 'boost')) && !studioBuilderLocationKeys(d).length) {
+  // Stored free-text places count (the server's submit accepts `locations` alone).
+  if ((key === 'audience' || (key === 'budget' && session.kind === 'boost')) && !studioBuilderShownKeys(d).length && !studioBuilderTypedPlaces(d).length) {
     out.locations = studioBuilderT('Choose at least one place.', 'اختر مكاناً واحداً على الأقل.');
   }
   if (key === 'audience') {
@@ -10017,7 +10165,7 @@ function studioBuilderToggleLocation(index) {
   const item = studioBuilderLocationList()[Number(index)];
   if (!session || !item) return;
   const d = session.draft;
-  let keys = studioBuilderLocationKeys(d);
+  let keys = studioBuilderShownKeys(d);  // a classic request's places that are chips are kept: a tap adds or removes one
   if (item.key === STUDIO_BUILDER_LIBYA) keys = [STUDIO_BUILDER_LIBYA];
   else {
     keys = keys.filter(key => key !== STUDIO_BUILDER_LIBYA);
@@ -10708,16 +10856,19 @@ function studioBuilderContentStep(session) {
 // ---- audience (full 4; the places also on the quick boost's budget step)
 
 function studioBuilderLocationChips(session) {
-  const keys = studioBuilderLocationKeys(session.draft);
+  const keys = studioBuilderShownKeys(session.draft);
   const options = _studioBuilder.options;
   studioBuilderLoadOptions();
   const chips = studioBuilderLocationList().map((item, index) => studioBuilderChip(
     adsStudioIsAr() ? item.ar : item.en, keys.includes(item.key), `studioBuilderToggleLocation(${index})`, `studio-builder-place-${item.key}`, item.key === STUDIO_BUILDER_LIBYA ? 'map' : ''
   )).join('');
+  // Saved places that press no chip are named, so the customer sees what a tap would replace.
+  const typed = keys.length ? '' : studioBuilderTypedPlaces(session.draft).join(adsStudioIsAr() ? '، ' : ', ');
+  const saved = typed ? studioBuilderNote(studioEsc(studioBuilderT(`Saved places: ${typed}. Choosing a place here replaces them.`, `الأماكن المحفوظة: ${typed}. اختيار مكان هنا يستبدلها.`)), '', 'map-pin') : '';
   const more = options.state === 'failed'
     ? studioBuilderNote(studioEsc(studioBuilderT('The list of cities could not be loaded.', 'تعذّر تحميل قائمة المدن.')), 'warn', 'triangle-alert')
     : (options.state !== 'done' ? studioBuilderNote(studioEsc(studioBuilderT('Loading the cities…', 'نحمّل المدن…')), '', 'loader') : '');
-  return `<div class="studio-b-chips" role="group" aria-label="${studioEsc(studioBuilderT('Places', 'الأماكن'))}">${chips}</div>${more}`;
+  return `<div class="studio-b-chips" role="group" aria-label="${studioEsc(studioBuilderT('Places', 'الأماكن'))}">${chips}</div>${saved}${more}`;
 }
 
 function studioBuilderAudienceStep(session) {
@@ -11333,9 +11484,10 @@ if (_studioBuilderClassicUpload) {
 //   - Add money (?tab=wallet&id=add-money; Back returns to the wallet): purpose first (my ads in
 //     dollars, or my plan in dinars), amount ($10/$25/$50/$100 or typed, Arabic digits too),
 //     method, a confirm screen, then the PAY- code and how to pay. One idempotency key per
-//     (user, currency, amount, method) until the server answers with the request (kept across
-//     reopening Add money), so a retry after a lost answer replays the same request instead of
-//     adding a second one (a replay that finds it cancelled or confirmed makes a new one). Other
+//     (user, currency, amount, method) until the server answers with the request or the wallet
+//     shows it waiting (kept across reopening Add money), so a retry after a lost answer replays the
+//     same request instead of adding a second one (a replay that finds it cancelled or confirmed
+//     makes a new one; a request the wallet already showed, maybe paid, is never "created" again). Other
 //     screens open it with studioWalletOpenAdd(purpose, amountMinor): the request builder's "Add
 //     money" (15l) asks for the missing dollars.
 // Account (?tab=account) — name (read only), language, theme, the optional WhatsApp number with
@@ -11361,6 +11513,8 @@ const STUDIO_WALLET_METHOD_RE = /^[a-z0-9_]{2,40}$/;
 // (server/wallet_payments.py) in the reader's words. Anything else goes through the studio map.
 const STUDIO_WALLET_REFUSALS = Object.freeze([
   ['Too many unpaid charge requests', 'You already have 5 payment requests waiting. Pay or cancel one of them first.', 'لديك 5 طلبات دفع تنتظر. ادفع أحدها أو ألغِه أولاً.'],
+  // The daily cap (HTTP 429, wallet_payments.MAX_PAYMENT_REQUESTS_PER_DAY) lasts up to a day, never "a minute".
+  ['Too many charge requests today', 'You made too many payment requests today. Try again tomorrow, or ask the Albayan team.', 'أنشأت طلبات دفع كثيرة اليوم. أعد المحاولة غداً، أو اسأل فريق البيان.'],
   ['Minimum wallet charge is', 'The smallest amount you can add is 1.00.', 'أقل مبلغ يمكنك إضافته هو 1.00.'],
   ['Unknown payment method', 'This payment method is no longer offered. Choose another one.', 'طريقة الدفع هذه لم تعد متاحة. اختر طريقة أخرى.'],
   ['The wallet is charged in USD or LYD', 'Money can be added in dollars or dinars only.', 'يمكن إضافة المال بالدولار أو الدينار فقط.'],
@@ -11380,7 +11534,7 @@ const _studioWallet = {
   requestsAt: 0, listLoading: null, listAgain: false,
   methods: null, rate: 0, methodsFailed: false, methodsLoading: null,
   add: null,                               // the Add money flow (studioWalletNewFlow)
-  idem: { fingerprint: '', key: '' },      // the create's idempotency key, until the server answers with the request
+  idem: { fingerprint: '', key: '' },      // the create's idempotency key, until the server answers with the request or the wallet shows it
   busy: new Set(),                         // single-flight: 'create', 'cancel:<id>', 'receipt:<id>'
   plansAsked: false,
   whereOpen: false                         // "Where is every dollar?" stays open across redraws
@@ -11458,9 +11612,12 @@ function studioWalletLydEstimate(amountMinor, rate) {
 }
 
 function studioWalletErrorText(error, kind = 'action') {
-  const detail = error && error.payload && typeof error.payload.detail === 'string' ? error.payload.detail : '';
   const status = Number(error && error.status) || 0;
-  if (detail && status >= 400 && status < 500 && status !== 429) {
+  // apiJson keeps a 429's detail only as its message (no payload): the daily cap is told apart by its
+  // words; the per-minute limit ("Too many wallet payment requests") keeps the studio's "wait a minute".
+  const detail = error && error.payload && typeof error.payload.detail === 'string' ? error.payload.detail
+    : (status === 429 && error && typeof error.message === 'string' ? error.message : '');
+  if (detail && status >= 400 && status < 500) {
     const hit = STUDIO_WALLET_REFUSALS.find(([start]) => detail.startsWith(start));
     if (hit) return adsStudioText(hit[1], hit[2]);
   }
@@ -11542,7 +11699,8 @@ function studioWalletRequestRow(entity) {
     createdAt: studioWalletText(data.createdAt, 40),
     confirmedAt: studioWalletText(data.confirmedAt, 40),
     canceledAt: studioWalletText(data.canceledAt, 40),
-    hasReceipt: Number(data._photoCount || 0) > 0 || !!data.receiptPhotoAt || !!data.receiptPhoto
+    hasReceipt: Number(data._photoCount || 0) > 0 || !!data.receiptPhotoAt || !!data.receiptPhoto,
+    idempotencyKey: typeof data.idempotencyKey === 'string' ? data.idempotencyKey : ''  // never drawn: renderStudioWalletPending spends a kept key it shows
   };
 }
 
@@ -11567,8 +11725,9 @@ function studioWalletMethodName(id) {
 }
 
 // The payment methods and today's dollar rate: read once. After a failure only a person asks
-// again (Try again, Refresh), so a screen that redraws never loops on a failing read. An answer
-// without a rate blocks dollars the same way: a person's retry asks again (the methods stay shown).
+// again (Try again, Refresh), so a screen that redraws never loops on a failing read; the screens
+// that miss them say so with Try again (Add money's method step, the wallet's waiting payments). An
+// answer without a rate blocks dollars the same way: a person's retry asks again (the methods stay shown).
 function studioWalletLoadMethods(retry = false) {
   if (_studioWallet.methods && (_studioWallet.rate > 0 || retry !== true)) return Promise.resolve(_studioWallet.methods);
   if (_studioWallet.methodsLoading) return _studioWallet.methodsLoading;
@@ -11885,6 +12044,11 @@ function renderStudioWalletPayCard(item, methodName, how, actions, noBuy) {
 function renderStudioWalletPending(summary) {
   const rows = studioWalletPendingRows(summary);
   if (!rows.length) return '';
+  // The request a lost Add money answer left behind is shown waiting here (its list row has the kept key),
+  // so it may get paid: the key is spent and the next Add money makes a new request, never "created" again.
+  // A list read alone spends nothing: a customer still on the confirm screen retries into the same request.
+  const kept = _studioWallet.idem.key;
+  if (kept && rows.some(item => item.request && item.request.idempotencyKey === kept)) _studioWallet.idem = { fingerprint: '', key: '' };
   const noBuy = adsStudioBuyingHidden();  // the iPhone app (15c): the request and Cancel, never how to pay it
   const card = item => {
     const request = item.request;
@@ -11893,11 +12057,23 @@ function renderStudioWalletPending(summary) {
     return renderStudioWalletPayCard(item, request && request.method ? studioWalletMethodName(request.method) : '',
       renderStudioWalletInstruction(request, item.reference), `${noBuy ? '' : renderStudioWalletReceipt(request)}${cancel}`, noBuy);
   };
+  // A failed methods read is not asked again by a redraw: a waiting payment whose method it left unknown
+  // misses its method's instructions and the receipt button, so the section says so, with Try again.
+  const methodsLost = !noBuy && _studioWallet.methodsFailed
+    && rows.some(item => item.request && item.request.method && !studioWalletMethod(item.request.method));
   return `
             <section class="studio-v2-wallet-section" data-testid="studio-wallet-pending" aria-labelledby="studio-wallet-pending-title">
               <h2 id="studio-wallet-pending-title" class="studio-v2-wallet-h2">${studioEsc(adsStudioText('Payment requests', 'طلبات الدفع'))}</h2>
+              ${methodsLost ? renderStudioWalletMethodsProblem(adsStudioText(
+    'The payment methods could not be read, so the steps to pay and the receipt button may be missing below.',
+    'تعذّرت قراءة طرق الدفع، لذلك قد تنقص أدناه خطوات الدفع وزر إرفاق الإيصال.'), 'studio-wallet-methods-problem') : ''}
               ${rows.map(card).join('')}
             </section>`;
+}
+
+// The methods read failed: the reason and Try again (a person's retry, studioWalletRetryMethods).
+function renderStudioWalletMethodsProblem(text, testid = '') {
+  return `<div class="studio-v2-wallet-banner is-bad" role="alert"${testid ? ` data-testid="${testid}"` : ''}>${studioWalletIcon('circle-alert')}<div class="studio-v2-wallet-banner-body"><p class="studio-v2-wallet-banner-text">${studioEsc(text)}</p><button type="button" class="studio-v2-action" data-testid="studio-wallet-methods-retry" onclick="studioWalletRetryMethods()">${studioWalletIcon('refresh-cw')}<span>${studioEsc(adsStudioText('Try again', 'أعد المحاولة'))}</span></button></div></div>`;
 }
 
 function renderStudioWalletReserved(reserved) {
@@ -12260,9 +12436,10 @@ async function studioWalletCreate() {
     return;
   }
   if (currency === 'USD' && !(_studioWallet.rate > 0)) return;  // the confirm screen explains why
-  // One key per (user, currency, amount, method) until the server answers with the request: a retry
-  // after a lost answer, even from a reopened Add money, replays the same request on the server
-  // instead of making a second one (the classic charge screen keeps its key the same way, 12c).
+  // One key per (user, currency, amount, method) until the server answers with the request or the
+  // wallet shows it waiting (renderStudioWalletPending): a retry after a lost answer, even from a reopened
+  // Add money, replays the same request on the server instead of making a second one (the classic charge
+  // screen keeps its key the same way, 12c).
   const fingerprint = `${uid}|${currency}|${parsed.minor}|${method.id}`;
   if (_studioWallet.idem.fingerprint !== fingerprint || !_studioWallet.idem.key) {
     _studioWallet.idem = { fingerprint, key: Security.generateSecureId('studiopay') };
@@ -12424,7 +12601,7 @@ function renderStudioWalletMethodStep(flow) {
   } else if (_studioWallet.methodsLoading || !_studioWallet.methodsFailed) {
     list = `<p class="studio-v2-wallet-loading" role="status">${studioEsc(adsStudioText('Reading the payment methods…', 'جارٍ قراءة طرق الدفع…'))}</p>`;
   } else {
-    list = `<div class="studio-v2-wallet-banner is-bad" role="alert">${studioWalletIcon('circle-alert')}<div class="studio-v2-wallet-banner-body"><p class="studio-v2-wallet-banner-text">${studioEsc(adsStudioText('The payment methods could not be read.', 'تعذّرت قراءة طرق الدفع.'))}</p><button type="button" class="studio-v2-action" data-testid="studio-wallet-methods-retry" onclick="studioWalletRetryMethods()">${studioWalletIcon('refresh-cw')}<span>${studioEsc(adsStudioText('Try again', 'أعد المحاولة'))}</span></button></div></div>`;
+    list = renderStudioWalletMethodsProblem(adsStudioText('The payment methods could not be read.', 'تعذّرت قراءة طرق الدفع.'));
   }
   return `
             <h2 class="studio-v2-wallet-h2">${studioEsc(adsStudioText('How will you pay?', 'كيف ستدفع؟'))}</h2>
@@ -12897,7 +13074,8 @@ const _studioHelp = {
   classic: { view: 'list', id: '', filter: 'active' },
   pages: { list: null, loadedAt: 0, failedAt: 0, loading: null }
 };
-const _studioStop = { forUser: '', id: '', note: '', sending: false, error: '', result: null, el: null, opener: null, attempts: new Map(), requested: new Map() };
+// request: the row the open sheet was opened for (studioStopSheetRedraw), kept while the synced row moves on.
+const _studioStop = { forUser: '', id: '', request: null, note: '', sending: false, error: '', result: null, el: null, opener: null, attempts: new Map(), requested: new Map() };
 const _studioInbox = { forUser: '', generation: 0, items: [], nextCursor: null, unread: 0, seenAt: '', loadedAt: 0, failedAt: 0, loading: null, again: false, error: null, more: null, marking: null, onScreen: false };
 const _studioStaff = {
   forUser: '', generation: 0, filter: 'active',
@@ -13877,12 +14055,14 @@ function renderStudioHelpThread(view) {
   studioHelpWantThread(id);
   const ticket = slot.ticket || studioHelpKnownTicket(id);
   const back = `<button type="button" class="studio-help-link" data-testid="studio-help-back" onclick="studioHelpGo('list')">${studioHelpIcon(adsStudioIsAr() ? 'arrow-right' : 'arrow-left', 'studio-help-ask-icon')}<span>${studioEsc(adsStudioText('All tickets', 'كل التذاكر'))}</span></button>`;
-  if (!ticket) {
-    const inner = slot.error
-      ? renderStudioHelpProblem(slot.error, `studioHelpRetryThread('${id}')`, 'studio-help-problem')
-      : `<p class="studio-help-empty" data-testid="studio-help-loading">${studioEsc(adsStudioText('Reading the ticket…', 'نقرأ التذكرة…'))}</p>`;
-    return `<section class="studio-help-card" data-testid="studio-ticket-thread" data-ticket="${studioEsc(id)}">${back}${inner}</section>`;
-  }
+  // Before the thread's own read: "Reading the ticket…", or that read's problem with Try again.
+  const wait = slot.error
+    ? renderStudioHelpProblem(slot.error, `studioHelpRetryThread('${id}')`, 'studio-help-problem')
+    : `<p class="studio-help-empty" data-testid="studio-help-loading">${studioEsc(adsStudioText('Reading the ticket…', 'نقرأ التذكرة…'))}</p>`;
+  if (!ticket) return `<section class="studio-help-card" data-testid="studio-ticket-thread" data-ticket="${studioEsc(id)}">${back}${wait}</section>`;
+  // A ticket from the list draws its head at once; its messages, the reply box and Resolve / Reopen wait for
+  // the thread's read: never "No messages yet." over an answer not read yet, nor a reply that has not seen it.
+  const known = !!slot.loadedAt;
   const reply = studioHelpReply(id);
   const resolved = ticket.status === 'resolved';
   const reopenOpen = resolved && ticket.reopenUntil && Date.parse(ticket.reopenUntil) > Date.now();
@@ -13906,9 +14086,9 @@ function renderStudioHelpThread(view) {
             ${studioHelpRelatedLink(ticket)}
             <p class="studio-help-note" data-testid="studio-ticket-state">${studioEsc(stateLine)}</p>
             ${slot.error && slot.loadedAt ? `<p class="studio-help-note">${studioEsc(adsStudioText('The thread could not be refreshed; it shows what we know.', 'تعذّر تحديث المحادثة؛ تعرض ما نعرفه.'))}</p>` : ''}
-            ${renderStudioHelpMessages(slot.messages)}
-            ${closed ? '' : renderStudioHelpReplyForm(id, reply, `studioHelpReplySend('${id}');`, 'studio-ticket-reply')}
-            ${actions ? `<div class="studio-help-actions">${actions}</div>` : ''}
+            ${known ? renderStudioHelpMessages(slot.messages) : wait}
+            ${closed || !known ? '' : renderStudioHelpReplyForm(id, reply, `studioHelpReplySend('${id}');`, 'studio-ticket-reply')}
+            ${actions && known ? `<div class="studio-help-actions">${actions}</div>` : ''}
           </section>`;
 }
 
@@ -14228,6 +14408,10 @@ function renderStudioInboxBody() {
     }).join('')}</ul>`;
     if (_studioInbox.nextCursor) body += `<button type="button" class="studio-v2-action studio-help-small" data-testid="studio-inbox-more" onclick="studioInboxMore()"${_studioInbox.loading ? ' disabled' : ''}>${studioEsc(adsStudioText('Show older', 'اعرض الأقدم'))}</button>`;
   }
+  // A read that failed while the feed is held (the read on opening, a re-read, "Show older"): the items and the
+  // count may be out of date. Say so, with Try again (the Inbox has no Refresh of its own).
+  const stale = _studioInbox.loadedAt && _studioInbox.error && !_studioInbox.loading
+    ? renderStudioHelpProblem({ text: adsStudioText('The inbox could not be refreshed; it shows what we know.', 'تعذّر تحديث الإشعارات؛ تعرض ما نعرفه.') }, 'studioInboxRetry()', 'studio-inbox-stale') : '';
   return `
         <div class="studio-help studio-inbox" data-testid="studio-inbox">
           <section class="studio-help-card" aria-labelledby="studio-inbox-title">
@@ -14236,6 +14420,7 @@ function renderStudioInboxBody() {
               <button type="button" class="studio-v2-action studio-help-small" data-testid="studio-inbox-seen" onclick="studioInboxMarkSeen()"${count && !marking ? '' : ' disabled'}${marking ? ' aria-busy="true"' : ''}>${studioHelpIcon('check-check')}<span>${studioEsc(adsStudioText('Mark all seen', 'تعليم الكل كمقروء'))}</span></button>
             </div>
             <p class="studio-help-note" data-testid="studio-inbox-unread" data-count="${count}">${studioEsc(count ? adsStudioText(`${count} new`, `${count} جديدة`) : adsStudioText('Nothing new', 'لا جديد'))}</p>
+            ${stale}
             ${body}
           </section>
         </div>`;
@@ -14248,7 +14433,7 @@ if (typeof studioV2RegisterScreen === 'function') studioV2RegisterScreen('inbox'
 function studioStopScope() {
   const uid = studioHelpUserId();
   if (_studioStop.forUser !== uid) {
-    Object.assign(_studioStop, { forUser: uid, id: '', note: '', sending: false, error: '', result: null, attempts: new Map(), requested: new Map() });
+    Object.assign(_studioStop, { forUser: uid, id: '', request: null, note: '', sending: false, error: '', result: null, attempts: new Map(), requested: new Map() });
     studioStopSheetClose();
   }
   return uid;
@@ -14315,6 +14500,7 @@ function studioStopSheetClose() {
   _studioStop.el = null;
   _studioStop.opener = null;
   _studioStop.id = '';
+  _studioStop.request = null;
   if (el && el.isConnected) el.remove();
   try { if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus(); } catch (_) {}
 }
@@ -14399,7 +14585,10 @@ function renderStudioStopSheet(request, view) {
 
 function studioStopSheetRedraw() {
   const el = _studioStop.el;
-  const request = studioStopRequest(_studioStop.id);
+  // The synced row may stop being Approved while the sheet is open (the team stopped the ad): the sheet still
+  // shows what Send does (Sending…, the server's refusal or the ticket) from the row it was opened for.
+  const kept = _studioStop.request && _studioStop.request.id === _studioStop.id ? _studioStop.request : null;
+  const request = studioStopRequest(_studioStop.id) || kept;
   if (!el || !el.isConnected || !request) return;
   const holder = document.createElement('div');
   holder.innerHTML = renderStudioStopSheet(request, _studioStop).trim();
@@ -14430,7 +14619,7 @@ function studioStopSheetOpen(id, opener = null) {
   if (!request) return false;
   studioStopScope();
   studioStopSheetClose();
-  Object.assign(_studioStop, { id: request.id, note: '', sending: false, error: '', result: null, opener: opener || null });
+  Object.assign(_studioStop, { id: request.id, request, note: '', sending: false, error: '', result: null, opener: opener || null });
   const holder = document.createElement('div');
   holder.innerHTML = renderStudioStopSheet(request, _studioStop).trim();
   const el = holder.firstElementChild;
@@ -14714,6 +14903,12 @@ function studioStaffRemoveNumber(customerId, slot) {
         slot.url = '';
         slot.error = removed ? adsStudioText('The number was removed.', 'حُذف الرقم.')
           : adsStudioText('This customer has no WhatsApp number saved: nothing to remove.', 'لا يوجد رقم واتساب محفوظ لهذا العميل: لا شيء لحذفه.');
+        // The number is gone for every ticket of this customer: a link another of their tickets got earlier goes too.
+        // A new entry, so a link read still in flight for one of them lands on the old one, never on screen.
+        for (const [ticketId, entry] of _studioStaff.contacts) {
+          const thread = _studioStaff.threads.get(ticketId);
+          if (entry !== slot && thread && thread.ticket && thread.ticket.ownerId === owner) _studioStaff.contacts.set(ticketId, { url: '', error: slot.error, loading: null });
+        }
         studioHelpNotify(true, removed ? adsStudioText('WhatsApp number removed', 'حُذف رقم واتساب') : adsStudioText('Nothing to remove', 'لا شيء لحذفه'),
           removed ? adsStudioText('The team can no longer message this customer there.', 'لن يراسل الفريق هذا العميل عليه بعد الآن.') : slot.error);
       }, error => {
@@ -14789,6 +14984,10 @@ function renderStudioStaffThread(id) {
       ? renderStudioHelpProblem(slot.error, `studioStaffRetryThread('${id}')`, 'studio-staff-problem')
       : `<p class="studio-help-empty">${studioEsc(adsStudioText('Reading the ticket…', 'نقرأ التذكرة…'))}</p>`;
   }
+  // A re-read that failed while the thread is held (Refresh, or a draw's re-read): the customer may have written
+  // since. Say so, with Try again.
+  const stale = slot.error && !slot.loading
+    ? renderStudioHelpProblem({ text: adsStudioText('The thread could not be refreshed; it shows what we know.', 'تعذّر تحديث المحادثة؛ تعرض ما نعرفه.') }, `studioStaffRetryThread('${id}')`, 'studio-staff-thread-stale') : '';
   const reply = studioStaffReply(id);
   const busy = _studioStaff.busy.has(`status:${id}`);
   const contact = _studioStaff.contacts.get(id) || { url: '', error: '', loading: null };
@@ -14809,6 +15008,7 @@ function renderStudioStaffThread(id) {
   return `
             <div class="studio-help-thread" data-testid="studio-staff-thread" data-ticket="${studioEsc(id)}" data-status="${studioEsc(ticket.status)}"${tiktok ? ` data-tiktok-state="${studioEsc(tiktok.state)}"` : ''}>
               ${studioHelpRelatedLinkStaff(ticket)}
+              ${stale}
               ${renderStudioHelpMessages(slot.messages, true)}
               ${renderStudioHelpReplyForm(id, reply, `studioStaffReplySend('${id}');`, 'studio-staff-reply', true)}
               ${tiktok ? renderStudioTikTokDeskActions(tiktok, 'studioStaffTikTokChanged') : ''}
@@ -14849,6 +15049,10 @@ function renderStudioStaffTicketsClassic() {
     }).join('')}</ul>`;
     if (slot.nextCursor) body += `<button type="button" class="studio-v2-action studio-help-small" data-testid="studio-staff-more" onclick="studioStaffMore()"${slot.loading ? ' disabled' : ''}>${studioEsc(adsStudioText('Show more', 'اعرض المزيد'))}</button>`;
   }
+  // A Refresh, re-read or "Show more" that failed while a list is held: say so, the rows may be out of date
+  // (Refresh above reads the list and the expanded ticket again).
+  const stale = slot.loadedAt && slot.error && !slot.loading
+    ? `<p class="studio-help-note" role="status" data-testid="studio-staff-stale">${studioEsc(adsStudioText('The list could not be refreshed; it shows what we know.', 'تعذّر تحديث القائمة؛ تعرض ما نعرفه.'))}</p>` : '';
   const urgent = slot.items.filter(ticket => (ticket.urgent || ticket.stopRequest) && (ticket.status !== 'resolved' || ticket.stopOpen)).length;
   return `
     <section class="studio-help studio-staff-tickets" data-testid="studio-staff-tickets" aria-labelledby="studio-staff-tickets-title">
@@ -14859,6 +15063,7 @@ function renderStudioStaffTicketsClassic() {
         </div>
         <p class="studio-help-note">${studioEsc(adsStudioText('Stop requests come first. A reply marks the ticket answered; payment and account tickets are handled by admins.', 'طلبات الإيقاف أولاً. الرد يعلّم التذكرة كمردود عليها؛ تذاكر الدفع والحساب يعالجها المديرون.'))}</p>
         <div class="studio-help-chips" role="group" aria-label="${studioEsc(adsStudioText('Show', 'اعرض'))}">${chips}</div>
+        ${stale}
         ${body}
       </div>${renderStudioStaffRemover()}
     </section>`;
@@ -14975,6 +15180,8 @@ function ensureStudioBundle(name, readyCheck = null) {
   if (slot.promise) return slot.promise;
   // Cooldown after a failure: every render calls this, and re-requesting looped offline.
   if (slot.state === 'failed' && Date.now() - slot.failedAt < _STUDIO_BUNDLE_RETRY_COOLDOWN_MS) return Promise.resolve();
+  // A stale tab got the reload notice: re-asking by itself would only pop it up again. Retry still asks.
+  if (slot.state === 'failed' && typeof window !== 'undefined' && window.__albayanStaleBuild === true) return Promise.resolve();
   slot.state = 'loading';
   slot.promise = new Promise((resolve) => {
     const tag = document.createElement('script');
@@ -15547,7 +15754,8 @@ function renderStudioTikTokNote(request) {
 
 function renderStudioTikTokRequest(request, service) {
   const ago = studioExtrasAgo(request.stateAt || request.lastMessageAt || request.updatedAt || request.createdAt);
-  const fresh = request.id === _studioTikTok.sentId;
+  // The request sent here is highlighted only while it still waits for the team (as the card's "received" line).
+  const fresh = request.id === _studioTikTok.sentId && request.state === 'open';
   return `
               <li class="studio-help-row studio-tiktok-item${fresh ? ' is-fresh' : ''}" data-testid="studio-tiktok-item-${studioEsc(request.id)}" data-state="${studioEsc(request.state)}">
                 <span class="studio-help-row-head"><span class="studio-help-number">${studioEsc(request.number)}</span>${renderStudioTikTokHandle(request)}${renderStudioTikTokState(request)}</span>
@@ -15619,7 +15827,9 @@ function renderStudioTikTokSection() {
   // A Refresh, re-read or "Show older" that failed while a list is held: say so, the rows may be out of date.
   const stale = slot.loadedAt && slot.error && !slot.loading
     ? `<p class="studio-help-note" role="status" data-testid="studio-tiktok-stale">${studioEsc(adsStudioText('The list could not be refreshed; it shows what we know.', 'تعذّر تحديث القائمة؛ تعرض ما نعرفه.'))}</p>` : '';
-  const sent = slot.sentId && slot.items.some(item => item.id === slot.sentId)
+  // "We received your request… within one business day" only while that request still waits for the team (state
+  // open, PLAN.md J9): never beside its own In progress, Done, Not possible or Cancelled badge.
+  const sent = slot.sentId && slot.items.some(item => item.id === slot.sentId && item.state === 'open')
     ? `<p class="studio-tiktok-sent" role="status" data-testid="studio-tiktok-sent">${studioExtrasIcon('circle-check', 'studio-help-status-icon')}<span>${studioEsc(studioTikTokText(STUDIO_TIKTOK_TEXTS.sent))}</span></p>` : '';
   return `
         <div class="studio-help studio-tiktok" data-testid="studio-tiktok" data-open="${open ? '1' : '0'}">

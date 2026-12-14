@@ -87,6 +87,8 @@ function ensureStudioBundle(name, readyCheck = null) {
   if (slot.promise) return slot.promise;
   // Cooldown after a failure: every render calls this, and re-requesting looped offline.
   if (slot.state === 'failed' && Date.now() - slot.failedAt < _STUDIO_BUNDLE_RETRY_COOLDOWN_MS) return Promise.resolve();
+  // A stale tab got the reload notice: re-asking by itself would only pop it up again. Retry still asks.
+  if (slot.state === 'failed' && typeof window !== 'undefined' && window.__albayanStaleBuild === true) return Promise.resolve();
   slot.state = 'loading';
   slot.promise = new Promise((resolve) => {
     const tag = document.createElement('script');

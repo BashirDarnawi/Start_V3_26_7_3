@@ -100,7 +100,8 @@ const _studioHelp = {
   classic: { view: 'list', id: '', filter: 'active' },
   pages: { list: null, loadedAt: 0, failedAt: 0, loading: null }
 };
-const _studioStop = { forUser: '', id: '', note: '', sending: false, error: '', result: null, el: null, opener: null, attempts: new Map(), requested: new Map() };
+// request: the row the open sheet was opened for (studioStopSheetRedraw), kept while the synced row moves on.
+const _studioStop = { forUser: '', id: '', request: null, note: '', sending: false, error: '', result: null, el: null, opener: null, attempts: new Map(), requested: new Map() };
 const _studioInbox = { forUser: '', generation: 0, items: [], nextCursor: null, unread: 0, seenAt: '', loadedAt: 0, failedAt: 0, loading: null, again: false, error: null, more: null, marking: null, onScreen: false };
 const _studioStaff = {
   forUser: '', generation: 0, filter: 'active',
@@ -1080,12 +1081,14 @@ function renderStudioHelpThread(view) {
   studioHelpWantThread(id);
   const ticket = slot.ticket || studioHelpKnownTicket(id);
   const back = `<button type="button" class="studio-help-link" data-testid="studio-help-back" onclick="studioHelpGo('list')">${studioHelpIcon(adsStudioIsAr() ? 'arrow-right' : 'arrow-left', 'studio-help-ask-icon')}<span>${studioEsc(adsStudioText('All tickets', 'كل التذاكر'))}</span></button>`;
-  if (!ticket) {
-    const inner = slot.error
-      ? renderStudioHelpProblem(slot.error, `studioHelpRetryThread('${id}')`, 'studio-help-problem')
-      : `<p class="studio-help-empty" data-testid="studio-help-loading">${studioEsc(adsStudioText('Reading the ticket…', 'نقرأ التذكرة…'))}</p>`;
-    return `<section class="studio-help-card" data-testid="studio-ticket-thread" data-ticket="${studioEsc(id)}">${back}${inner}</section>`;
-  }
+  // Before the thread's own read: "Reading the ticket…", or that read's problem with Try again.
+  const wait = slot.error
+    ? renderStudioHelpProblem(slot.error, `studioHelpRetryThread('${id}')`, 'studio-help-problem')
+    : `<p class="studio-help-empty" data-testid="studio-help-loading">${studioEsc(adsStudioText('Reading the ticket…', 'نقرأ التذكرة…'))}</p>`;
+  if (!ticket) return `<section class="studio-help-card" data-testid="studio-ticket-thread" data-ticket="${studioEsc(id)}">${back}${wait}</section>`;
+  // A ticket from the list draws its head at once; its messages, the reply box and Resolve / Reopen wait for
+  // the thread's read: never "No messages yet." over an answer not read yet, nor a reply that has not seen it.
+  const known = !!slot.loadedAt;
   const reply = studioHelpReply(id);
   const resolved = ticket.status === 'resolved';
   const reopenOpen = resolved && ticket.reopenUntil && Date.parse(ticket.reopenUntil) > Date.now();
@@ -1109,9 +1112,9 @@ function renderStudioHelpThread(view) {
             ${studioHelpRelatedLink(ticket)}
             <p class="studio-help-note" data-testid="studio-ticket-state">${studioEsc(stateLine)}</p>
             ${slot.error && slot.loadedAt ? `<p class="studio-help-note">${studioEsc(adsStudioText('The thread could not be refreshed; it shows what we know.', 'تعذّر تحديث المحادثة؛ تعرض ما نعرفه.'))}</p>` : ''}
-            ${renderStudioHelpMessages(slot.messages)}
-            ${closed ? '' : renderStudioHelpReplyForm(id, reply, `studioHelpReplySend('${id}');`, 'studio-ticket-reply')}
-            ${actions ? `<div class="studio-help-actions">${actions}</div>` : ''}
+            ${known ? renderStudioHelpMessages(slot.messages) : wait}
+            ${closed || !known ? '' : renderStudioHelpReplyForm(id, reply, `studioHelpReplySend('${id}');`, 'studio-ticket-reply')}
+            ${actions && known ? `<div class="studio-help-actions">${actions}</div>` : ''}
           </section>`;
 }
 
@@ -1431,6 +1434,10 @@ function renderStudioInboxBody() {
     }).join('')}</ul>`;
     if (_studioInbox.nextCursor) body += `<button type="button" class="studio-v2-action studio-help-small" data-testid="studio-inbox-more" onclick="studioInboxMore()"${_studioInbox.loading ? ' disabled' : ''}>${studioEsc(adsStudioText('Show older', 'اعرض الأقدم'))}</button>`;
   }
+  // A read that failed while the feed is held (the read on opening, a re-read, "Show older"): the items and the
+  // count may be out of date. Say so, with Try again (the Inbox has no Refresh of its own).
+  const stale = _studioInbox.loadedAt && _studioInbox.error && !_studioInbox.loading
+    ? renderStudioHelpProblem({ text: adsStudioText('The inbox could not be refreshed; it shows what we know.', 'تعذّر تحديث الإشعارات؛ تعرض ما نعرفه.') }, 'studioInboxRetry()', 'studio-inbox-stale') : '';
   return `
         <div class="studio-help studio-inbox" data-testid="studio-inbox">
           <section class="studio-help-card" aria-labelledby="studio-inbox-title">
@@ -1439,6 +1446,7 @@ function renderStudioInboxBody() {
               <button type="button" class="studio-v2-action studio-help-small" data-testid="studio-inbox-seen" onclick="studioInboxMarkSeen()"${count && !marking ? '' : ' disabled'}${marking ? ' aria-busy="true"' : ''}>${studioHelpIcon('check-check')}<span>${studioEsc(adsStudioText('Mark all seen', 'تعليم الكل كمقروء'))}</span></button>
             </div>
             <p class="studio-help-note" data-testid="studio-inbox-unread" data-count="${count}">${studioEsc(count ? adsStudioText(`${count} new`, `${count} جديدة`) : adsStudioText('Nothing new', 'لا جديد'))}</p>
+            ${stale}
             ${body}
           </section>
         </div>`;
@@ -1451,7 +1459,7 @@ if (typeof studioV2RegisterScreen === 'function') studioV2RegisterScreen('inbox'
 function studioStopScope() {
   const uid = studioHelpUserId();
   if (_studioStop.forUser !== uid) {
-    Object.assign(_studioStop, { forUser: uid, id: '', note: '', sending: false, error: '', result: null, attempts: new Map(), requested: new Map() });
+    Object.assign(_studioStop, { forUser: uid, id: '', request: null, note: '', sending: false, error: '', result: null, attempts: new Map(), requested: new Map() });
     studioStopSheetClose();
   }
   return uid;
@@ -1518,6 +1526,7 @@ function studioStopSheetClose() {
   _studioStop.el = null;
   _studioStop.opener = null;
   _studioStop.id = '';
+  _studioStop.request = null;
   if (el && el.isConnected) el.remove();
   try { if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus(); } catch (_) {}
 }
@@ -1602,7 +1611,10 @@ function renderStudioStopSheet(request, view) {
 
 function studioStopSheetRedraw() {
   const el = _studioStop.el;
-  const request = studioStopRequest(_studioStop.id);
+  // The synced row may stop being Approved while the sheet is open (the team stopped the ad): the sheet still
+  // shows what Send does (Sending…, the server's refusal or the ticket) from the row it was opened for.
+  const kept = _studioStop.request && _studioStop.request.id === _studioStop.id ? _studioStop.request : null;
+  const request = studioStopRequest(_studioStop.id) || kept;
   if (!el || !el.isConnected || !request) return;
   const holder = document.createElement('div');
   holder.innerHTML = renderStudioStopSheet(request, _studioStop).trim();
@@ -1633,7 +1645,7 @@ function studioStopSheetOpen(id, opener = null) {
   if (!request) return false;
   studioStopScope();
   studioStopSheetClose();
-  Object.assign(_studioStop, { id: request.id, note: '', sending: false, error: '', result: null, opener: opener || null });
+  Object.assign(_studioStop, { id: request.id, request, note: '', sending: false, error: '', result: null, opener: opener || null });
   const holder = document.createElement('div');
   holder.innerHTML = renderStudioStopSheet(request, _studioStop).trim();
   const el = holder.firstElementChild;
@@ -1917,6 +1929,12 @@ function studioStaffRemoveNumber(customerId, slot) {
         slot.url = '';
         slot.error = removed ? adsStudioText('The number was removed.', 'حُذف الرقم.')
           : adsStudioText('This customer has no WhatsApp number saved: nothing to remove.', 'لا يوجد رقم واتساب محفوظ لهذا العميل: لا شيء لحذفه.');
+        // The number is gone for every ticket of this customer: a link another of their tickets got earlier goes too.
+        // A new entry, so a link read still in flight for one of them lands on the old one, never on screen.
+        for (const [ticketId, entry] of _studioStaff.contacts) {
+          const thread = _studioStaff.threads.get(ticketId);
+          if (entry !== slot && thread && thread.ticket && thread.ticket.ownerId === owner) _studioStaff.contacts.set(ticketId, { url: '', error: slot.error, loading: null });
+        }
         studioHelpNotify(true, removed ? adsStudioText('WhatsApp number removed', 'حُذف رقم واتساب') : adsStudioText('Nothing to remove', 'لا شيء لحذفه'),
           removed ? adsStudioText('The team can no longer message this customer there.', 'لن يراسل الفريق هذا العميل عليه بعد الآن.') : slot.error);
       }, error => {
@@ -1992,6 +2010,10 @@ function renderStudioStaffThread(id) {
       ? renderStudioHelpProblem(slot.error, `studioStaffRetryThread('${id}')`, 'studio-staff-problem')
       : `<p class="studio-help-empty">${studioEsc(adsStudioText('Reading the ticket…', 'نقرأ التذكرة…'))}</p>`;
   }
+  // A re-read that failed while the thread is held (Refresh, or a draw's re-read): the customer may have written
+  // since. Say so, with Try again.
+  const stale = slot.error && !slot.loading
+    ? renderStudioHelpProblem({ text: adsStudioText('The thread could not be refreshed; it shows what we know.', 'تعذّر تحديث المحادثة؛ تعرض ما نعرفه.') }, `studioStaffRetryThread('${id}')`, 'studio-staff-thread-stale') : '';
   const reply = studioStaffReply(id);
   const busy = _studioStaff.busy.has(`status:${id}`);
   const contact = _studioStaff.contacts.get(id) || { url: '', error: '', loading: null };
@@ -2012,6 +2034,7 @@ function renderStudioStaffThread(id) {
   return `
             <div class="studio-help-thread" data-testid="studio-staff-thread" data-ticket="${studioEsc(id)}" data-status="${studioEsc(ticket.status)}"${tiktok ? ` data-tiktok-state="${studioEsc(tiktok.state)}"` : ''}>
               ${studioHelpRelatedLinkStaff(ticket)}
+              ${stale}
               ${renderStudioHelpMessages(slot.messages, true)}
               ${renderStudioHelpReplyForm(id, reply, `studioStaffReplySend('${id}');`, 'studio-staff-reply', true)}
               ${tiktok ? renderStudioTikTokDeskActions(tiktok, 'studioStaffTikTokChanged') : ''}
@@ -2052,6 +2075,10 @@ function renderStudioStaffTicketsClassic() {
     }).join('')}</ul>`;
     if (slot.nextCursor) body += `<button type="button" class="studio-v2-action studio-help-small" data-testid="studio-staff-more" onclick="studioStaffMore()"${slot.loading ? ' disabled' : ''}>${studioEsc(adsStudioText('Show more', 'اعرض المزيد'))}</button>`;
   }
+  // A Refresh, re-read or "Show more" that failed while a list is held: say so, the rows may be out of date
+  // (Refresh above reads the list and the expanded ticket again).
+  const stale = slot.loadedAt && slot.error && !slot.loading
+    ? `<p class="studio-help-note" role="status" data-testid="studio-staff-stale">${studioEsc(adsStudioText('The list could not be refreshed; it shows what we know.', 'تعذّر تحديث القائمة؛ تعرض ما نعرفه.'))}</p>` : '';
   const urgent = slot.items.filter(ticket => (ticket.urgent || ticket.stopRequest) && (ticket.status !== 'resolved' || ticket.stopOpen)).length;
   return `
     <section class="studio-help studio-staff-tickets" data-testid="studio-staff-tickets" aria-labelledby="studio-staff-tickets-title">
@@ -2062,6 +2089,7 @@ function renderStudioStaffTicketsClassic() {
         </div>
         <p class="studio-help-note">${studioEsc(adsStudioText('Stop requests come first. A reply marks the ticket answered; payment and account tickets are handled by admins.', 'طلبات الإيقاف أولاً. الرد يعلّم التذكرة كمردود عليها؛ تذاكر الدفع والحساب يعالجها المديرون.'))}</p>
         <div class="studio-help-chips" role="group" aria-label="${studioEsc(adsStudioText('Show', 'اعرض'))}">${chips}</div>
+        ${stale}
         ${body}
       </div>${renderStudioStaffRemover()}
     </section>`;

@@ -240,11 +240,8 @@ function _localLegacyDueMinor(ad) {
   const lyd = Number(rawLocal);
   if (!Number.isFinite(lyd) || lyd < 0) throw new Error('Stored funding amount is invalid');
   if (lyd === 0) return 0;
-  if (typeof ad?.exchangeRate === 'boolean') throw new Error('Stored funding exchange rate is invalid');
-  const rate = Number(ad?.exchangeRate);
-  if (!Number.isFinite(rate) || rate <= 0) throw new Error('Stored funding exchange rate is invalid');
-  if (rate <= 0.001 || rate === 1) return 0;  // the 0.001 sentinel / an unset rate never converts (mirrors _financial_ad_due_usage)
-  return _localFundingMinor(lyd / rate);
+  if (!_oldLydRateTrusted(ad?.exchangeRate)) return 0;  // no trusted rate is $0, never a refusal (_financial_legacy_lyd_due_minor)
+  return _localFundingMinor(lyd / Number(ad.exchangeRate));
 }
 
 // u1#3: the receipt of an old Not Paid Driver/In-Shop debt kept ONLY in dueAmountToUseLYD, no trusted rate, else ''.
@@ -630,6 +627,10 @@ function planLocalReceiptDebtAdUpdates(receiptId, nextReceipt = null) {
     const due = _localFundingMap(ad.dueAllocations);
     for (const key of due.keys()) {
       if (String(key) !== rid) throw new Error('A receipt funding an ad that owes another receipt must remain paid');
+    }
+    const legacyRid = _legacyDueReceiptIdForAd(ad);  // a rowless old debt kept only as the scalar mirror is debt too, as the server
+    if (!due.size && legacyRid && legacyRid !== rid && _localLegacyDueMinor(ad) > 0) {
+      throw new Error('A receipt funding an ad that owes another receipt must remain paid');
     }
     due.set(rid, (due.get(rid) || 0) + moved);
 
@@ -1368,6 +1369,10 @@ const PLATFORM_ADMIN_ONLY_VIEWS = new Set(['services-hub', 'control-center', 'sm
 const VIEW_PERMISSION_MODULES = {
   collect: 'receipts',
   reminders: 'customers',
+  // Tracking screens: each one checks the rest of what it shows itself (as Collect does).
+  today: 'receipts',
+  alerts: 'receipts',
+  statement: 'customers',
   'control-center': 'analytics',
   analytics: 'analytics',
   customers: 'customers',
@@ -1822,6 +1827,7 @@ const _SERVER_REFUSAL_AR = [
   ['Cannot reset the password of a user who holds permissions you do not', 'لا يمكنك تغيير كلمة مرور مستخدم يملك صلاحيات لا تملكها.'],
   ["Reassign a paid receipt's customer", 'وصل له رصيد أو إعلانات لا يتغير عميله بالتعديل؛ استخدم تحويل رصيد الوصل.', 'A receipt with money or ads keeps its customer; use a receipt balance transfer.'],
   ['A canceled receipt the company already covered', 'غطّت الشركة هذا الوصل الملغى فلا يُعاد فتحه؛ سجّل وصلاً جديداً.'],
+  ['Receipt status must be Paid, Not Paid, Canceled or Lost', 'حالة الوصل غير معروفة. اختر: مدفوع أو غير مدفوع أو ملغي أو مفقود، ثم احفظ.', 'This receipt status is not known. Choose Paid, Not Paid, Canceled or Lost, then save.'],
   ['The company already covered', 'لا يمكن أن يقل مبلغ الوصل عن المبلغ الذي غطّته الشركة منه.'],
   ['This receipt is partly covered by the company', 'هذا الوصل مغطّى جزئياً من الشركة: سجّل مبلغ الوصل الكامل أو المبلغ الصافي الذي دفعه العميل فعلاً.'],
   ['Insufficient available receipt balance', 'رصيد الوصل المتاح لا يكفي.'],

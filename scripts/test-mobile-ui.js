@@ -59,6 +59,7 @@ const metaToolsDialogs = read('src/15d-meta-ads.js');
 const metaAds = metaAdsCore + metaToolsLoader + metaToolsDialogs;
 const photoPaste = read('src/15e-photo-paste.js');
 const actionsIo = read('src/16-actions-io.js');
+const adminBackup = read('src/16c-admin-backup.js');  // the admin backup tools moved to admin-tools.js
 const css = read('style.css');
 
 let passed = 0;
@@ -861,7 +862,8 @@ check('Ads Studio workflow buttons are single-flight and retries carry operation
   serverApi.includes('body = { expectedLastModified, operationId }'));
 check('Ads Studio media requests allow realistic slow mobile uploads',
   serverApi.includes('ADS_STUDIO_MEDIA_TIMEOUT_MS = 90000') &&
-  serverApi.includes("name === 'adCampaignRequests' ? ADS_STUDIO_MEDIA_TIMEOUT_MS : 15000") &&
+  serverApi.includes("{ timeoutMs = LIGHTWEIGHT_MEDIA_COLLECTIONS.has(collection) ? ADS_STUDIO_MEDIA_TIMEOUT_MS : 15000 }") &&
+  serverApi.includes('const entity = await apiGetEntity(name, safeId);') &&
   serverApi.includes("const isStudio = String(collection || '') === 'adCampaignRequests';\n  const timeoutMs = isStudio ? ADS_STUDIO_MEDIA_TIMEOUT_MS : mediaAwareTimeoutMs(record);"));
 check('Ads Studio dates and destinations are validated for the phone timezone',
   adsStudio.includes('date.getFullYear()') &&
@@ -963,9 +965,10 @@ check('server login does not advertise unfinished passkey authentication',
   !views.includes('saved passwords and passkeys work there.'));
 check('admin data integrity check is read-only, phone-safe, and server-backed',
   views.includes('onclick="runDataIntegrityAudit()"') &&
-  actionsIo.includes("apiFetch('/api/admin/data-integrity'") &&
-  actionsIo.includes("if (!isCurrentUserAdmin())") &&
-  actionsIo.includes("updateUrlParams({ modal: 'data-integrity', id: 'report' })") &&
+  adminBackup.includes("apiFetch('/api/admin/data-integrity'") &&
+  adminBackup.includes("if (!isCurrentUserAdmin())") &&
+  adminBackup.includes("updateUrlParams({ modal: 'data-integrity', id: 'report' })") &&
+  actionsIo.includes("typeof runDataIntegrityAuditNow === 'function'") &&
   modals.includes("case 'data-integrity':") &&
   modals.includes('max-h-[80dvh] overflow-y-auto'));
 

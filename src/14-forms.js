@@ -439,39 +439,9 @@ function _receiptCustomerRiskMoneyCents(value) {
   return Math.max(Math.round((amount + Number.EPSILON) * 100), 0);
 }
 
+// What the customer still owes, as the receipt card shows it (net of company money and cash already collected).
 function _receiptCustomerRiskDebtUSD(receipt) {
-  // Mirror the server's single-source debt rule (financial_core._financial_due_total). Historical
-  // records can retain several debt fields that disagree, so taking the largest value would
-  // invent money and overstate the warning.
-  if (getReceiptPaymentState(receipt) === 'paid') {
-    return Math.max(Number(receipt?.amountUSD) || 0, 0);
-  }
-
-  let own = 0;
-  const collection = String(receipt?.statusDetail?.notPaidCollection || '').trim().toLowerCase();
-  // A legacy Delivered receipt can still carry an office marker: its amountUSD is collected cash.
-  const delivered = String(receipt?.deliveryStatus || '').trim().toLowerCase() === 'delivered';
-  if (['office', 'in_shop', 'shop'].includes(collection) && !delivered) {
-    own = Math.max(Number(receipt?.amountUSD) || 0, 0);
-  } else {
-    // USD first, as the server since 2026-08: LYD / rate first warned $10 for a $14.30 Libyana debt
-    // (its LYD is amount x Rate 1) and $500,000 for 500 LYD on the 0.001 sentinel. LYD converts only
-    // when no USD figure exists, and only at a trusted rate (not that sentinel, not an unset 1).
-    const usd = Math.max(Number(receipt?.debtAmountUSD ?? receipt?.amountUSD) || 0, 0);
-    const local = Number(receipt?.debtAmountLocal ?? receipt?.amountLocal) || 0;
-    const rate = Number(receipt?.exchangeRate);
-    if (usd > 0) own = usd;
-    else if (local > 0 && rate > 0.001 && rate !== 1) own = local / rate;
-  }
-  if (own > 0) return own;
-
-  // A zero-value driver (D#) receipt keeps the customer's debt on its linked ads (its own fields read 0
-  // and the warning was dropped): getReceiptCollectionTarget reads it there, last, as the receipt card does.
-  if (typeof getReceiptCollectionTarget === 'function') {
-    const target = getReceiptCollectionTarget(receipt);
-    return Math.max(Number(target?.debtUSD) || 0, 0);
-  }
-  return own;
+  return Math.max(Number(getReceiptCollectionTarget(receipt).amountUSD) || 0, 0);
 }
 
 // Pure, permission-scoped classifier used by both selection-time and save-time
@@ -490,7 +460,7 @@ function getReceiptCustomerRiskNotices(customerId) {
       const amountUSD = _receiptCustomerRiskDebtUSD(receipt);
       const cents = _receiptCustomerRiskMoneyCents(amountUSD);
       if (cents < 1) continue;
-      notices.push({ receipt, kind: 'debt', debtType, amountUSD: cents / 100, cents });
+      notices.push({ receipt, kind: 'debt', debtType, amountUSD: cents / 100, amountLocal: getReceiptCollectionTarget(receipt).amountLocal, cents });
       continue;
     }
 
@@ -622,7 +592,8 @@ function _receiptCustomerRiskSectionHtml(kind, notices, isAr) {
             : `${isAr ? 'وصل' : 'Receipt'} ${index + 1}`;
           const rate = Number(receipt.exchangeRate || state.defaultExchangeRate || 0) || 0;
           const amountUSD = notice.cents / 100;
-          const amountLocal = amountUSD * rate;
+          // A debt shows the receipt's own LYD: USD x its rate read 0.07 for 500 LYD on the 0.001 placeholder.
+          const amountLocal = isDebt ? notice.amountLocal : amountUSD * rate;
           const detail = isDebt
             ? (isAr
               ? `${notice.debtType === 'delivery' ? 'دين توصيل' : 'دين داخل المحل'} • لم يُدفع بعد`
@@ -633,7 +604,7 @@ function _receiptCustomerRiskSectionHtml(kind, notices, isAr) {
               <div class="min-w-0">
                 <div class="font-extrabold text-slate-800 dark:text-white">${numberLabel}</div>
                 <div class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">${detail}</div>
-                <div class="mt-1 text-sm font-bold ${headingClasses}">${fmtUsd(amountUSD)}${rate > 0 ? ` • ${fmtLyd(amountLocal)}` : ''}</div>
+                <div class="mt-1 text-sm font-bold ${headingClasses}">${fmtUsd(amountUSD)}${amountLocal > 0 ? ` • ${fmtLyd(amountLocal)}` : ''}</div>
               </div>
               <button type="button" data-receipt-id="${Security.escapeHtml(String(receipt.id || ''))}" onclick="viewReceiptFromCustomerRiskWarning(this.dataset.receiptId)" class="min-h-11 shrink-0 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm font-bold text-indigo-700 hover:bg-indigo-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 dark:border-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-200" aria-label="${Security.escapeHtml(isAr ? `عرض الوصل ${number || index + 1}` : `View receipt ${number || index + 1}`)}">
                 ${isAr ? 'عرض الوصل' : 'View receipt'}
@@ -694,13 +665,6 @@ function showReceiptCustomerRiskWarning(customerId, snapshot = null) {
     </div>`;
 
   warning.addEventListener('keydown', event => {
-    const isShortcut = (event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k';
-    if (event.key === 'Escape' || isShortcut) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (event.key === 'Escape') cancelReceiptCustomerRiskWarning();
-      return;
-    }
     if (event.key !== 'Tab') return;
     const focusable = Array.from(warning.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'))
       .filter(element => !element.hidden && element.getAttribute('aria-hidden') !== 'true');
@@ -734,6 +698,15 @@ function showReceiptCustomerRiskWarning(customerId, snapshot = null) {
   setTimeout(() => warning.querySelector('#receipt-customer-risk-title')?.focus(), 0);
   return true;
 }
+
+// Wherever the focus is (a click on the backdrop leaves it on the page, where Escape closed the form under the warning).
+document.addEventListener('keydown', event => {
+  const isShortcut = (event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k';
+  if ((event.key !== 'Escape' && !isShortcut) || !document.getElementById('receipt-customer-risk-warning') || document.getElementById('app-ask')) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (!isShortcut) cancelReceiptCustomerRiskWarning();
+}, true);
 
 // Returns true when the caller must pause. A signature includes exact receipt
 // ids, status type, and cents, so live-sync changes invalidate an old OK.
@@ -1172,7 +1145,8 @@ function getNextAutoSerialNumber(paymentMethod) {
     const serial = String(receipt.serialNumber).trim().toUpperCase();
 
     // A receipt with a MANUAL method (Cash) has a typed PAPER number: its bare digits are no legacy S
-    // serial and never advance the S counter (one 5-digit paper number would hijack the series).
+    // serial and never advance the S counter (one 5-digit paper number would hijack the series). So
+    // does a delivered (D#) receipt, whose driver types the paper number, whatever the method.
     const methodsUsed = payments.length
       ? payments.map(p => p && p.method).filter(Boolean)
       : (receiptPaymentMethod && receiptPaymentMethod !== 'Split Payment' ? [receiptPaymentMethod] : []);
@@ -1181,7 +1155,7 @@ function getNextAutoSerialNumber(paymentMethod) {
     let serialNum = 0;
     if (serial.startsWith(prefix)) {
       serialNum = parseInt(serial.substring(prefix.length), 10);
-    } else if (prefix === 'S' && /^\d+$/.test(serial) && !hasManualMethod && !isDestroyedRow) {
+    } else if (prefix === 'S' && /^\d+$/.test(serial) && !hasManualMethod && !isDestroyedRow && !receipt.tempReceiptNo && receipt.deliveryStatus !== 'Delivered') {
       // Legacy: the S group used bare numbers before the prefix existed.
       serialNum = parseInt(serial, 10);
     } else {
@@ -1371,7 +1345,12 @@ function _shownRows(rows, inForm) {
 // What the open receipt form's rows were filled with: live sync may move the default rate before the save.
 let _receiptFormRows = null;
 function _fillReceiptFormRows(receiptData) {
-  const rows = getReceiptFormPayments(receiptData);
+  let rows = getReceiptFormPayments(receiptData), A = +receiptData?.amountUSD;
+  // The server grows/releases an unpaid In-Shop debt, never its plan: one off by more than rounding opens resized to it.
+  if (rows === receiptData?.plannedPayments && isUnpaidShopReceipt(receiptData) && A > 0 && rows.every(p => p.rate2 > 0)) {
+    const usd = rows.reduce((s, p) => s + (_DELIVERY_USD_METHODS.includes(p.method) ? p.amount * paymentRate1Value(p) : p.amount) / p.rate2, 0);
+    if (usd > 0 && (A < usd - 0.01 || A > usd + rows.length / 100 + 0.011)) rows = rows.map(p => ({ ...p, amount: ceilingRound(p.amount * A / usd) }));
+  }
   _receiptFormRows = { id: String(receiptData?.id), rows: _shownRows(rows, true) };
   return rows;
 }
@@ -1381,13 +1360,13 @@ function _rowsAsStored(r, payments, inForm) {
   return payments.map(p => [p.method, p.amount, p.rate, p.rate2]) + '' === filled;
 }
 // The pre-July-2026 split editor saved rows with no Rate 2 and never touched the totals, so such rows
-// cannot reproduce the receipt's money either: in the split editor, unedited ones keep it too.
+// cannot reproduce the receipt's money either: in both editors, unedited ones keep it too.
 function _rowLacksRate2(p) {
   return !!p && p.amount > 0 && splitRowRate2Value(p) === '';
 }
 function _keepsStoredMoney(r, payments, inForm) {
   const delivered = r?.status === 'Paid' && r.deliveryStatus === 'Delivered';
-  const legacyRows = !inForm && (r?.status === 'Paid' || r?.isPaid === true)
+  const legacyRows = (r?.status === 'Paid' || r?.isPaid === true)
     && Array.isArray(r.payments) && r.payments.some(_rowLacksRate2);
   return (delivered || legacyRows) && r.exchangeRate > 0 && _rowsAsStored(r, payments, inForm);
 }
@@ -1854,7 +1833,9 @@ async function _saveReceiptFromModalInner(sure) {
   // A single payment keeps the exchange rate exactly as typed (LYD/USD showed 9.69 for
   // 9.70: the credit rounds in the customer's favour); a split keeps the average.
   const status = document.getElementById('receipt-status').value || 'Paid';
-  const _keepMoney = status === 'Paid' && _keepsStoredMoney(editTarget, payments, true);
+  // An untouched Not Paid plan keeps the stored debt too: the server grows and releases it with ads, never the plan.
+  const _keepMoney = status === 'Paid' ? _keepsStoredMoney(editTarget, payments, true) : status === 'Not Paid' && editTarget?.status === 'Not Paid'
+    && !_isDeliveredUnpaid(editTarget) && editTarget.exchangeRate > 0 && _rowsAsStored(editTarget, payments, true);
   const totalLYD = _keepMoney ? +editTarget.amountLocal || 0 : totalR1;
   const totalUSD = _keepMoney ? +editTarget.amountUSD || 0 : totalR2;
   // Not Paid rows are a collection plan for customer debt, not money already
@@ -2051,6 +2032,9 @@ async function _saveReceiptFromModalInner(sure) {
     const lostPaid = status === 'Lost' && String(statusDetail.lostResolution || '') === 'paid';
     receiptIsPaid = status === 'Destroyed' ? false : (heldMoneyBefore || lostPaid);
     receiptIsReceivedInOffice = receiptIsPaid;
+  } else if (editTarget && status !== 'Paid' && status !== 'Not Paid') {
+    // An echoed old spelling (Cancelled, unpaid, pending) keeps its stored paid flag, never the default true.
+    receiptIsPaid = receiptIsReceivedInOffice = editTarget.isPaid === true || getReceiptPaymentState(editTarget) === 'paid';
   }
 
   if (status === 'Not Paid') {
@@ -2205,7 +2189,8 @@ async function _saveReceiptFromModalInner(sure) {
       ? ''
       : (((editTarget?.isPaid === true || editTarget?.status === 'Paid') ? editTarget.collectionDate : '') || (receiptIsPaid ? new Date().toISOString() : '')),
     plannedPayments: plannedPayments,
-    payments: persistedPayments,
+    // Kept money goes back with its rows exactly as stored: a Rate 2 the form filled in re-priced the next edit.
+    payments: _keepMoney && status === 'Paid' ? editTarget.payments : persistedPayments,
     photos
   };
   let _keptStoredDebt = false;
@@ -2260,7 +2245,17 @@ async function _saveReceiptFromModalInner(sure) {
     // other customers set the floor for the new total. Below it, those
     // records would hold money the receipt no longer contains.
     const committedStats = getReceiptUsageStats(editTarget);
-    const committedUSD = Math.round(((committedStats.usedUSD || 0) + (committedStats.transferredUSD || 0)) * 100) / 100;
+    // Into Canceled/Lost this receipt's due rows (or old due mirror) are released: by the server first, locally after the save.
+    const rid = String(editTarget.id), closed = s => s === 'Canceled' || s === 'Lost', closes = closed(status) && !closed(editTarget.status);
+    const on = rows => (Array.isArray(rows) ? rows : []).reduce((s, a) => s + (String(a?.receiptId) === rid && parseFloat(a.amountUSD) || 0), 0);
+    let dueUSD = 0, companyUSD = 0;
+    if (closed(status)) committedStats.fundedAds.forEach(ad => {
+      const due = Array.isArray(ad.dueAllocations) ? ad.dueAllocations : [];
+      dueUSD = dueUSD + on(due) + (due.some(a => parseFloat(a?.amountUSD) > 0) ? 0 : getAdLegacyDueMirrorUSD(ad, rid, editTarget.exchangeRate));
+      companyUSD += on(ad.companyFundingAllocations);
+    });
+    const releasedUSD = closes ? dueUSD : 0;
+    const committedUSD = Math.round(((committedStats.usedUSD || 0) - releasedUSD + (committedStats.transferredUSD || 0)) * 100) / 100;
     // The new total is the receipt's pot as getReceiptUsageStats and the server's
     // _financial_due_total read it: a PAID receipt's amountUSD is the customer's cash only, and
     // its company-covered share is pot money too (the usage above counts the ads' company rows).
@@ -2269,7 +2264,8 @@ async function _saveReceiptFromModalInner(sure) {
     // rows on a covered receipt (the settle prefill) are netted by the server, whose own
     // capacity check stays the final guard.
     const coveredUSD = (receiptIsPaid || status === 'Paid') ? Math.max(parseFloat(editTarget.companyCoveredUSD) || 0, 0) : 0;
-    const potUSD = totalUSD + coveredUSD;
+    // A delivered receipt left unpaid holds the debt it keeps (its rows are the collected cash); locally only while Not Paid or closed here.
+    const potUSD = ((isServerModeEnabled() || closes ? !receiptIsPaid : status === 'Not Paid') && _isDeliveredUnpaid(editTarget) ? +(receipt.debtAmountUSD ?? receipt.amountUSD) || 0 : totalUSD) + coveredUSD;
     if (potUSD < committedUSD - 0.01) {
       const coveredNote = coveredUSD > 0.005
         ? (state.language === 'ar' ? ` (منها ${fmtUsd(coveredUSD)} غطّتها الشركة)` : ` (including ${fmtUsd(coveredUSD)} the company covered)`)
@@ -2281,6 +2277,11 @@ async function _saveReceiptFromModalInner(sure) {
           : `${fmtUsd(committedUSD)} of this receipt is already used (ads + transfers) — the total cannot go down to ${fmtUsd(potUSD)}${coveredNote}. Free the money first (edit/stop the ads or delete the transfer).`,
         'error'
       );
+      return;
+    }
+    // The server's 409: a receipt paying ads from its paid pool, or with transfers out, cannot be closed (one closed earlier still re-saves).
+    if (!isServerModeEnabled() && closes && ((committedStats.usedUSD || 0) - dueUSD - companyUSD > 0.005 || (committedStats.transferredUSD || 0) > 0.005)) {
+      showNotification(isArV ? 'غير ممكن' : 'Not possible', describe409({ message: 'A funded or transferred receipt must remain paid' }), 'error');
       return;
     }
     // Update existing - Track changes for edit history
@@ -2354,6 +2355,8 @@ async function _saveReceiptFromModalInner(sure) {
     if (!savedOk) return; // keep the modal open; updateRecord already explained the failure
     showNotification(state.language === 'ar' ? 'تم التحديث' : 'Updated', state.language === 'ar' ? 'تم تحديث الوصل بنجاح!' : 'Receipt updated successfully!', 'success');
     addLog('update', 'receipt', receipt.id, `Updated receipt${serialNumber ? ' #' + serialNumber : ''}`);
+    // Local mode releases them now (the server's PATCH did); a failure tells the user itself.
+    if (closes && !isServerModeEnabled()) await releaseCanceledDeliveryDueFunding(rid).catch(() => {});
   } else {
     // Create new
     if (_editEl) _editEl.dataset.draftId = receipt.id;
@@ -2956,9 +2959,10 @@ function clearAdMergeFunding() {
   try { if (typeof reflectMergeFundingUI === 'function') reflectMergeFundingUI(); } catch (_) {}
 }
 
+// Rows with a receipt only, as Save keeps them: an amount left on "Select..." showed as paid, then was dropped.
 function getTempMergeFundingTotalUSD() {
   const total = (state.tempMergeFunding?.allocations || []).reduce(
-    (sum, row) => sum + (parseFloat(row?.amountUSD) || 0),
+    (sum, row) => sum + (row?.receiptId ? Math.max(parseFloat(row.amountUSD) || 0, 0) : 0),
     0
   );
   return Math.round(total * 100) / 100;
@@ -3844,9 +3848,8 @@ function onAdTempReceiptChange(receiptId) {
           // Relinking changes the SOURCE only: keep the old due share; a smaller receipt is caught by
           // the save-time capacity check instead of silently shrinking the ad.
           dueInput.value = originalDueAmount.toFixed(2);
-          if (isShop) {
-            state.tempMixedReceiptTargetUSD = normalizeAdDriverBudgetUSD(state.modalData?.amountUSD);
-          }
+          // The budget the customer funds, as Save compares it: never a stopped ad's old budget or company money.
+          if (isShop) state.tempMixedReceiptTargetUSD = getOriginalUnpaidAdBudgetUSD();
         } else if (!belongsToThisReceipt) {
           // Picking an office receipt uses its full remaining amount, or only the exact shortfall when
           // coming from the Paid form's "unpaid receipt for the difference"; delivery receipts start blank.
@@ -3874,7 +3877,7 @@ function onAdTempReceiptChange(receiptId) {
         dueInput.dataset.receiptId = rid;
       }
       if (mergeToggle) mergeToggle.classList.toggle('hidden', isShop);
-      if (!isShop) {
+      if (!isShop || rid === getAdShopCoverageLink(state.modalData)) {  // a covered ad's own receipt: load its paid rows, so Save keeps them
         initMergeFunding();
         reflectMergeFundingUI();
       }
@@ -4089,10 +4092,9 @@ function useAllDueAmount() {
   // or a value typed before a switch) stopped the button at $50 of a receipt's $100.
   const budget = document.getElementById('ad-collection-method')?.value === 'driver'
     ? normalizeAdDriverBudgetUSD(document.getElementById('ad-driver-budget-usd')?.value) : 0;
-  const mergedTotal = state.tempMergeFunding?.enabled
-    ? (state.tempMergeFunding.allocations || []).reduce((sum, row) => sum + (parseFloat(row?.amountUSD) || 0), 0)
-    : 0;
-  const budgetRemaining = budget > 0 ? Math.max(budget - mergedTotal, 0) : maxDue;
+  const mergedTotal = state.tempMergeFunding?.enabled ? getTempMergeFundingTotalUSD() : 0;
+  // Company money already on an edited ad funds its budget too, as Save counts it.
+  const budgetRemaining = budget > 0 ? Math.max(budget - mergedTotal - getAdCompanyCoveredUSD(state.modalData), 0) : maxDue;
   dueInput.value = Math.min(maxDue, budgetRemaining).toFixed(2);
   if (document.getElementById('ad-collection-method')?.value === 'in_shop'
       && normalizeAdDriverBudgetUSD(state.tempMixedReceiptTargetUSD) > 0) {
@@ -4352,7 +4354,7 @@ function refreshAdMergedFundingSummary() {
     return;
   }
   
-  const totalUSD = allocations.reduce((sum, a) => sum + (parseFloat(a.amountUSD) || 0), 0);
+  const totalUSD = getTempMergeFundingTotalUSD();
   summary.innerHTML = `<div class="flex items-center justify-between py-1">
     <span class="text-xs text-blue-600">${state.language === 'ar' ? 'الإجمالي من الوصولات المدفوعة' : 'Total from Paid Receipts'}</span>
     <span class="text-sm font-semibold text-blue-700">${fmtUsd(totalUSD)}</span>
@@ -4962,6 +4964,7 @@ function uploadAdPhotos(fileList) {
         else unsupported = true;
         return;
       }
+      if (state.tempAdPhotos.includes(dataUrl)) return;  // readers de-duplicate: a repeat would shift the main-photo index
       if (!_preparedPhotoFits(state.tempAdPhotos, dataUrl)) {
         tooLarge = true;
         return;
@@ -5087,6 +5090,7 @@ function uploadReceiptPhotos(fileList) {
         else unsupported = true;
         return;
       }
+      if (state.tempReceiptPhotos.includes(dataUrl)) return;  // readers de-duplicate: a repeat would shift the main-photo index
       if (!_preparedPhotoFits(state.tempReceiptPhotos, dataUrl)) {
         tooLarge = true;
         return;
@@ -5229,15 +5233,18 @@ function sanitizeMoneyInput(input, maxDecimals = 2) {
   val = normalizeDigitsAscii(val).replace(/،/g, ',').replace(/٫/g, '.');  // U+066B is the decimal point: fold it first
   // Commas next to a dot or in groups of three ("1,250") are thousands
   // separators; only "12,5" is a decimal. "1,250" used to save as 1.25.
+  // _commaDot: the box's text since a typed comma became its decimal point, while keys add or delete at its end.
+  const prev = input._commaDot;
+  input._commaDot = 0;
   if (val.includes(',')) {
     const grouped = /^\s*\d{1,3}(,\d{3})+(\.\d*)?\s*$/.test(val);
     if (val.includes('.') || grouped) val = val.split(',').join('');
     else { val = val.replace(',', '.'); input._commaDot = 1; }
-  } else if (input._commaDot && maxDecimals < 3 && /^[1-9]\d*\.\d{3}$/.test(val)) {
-    // "1,000" typed key by key saved as 1.00 (pasted: 1000).
-    val = val.replace('.', '');
-    input._commaDot = 0;
-  } else if (!val.includes('.')) input._commaDot = 0;
+  } else if (prev && val.includes('.') && (prev.startsWith(val) || (val.length === prev.length + 1 && val.startsWith(prev)))) {
+    // "1,000" typed key by key saved as 1.00 (pasted: 1000). A value pasted over it is no key: "3.250" became 3250.
+    if (maxDecimals < 3 && /^[1-9]\d*\.\d{3}$/.test(val)) val = val.replace('.', '');
+    else input._commaDot = 1;
+  }
 
   // Preserve cursor position
   const cursorPos = input.selectionStart || 0;
@@ -5263,7 +5270,8 @@ function sanitizeMoneyInput(input, maxDecimals = 2) {
     }
     clean = parts.join('.');
   }
-  
+  if (input._commaDot) input._commaDot = clean;
+
   // Only update if value changed
   if (input.value !== clean) {
     input.value = clean;

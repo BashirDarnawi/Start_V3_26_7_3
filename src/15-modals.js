@@ -478,7 +478,7 @@ function renderModal() {
       state.tempAdPhotosDirty = false;
       state.tempAdPrimaryPhotoIndex = getAdPrimaryPhotoIndex(adData, state.tempAdPhotos.length);
       state.tempAdPrimaryPhotoDirty = false;
-      const durationDaysDefault = (adData.days !== undefined ? adData.days : (adData.startDate && adData.endDate ? Math.max(0, Math.round((new Date(adData.endDate) - new Date(adData.startDate)) / (1000 * 60 * 60 * 24))) : ''));
+      const durationDaysDefault = (adData.days != null ? adData.days : (adData.startDate && adData.endDate ? Math.max(0, Math.round((new Date(adData.endDate) - new Date(adData.startDate)) / (1000 * 60 * 60 * 24))) : ''));
       // createdBy first, like the server and the Ads table; a creatorless legacy ad stays unknown.
       const adCreatorUid = String(adData.createdBy || adData.creatorId || '').trim();
       const adCreator = !isEdit ? state.currentUser : (adCreatorUid ? state.users.find(u => String(u.id) === adCreatorUid) : null);
@@ -636,7 +636,7 @@ function renderModal() {
                     ? `على هذا الإعلان ${oldDebtLyd}${oldDebtLabel ? ` على الوصل <bdi>${oldDebtLabel}</bdi>` : ''}، سُجّلت قبل أن يحفظ التطبيق المبالغ بالدولار. حتى يُحدَّد سعرها يحسبها التطبيق ${fmtUsd(0)}، فلا يمكن إيقاف الإعلان أو تعديله أو نقله إلى وصل آخر.`
                     : `This ad still owes ${oldDebtLyd}${oldDebtLabel ? ` on receipt <bdi>${oldDebtLabel}</bdi>` : ''}, recorded before the app kept dollars. Until its rate is set the app counts it as ${fmtUsd(0)}, so the ad cannot be stopped, edited or moved to another receipt.`}</p>
                 </div>
-                ${canActOnRecord('ads', 'edit', adData.creatorId || adData.createdBy) ? `<button type="button" data-action="set-old-lyd-debt-rate" data-ad-id="${Security.escapeHtml(String(adData.id || ''))}" onclick="setOldLydDebtRateFromForm(this.dataset.adId)" class="min-h-11 shrink-0 rounded-xl bg-amber-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-500">${isArAd ? 'تحديد سعر الدين القديم' : 'Set old debt rate'}</button>` : ''}
+                ${canActOnRecord('ads', 'edit', adData.createdBy || adData.creatorId) ? `<button type="button" data-action="set-old-lyd-debt-rate" data-ad-id="${Security.escapeHtml(String(adData.id || ''))}" onclick="setOldLydDebtRateFromForm(this.dataset.adId)" class="min-h-11 shrink-0 rounded-xl bg-amber-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-500">${isArAd ? 'تحديد سعر الدين القديم' : 'Set old debt rate'}</button>` : ''}
               </div>
             ` : ''}
 
@@ -955,7 +955,7 @@ function renderModal() {
                 </div>
                 <div>
                   <label class="block text-xs text-slate-500 mb-1">${isArAd ? 'الأيام' : 'Days'}</label>
-                  <input type="number" id="ad-days" min="0" class="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 px-2 py-2 rounded-lg text-sm" value="${Security.escapeHtml(String(durationDaysDefault || ''))}" oninput="updateAdEndDateFromDays()" />
+                  <input type="number" id="ad-days" min="0" class="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 px-2 py-2 rounded-lg text-sm" value="${Security.escapeHtml(String(durationDaysDefault ?? ''))}" oninput="updateAdEndDateFromDays()" />
                 </div>
               </div>
             </div>
@@ -1291,6 +1291,8 @@ function renderModal() {
     case 'receipt':
       const receiptCustomers = getCustomersVisibleToCurrentUser();
       const receiptData = state.modalData || {};
+      // An old job with no notPaidCollection still awaiting delivery opens as Delivery, not In Shop.
+      const npCollection = receiptData.statusDetail?.notPaidCollection || (receiptData.status === 'Not Paid' && isDeliveryReceiptRecord(receiptData) && !['Office', 'Delivered', 'In Progress', 'Canceled'].includes(receiptData.deliveryStatus) ? 'delivery' : 'office');
       const isAdminReceipt = isCurrentUserAdmin();
       const existingPayments = _fillReceiptFormRows(receiptData);
       const receiptDeliveryUsers = getVisibleRecords(state.users).filter(u => isDeliveryRole(u.role));
@@ -1472,34 +1474,34 @@ function renderModal() {
                     <i data-lucide="map-pin" class="w-3 h-3"></i>
                     <span>${isArR ? 'كيف سيدفع العميل؟' : 'How will customer pay?'}</span>
                   </div>
-                  <input type="hidden" id="notpaid-collection-value" value="${Security.escapeHtml(String(receiptData.statusDetail?.notPaidCollection || 'office'))}" />
+                  <input type="hidden" id="notpaid-collection-value" value="${Security.escapeHtml(npCollection)}" />
                         <div class="grid grid-cols-2 gap-3">
-                    <button type="button" onclick="selectNotPaidCollection('office')" class="notpaid-collection-btn group relative overflow-hidden p-4 rounded-xl text-center transition-all duration-300 ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-xl shadow-blue-500/30 scale-[1.02]' : 'bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-lg'}" data-value="office">
+                    <button type="button" onclick="selectNotPaidCollection('office')" class="notpaid-collection-btn group relative overflow-hidden p-4 rounded-xl text-center transition-all duration-300 ${npCollection === 'office' ? 'bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-xl shadow-blue-500/30 scale-[1.02]' : 'bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-lg'}" data-value="office">
                       <div class="flex flex-col items-center space-y-2">
-                        <span class="w-12 h-12 rounded-2xl ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'bg-white/20' : 'bg-gradient-to-br from-blue-100 to-indigo-200 dark:from-blue-900/50 dark:to-indigo-900/50'} flex items-center justify-center shadow-inner">
-                          <i data-lucide="store" class="w-6 h-6 ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'text-white' : 'text-blue-600 dark:text-blue-400'}"></i>
+                        <span class="w-12 h-12 rounded-2xl ${npCollection === 'office' ? 'bg-white/20' : 'bg-gradient-to-br from-blue-100 to-indigo-200 dark:from-blue-900/50 dark:to-indigo-900/50'} flex items-center justify-center shadow-inner">
+                          <i data-lucide="store" class="w-6 h-6 ${npCollection === 'office' ? 'text-white' : 'text-blue-600 dark:text-blue-400'}"></i>
                         </span>
                           <div>
-                          <div class="font-bold text-sm ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'text-white' : 'text-slate-800 dark:text-slate-200'}">${isArR ? 'في المحل' : 'In Shop'}</div>
-                          <div class="text-[10px] ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'text-white/70' : 'text-slate-500 dark:text-slate-400'}">${isArR ? 'العميل يزور المكتب' : 'Customer visits office'}</div>
+                          <div class="font-bold text-sm ${npCollection === 'office' ? 'text-white' : 'text-slate-800 dark:text-slate-200'}">${isArR ? 'في المحل' : 'In Shop'}</div>
+                          <div class="text-[10px] ${npCollection === 'office' ? 'text-white/70' : 'text-slate-500 dark:text-slate-400'}">${isArR ? 'العميل يزور المكتب' : 'Customer visits office'}</div>
                           </div>
                       </div>
                     </button>
-                    <button type="button" onclick="selectNotPaidCollection('delivery')" class="notpaid-collection-btn group relative overflow-hidden p-4 rounded-xl text-center transition-all duration-300 ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-xl shadow-emerald-500/30 scale-[1.02]' : 'bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:border-emerald-400 dark:hover:border-emerald-600 hover:shadow-lg'}" data-value="delivery">
+                    <button type="button" onclick="selectNotPaidCollection('delivery')" class="notpaid-collection-btn group relative overflow-hidden p-4 rounded-xl text-center transition-all duration-300 ${npCollection === 'delivery' ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-xl shadow-emerald-500/30 scale-[1.02]' : 'bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:border-emerald-400 dark:hover:border-emerald-600 hover:shadow-lg'}" data-value="delivery">
                       <div class="flex flex-col items-center space-y-2">
-                        <span class="w-12 h-12 rounded-2xl ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'bg-white/20' : 'bg-gradient-to-br from-emerald-100 to-teal-200 dark:from-emerald-900/50 dark:to-teal-900/50'} flex items-center justify-center shadow-inner">
-                          <i data-lucide="truck" class="w-6 h-6 ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'text-white' : 'text-emerald-600 dark:text-emerald-400'}"></i>
+                        <span class="w-12 h-12 rounded-2xl ${npCollection === 'delivery' ? 'bg-white/20' : 'bg-gradient-to-br from-emerald-100 to-teal-200 dark:from-emerald-900/50 dark:to-teal-900/50'} flex items-center justify-center shadow-inner">
+                          <i data-lucide="truck" class="w-6 h-6 ${npCollection === 'delivery' ? 'text-white' : 'text-emerald-600 dark:text-emerald-400'}"></i>
                         </span>
                           <div>
-                          <div class="font-bold text-sm ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'text-white' : 'text-slate-800 dark:text-slate-200'}">${isArR ? 'توصيل' : 'Delivery'}</div>
-                          <div class="text-[10px] ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'text-white/70' : 'text-slate-500 dark:text-slate-400'}">${isArR ? 'السائق يحصّل الدفع' : 'Driver collects payment'}</div>
+                          <div class="font-bold text-sm ${npCollection === 'delivery' ? 'text-white' : 'text-slate-800 dark:text-slate-200'}">${isArR ? 'توصيل' : 'Delivery'}</div>
+                          <div class="text-[10px] ${npCollection === 'delivery' ? 'text-white/70' : 'text-slate-500 dark:text-slate-400'}">${isArR ? 'السائق يحصّل الدفع' : 'Driver collects payment'}</div>
                         </div>
                       </div>
                     </button>
                   </div>
                   
                   <!-- Delivery Person Selection (shown when Delivery is selected) -->
-                  <div id="notpaid-delivery-person-section" class="${receiptData.statusDetail?.notPaidCollection === 'delivery' ? '' : 'hidden'} mt-3 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-700">
+                  <div id="notpaid-delivery-person-section" class="${npCollection === 'delivery' ? '' : 'hidden'} mt-3 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-700">
                     <label class="block text-xs font-bold text-emerald-700 dark:text-emerald-300 mb-2 flex items-center space-x-2">
                       <i data-lucide="user-check" class="w-4 h-4"></i>
                       <span>${isArR ? 'تعيين موظف التوصيل' : 'Assign Delivery Person'}</span>
@@ -2628,8 +2630,9 @@ function getAdMutationFingerprint(action, adId, expectedLastModified, data) {
   if (Array.isArray(stable.editHistory)) {
     stable.editHistory = stable.editHistory.map(row => ({ ...row, editedAt: '' }));
   }
+  // A top-up's typed day stays (a changed day is a new Save); only an empty box's press time goes.
   if (Array.isArray(stable.topUps)) {
-    stable.topUps = stable.topUps.map(row => ({ ...row, date: '' }));
+    stable.topUps = stable.topUps.map(row => ({ ...row, date: /T00:00:00\.000Z$/.test(row.date) ? row.date : '' }));
   }
   // A budget-growing Save stamps its growth row with the moment of the press: the delta stays, the date
   // goes, or the retry got a new key and a false "changed on another device" 409.
@@ -2788,6 +2791,13 @@ async function adoptAlreadySavedAd(form, stillOpen) {
     ? 'هذا الإعلان محفوظ مسبقاً، فقد نجح الحفظ الأول. افتحه من الإعلانات لمراجعته.'
     : 'This ad was already saved: the first Save went through. Open it from Ads to check it.', 'warning');
   return true;
+}
+
+// The server's _financial_shop_coverage_link (company rows on receiptId, no due row), else ''.
+function getAdShopCoverageLink(ad) {
+  const rid = String(ad?.receiptId || '');
+  return rid && getAdPaymentState(ad) === 'not_paid' && ad.collectionMethod === 'in_shop' && !_relinkNormalizePool(ad.dueAllocations).length
+    && _relinkNormalizePool(ad.companyFundingAllocations).some(row => row.receiptId === rid) ? rid : '';
 }
 
 function resolveAdPrimaryReceiptId({ paymentStatus, collectionMethod, linkedDeliveryReceiptId, allocations, dueAllocations } = {}) {
@@ -2986,7 +2996,8 @@ function terminalSettleOnlyChangesFundingAndPayment(liveAd, adUpdates, photosDir
 }
 
 // Point stop/refund baselines naming the VACATED receipt at the one new receipt (as
-// _financial_apply_relink), or the delete guard never frees it. No-op unless exactly one is new.
+// _financial_apply_relink), or the delete guard never frees it. No-op unless exactly one is new
+// or, none new, exactly one is left (funding moved onto a receipt already funding the ad).
 function _relinkBaselineUpdates(liveAd, pools) {
   const oldIds = new Set();
   ['receiptAllocations', 'dueAllocations', 'mergedPaidAllocations'].forEach(field => {
@@ -2997,8 +3008,9 @@ function _relinkBaselineUpdates(liveAd, pools) {
   const newIds = new Set([...pools.paid, ...pools.due].map(row => String(row.receiptId)));
   const vacated = new Set([...oldIds].filter(id => id && !newIds.has(id)));
   const introduced = [...newIds].filter(id => id && !oldIds.has(id));
-  if (!vacated.size || introduced.length !== 1) return {};
-  const replacement = introduced[0];
+  const targets = introduced.length ? introduced : [...newIds].filter(Boolean);
+  if (!vacated.size || targets.length !== 1) return {};
+  const replacement = targets[0];
   const retargetRows = rows => (Array.isArray(rows)
     ? rows.map(row => (row && vacated.has(String(row.receiptId || '')) ? { ...row, receiptId: replacement } : row))
     : rows);
@@ -3084,7 +3096,8 @@ async function applyLocalReceiptRelink(liveAd, pools) {
     updates.mergedPaidAllocations = [];
     updates.hasMergedPaidFunds = false;
     updates.linkedDeliveryReceiptId = '';
-    updates.receiptId = linkedId || (paidIds[0] || '');
+    // As the server: a paid-row link for a Paid ad only.
+    updates.receiptId = linkedId || (paymentState === 'paid' ? paidIds[0] || '' : getAdShopCoverageLink(liveAd));
   }
   Object.assign(updates, _relinkBaselineUpdates(liveAd, pools));
   Object.assign(updates, _relinkHistoryUpdates(liveAd, pools, false));
@@ -3495,6 +3508,11 @@ async function handleModalSubmit() {
         collectionPayments = getReceiptPaymentData();
         const totals = getPaymentTotalsFromDom();
         amountUSD = totals.totalR2;
+        // Rows worth a kept In Shop debt to the cent (its round-trip row) keep it, as the server's kept-debt branch and rows_echo_budget.
+        const kept = state.modalData, rid = String(kept?.receiptId || ''), on = rows => _relinkNormalizePool(rows).some(r => r.receiptId === rid);
+        const keptUSD = isEdit && isUnpaidShop && getAdPaymentState(kept) === 'not_paid' && kept.collectionMethod === 'in_shop' && !_relinkNormalizePool(kept.dueAllocations).length
+          && (!rid || on(kept.companyFundingAllocations) || on(kept.receiptAllocations) && !getAdLegacyDueMirrorUSD(kept, rid)) && +kept.amountUSD;
+        if (keptUSD > 0 && keptUSD <= amountUSD && Math.floor(collectionPayments.reduce((s, p) => s + (p.rate2 > 0 && p.amount * (_DELIVERY_USD_METHODS.includes(p.method) ? p.rate : 1) / p.rate2), 0) * 100 + 1e-6) / 100 <= keptUSD) amountUSD = keptUSD;
       }
       
       // A Driver debt uses the linked receipt's rate. Other flows preserve the
@@ -3521,7 +3539,9 @@ async function handleModalSubmit() {
       const extraTime = state.modalData?.extraTimeMinutes;
       const startDate = document.getElementById('ad-start-date')?.value;
       const endDate = document.getElementById('ad-end-date')?.value;
-      const days = parseInt(document.getElementById('ad-days')?.value) || undefined;
+      // Days 0 is real and an empty box is null: an omitted days kept the old one on the server.
+      const daysRaw = parseInt(document.getElementById('ad-days')?.value, 10);
+      const days = Number.isFinite(daysRaw) ? Math.max(0, daysRaw) : null;
       
       const pageId = document.getElementById('ad-page')?.value || '';
       if (!pageId) {
@@ -3563,7 +3583,9 @@ async function handleModalSubmit() {
         );
         return;
       }
-      if (isUnpaidShop && selectedUnpaidReceiptId && amountUSD <= 0) {
+      // A company-covered link stays, as on the server, once the paid rows are loaded (else dropped).
+      const keptCoverLink = isUnpaidShop && amountUSD <= 0 && state.tempMergeFunding && selectedUnpaidReceiptId === getAdShopCoverageLink(state.modalData) ? selectedUnpaidReceiptId : '';
+      if (isUnpaidShop && selectedUnpaidReceiptId && amountUSD <= 0 && !keptCoverLink) {
         showNotification(
           isArSubAd ? 'تنبيه' : 'Validation',
           isArSubAd ? 'أدخل ميزانية الإعلان من الوصل غير المدفوع.' : 'Enter the ad budget from the unpaid receipt.',
@@ -3926,6 +3948,8 @@ async function handleModalSubmit() {
           );
           return;
         }
+        // + company money, as the server; a kept covered link never drops below the stored budget.
+        amountUSD = Math.max(Math.round((amountUSD + getAdCompanyCoveredUSD(state.modalData)) * 100) / 100, keptCoverLink && +state.modalData.amountUSD || 0);
       }
       
       // Receipt funding can cover some/all of the budget, but can never redefine
@@ -3954,7 +3978,8 @@ async function handleModalSubmit() {
         exchangeRate,
         amountLocal: adAmountLocalForSave(amountUSD, exchangeRate),
         paymentMethod: (isPaid ? '' : (collectionPayments[0]?.method || '')) || '',
-        status: state.modalData?.status || 'Active',
+        // An edit echoes the stored status only: a guessed 'Active' got 405 for an old status-less ad.
+        status: isEdit ? state.modalData?.status : 'Active',
         // Not Paid + Driver on a temp delivery receipt: the receipt carries the delivery, so the ad
         // stays off the Delivery dashboard (no duplicates).
         deliveryStatus: (paymentStatus === 'not_paid' && collectionMethod === 'driver') ? 'Office' : (state.modalData?.deliveryStatus || 'Office'),
@@ -3965,7 +3990,7 @@ async function handleModalSubmit() {
           linkedDeliveryReceiptId,
           allocations: finalAllocations,
           dueAllocations
-        }),
+        }) || keptCoverLink,
         paymentStatus,
         collectionMethod,
         adLinks: adLinkInputs,
@@ -4769,34 +4794,45 @@ async function cleanupAdFundingLinks(receiptId) {
   return touched;
 }
 
-// A CANCELED delivery's debt is never collected: release the ads' due-funding rows on it (the ads
-// stay), or uncollectible money backs their budgets forever. Returns how many ads changed.
+// _financial_ad_holds_due_promise: live due on rid, or a frozen stop/refund baseline's.
+function _holdsDue(ad, rid) {
+  const legacy = _legacyDueReceiptIdForAd(ad), base = ad.stopAllocationBaseline, on = rows => (_oldLydRowsMap(rows).get(rid) || 0) > 0;
+  try {
+    return on(ad.dueAllocations) || (legacy === rid && !_oldLydRowsMap(ad.dueAllocations).size && _localLegacyDueMinor(ad) > 0) || getAdUnpricedLydDebtReceiptId(ad) === rid
+      || (legacy === rid && ['Full', 'Partial'].includes(ad.refundType) && +ad.refundDueLegacyLYD > 0) || on(ad.refundDueBaseline) || (!!base && typeof base == 'object'
+      && !Array.isArray(base) && (on(base.due) || (String(base.dueLegacyReceiptId || legacy) === rid && _localFundingMinor(base.dueLegacy) > 0)));
+  } catch (_) {
+    return isAdLinkedToReceipt(ad, rid);  // junk money never keeps the link
+  }
+}
+
+// A canceled delivery or a receipt closed in local mode owes nothing: _financial_release_canceled_due, locally.
 async function releaseCanceledDeliveryDueFunding(receiptId) {
-  const rid = String(receiptId || '');
+  const rid = String(receiptId || ''), keep = rows => (Array.isArray(rows) ? rows : []).filter(r => r && typeof r == 'object' && String(r.receiptId || '') !== rid);
+  const ads = rid ? state.ads.filter(a => a && !a._deleted && a.recordType !== 'receipt' && _holdsDue(a, rid)) : [];
   let touched = 0;
-  // An old LYD-only debt no rate prices (u1#3) is cleared too: a canceled delivery owes nothing at any rate.
-  const oldDebt = a => !!rid && getAdUnpricedLydDebtReceiptId(a) === rid;
-  const affectedAds = state.ads.filter(a => a && !a._deleted && a.recordType !== 'receipt' && (
-    (Array.isArray(a.dueAllocations) && a.dueAllocations.some(al => String(al?.receiptId || '') === rid)) ||
-    (isAdLegacyDueMirrorForReceipt(a, rid) && getAdLegacyDueMirrorUSD(a, rid) > 0) || oldDebt(a)
-  ));
-  for (const ad of affectedAds) {
-    const updates = {};
-    if (Array.isArray(ad.dueAllocations)) {
-      const kept = ad.dueAllocations.filter(al => String(al?.receiptId || '') !== rid);
-      if (kept.length !== ad.dueAllocations.length) updates.dueAllocations = kept;
-    }
-    // Legacy single-field shape predating dueAllocations: the shared reader names the mirror, so this
-    // clears exactly what the balance readers counted (USD and LYD), like the server.
-    if ((isAdLegacyDueMirrorForReceipt(ad, rid) && getAdLegacyDueMirrorUSD(ad, rid) > 0) || oldDebt(ad)) {
-      updates.dueAmountToUseUSD = 0;
-      updates.dueAmountToUseLYD = 0;
-    }
-    if (Object.keys(updates).length) {
-      const saved = await updateRecord(state.ads, ad.id, updates);
-      if (!saved) throw new Error('Failed to release canceled-delivery funding');
+  try {
+    for (const ad of ads) {
+      const legacy = _legacyDueReceiptIdForAd(ad), base = ad.stopAllocationBaseline, updates = { dueAllocations: keep(ad.dueAllocations) };
+      let lyd = 0;
+      if (legacy === rid) {
+        Object.assign(updates, { dueAmountToUseUSD: 0, dueAmountToUseLYD: 0, refundDueLegacyLYD: undefined }, getAdPaymentState(ad) === 'not_paid' && ad.collectionMethod === 'in_shop' && { receiptId: '' });
+        try { lyd = _localFundingMinor(_oldLydFigureReceiptId(ad) ? ad.dueAmountToUseLYD : ['Full', 'Partial'].includes(ad.refundType) ? ad.refundDueLegacyLYD : 0); } catch (_) {}
+        if (lyd) Object.assign(updates, buildAdEditHistoryUpdates(ad, [{ field: 'Old LYD Debt', from: `${Math.floor(lyd / 100)}.${String(lyd % 100).padStart(2, '0')} LYD`, to: '0.00 LYD' },
+          { field: 'Old LYD Debt Release Reason', from: '—', to: 'Receipt canceled or lost' }]));  // record_receipt_cancel_trail
+      }
+      if (base && typeof base == 'object' && !Array.isArray(base)) updates.stopAllocationBaseline = { ...base, due: keep(base.due), ...(String(base.dueLegacyReceiptId || legacy) === rid && { dueLegacy: 0, dueLegacyReceiptId: '' }) };
+      if (Array.isArray(ad.refundDueBaseline)) updates.refundDueBaseline = keep(ad.refundDueBaseline);
+      if (!await updateRecord(state.ads, ad.id, updates)) throw new Error('Release failed');
       touched += 1;
+      if (lyd) addLog('update', 'ad', ad.id, 'Old LYD debt released', { trigger: 'receiptCancel', releaseReason: 'receipt_closed', lydMinor: lyd, receiptId: rid });
     }
+  } catch (error) {
+    const ar = state.language === 'ar', n = ads.length - touched;  // no device transaction: name what is left
+    showNotification(ar ? 'تعذر تحرير التمويل' : 'Funding not released', ar
+      ? `حُفظ، لكن ${n} إعلان(ات) ما زالت تستخدم تمويل هذا الوصل. افتح كلاً منها واستبدل الوصل.`
+      : `Saved, but ${n} ad(s) still use this receipt's funding. Open each one and replace the receipt.`, 'error');
+    throw error;
   }
   return touched;
 }
@@ -4914,10 +4950,10 @@ async function deleteCustomer(id, seen) {
     if (!await flushBatchDeletes(batchDeleteOps.collectServerOps)) return;
     // Unlink the customer from pages (a ghost id showed a deleted owner), only after the delete
     // stuck: a refused delete leaves the pages linked.
-    for (const page of getVisibleRecords(state.pages)) {
-      if (Array.isArray(page.customerIds) && page.customerIds.includes(id)) {
-        await updateRecord(state.pages, page.id, { customerIds: page.customerIds.filter(cid => cid !== id) });
-      }
+    // An old scalar customerId counts too (a merge reply installs it raw); the written array replaces it.
+    for (const page of getLinkedPagesForCustomer(id)) {
+      const linked = Array.isArray(page.customerIds) ? page.customerIds : [page.customerId];
+      await updateRecord(state.pages, page.id, { customerIds: linked.filter(cid => String(cid ?? '').trim() !== String(id)) });
     }
     const deletedCount = linkedReceipts.length + linkedAds.length;
     showNotification(

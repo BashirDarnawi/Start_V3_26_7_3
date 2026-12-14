@@ -9,12 +9,12 @@ This file and `app-texts.csv` are written by `scripts/list-texts.js` from the so
 
 | | |
 |---|---|
-| Source files read | 50 |
-| Places where a text with an Arabic side is written | 8265 |
-| …of which have their English beside them | 8101 |
-| Different English/Arabic pairs | 6153 |
-| Arabic texts with no English beside them in the code | 122 (in 164 places) |
-| English texts written with more than one Arabic | 242 |
+| Source files read | 56 |
+| Places where a text with an Arabic side is written | 8655 |
+| …of which have their English beside them | 8489 |
+| Different English/Arabic pairs | 6427 |
+| Arabic texts with no English beside them in the code | 124 (in 166 places) |
+| English texts written with more than one Arabic | 249 |
 
 ## The same English, more than one Arabic
 
@@ -22,39 +22,40 @@ Some of these are right as they are (one English word with two meanings, a verb 
 
 | English | Arabic forms |
 |---|---|
-| Access Denied | تم رفض الوصول (76) · رفض الوصول (12) · غير مسموح (1) |
+| Access Denied | تم رفض الوصول (78) · رفض الوصول (12) · غير مسموح (1) |
 | Validation | تنبيه (40) · تحقق (25) · خطأ في الإدخال (10) |
 | Not Allowed | غير مسموح (23) · غير ممكن (6) |
-| Receipt | وصل (13) · الوصل (9) |
-| Page | الصفحة (13) · صفحة (6) |
-| Paid | مدفوع (13) · المدفوع (3) · دُفع (1) |
+| Receipt | وصل (14) · الوصل (9) |
+| Page | الصفحة (14) · صفحة (6) |
+| Try again | أعد المحاولة (16) · حاول مرة أخرى (3) |
+| Paid | مدفوع (13) · المدفوع (3) · دُفع (1) · مدفوعة (1) |
 | Success | نجاح (11) · تمت الإضافة (5) · تم بنجاح (1) |
-| Try again | أعد المحاولة (15) · حاول مرة أخرى (1) |
-| Please try again. | حاول مرة أخرى. (13) · لم تُنشأ النسخة. حاول مرة أخرى. (1) · لم يُقفل الشهر. راجع فحص الشهر ثم حاول مرة أخرى. (1) |
+| Open | فتح (12) · المفتوحة (2) · مفتوح (1) · مفتوحة (1) |
+| Please try again. | حاول مرة أخرى. (14) · لم تُنشأ النسخة. حاول مرة أخرى. (1) · لم يُقفل الشهر. راجع فحص الشهر ثم حاول مرة أخرى. (1) |
+| Customer | العميل (9) · عميل (4) · الزبون (1) |
 | Updated | تم التحديث (13) · تعديل (1) |
 | Validation Error | خطأ في الإدخال (11) · خطأ في التحقق (3) |
 | Available | المتاح (7) · متاح (5) · متوفر (1) |
-| Customer | العميل (8) · عميل (4) · الزبون (1) |
 | DELETED | تم الحذف (9) · محذوفة (2) · حذف (1) · محذوف (1) |
 | More | المزيد (12) · آخرون (1) |
 | Pages | الصفحات (11) · صفحات (2) |
+| Receipts | الوصولات (9) · وصولات (2) · الإيصالات (1) · وصل (1) |
 | Back | رجوع (7) · العودة (4) · السابق (1) |
+| CANCELED | ملغى (5) · ملغي (4) · أُلغيت (2) · تم الإلغاء (1) |
 | Payment | الدفع (8) · الدفعات (1) · الدفعة (1) · حالة الدفع (1) · دفعة (1) |
-| Receipts | الوصولات (8) · وصولات (2) · الإيصالات (1) · وصل (1) |
-| CANCELED | ملغى (5) · ملغي (4) · أُلغيت (1) · تم الإلغاء (1) |
+| Ads | الإعلانات (9) · إعلانات (2) |
+| Collected | المُحصَّل (4) · تم التحصيل (3) · مُحصَّل (3) · محصل (1) |
 | Delete | حذف (8) · احذف (2) · الحذف (1) |
 | Delivery | التوصيل (5) · توصيل (4) · سائق توصيل (2) |
 | Spent | صُرف (5) · المصروف (4) · مصروف (2) |
-| Ads | الإعلانات (8) · إعلانات (2) |
-| Collected | المُحصَّل (3) · تم التحصيل (3) · مُحصَّل (3) · محصل (1) |
 | Done | تم (9) · منجزة (1) |
 | No phone | لا يوجد هاتف (9) · بدون هاتف (1) |
+| Delivered | تم التوصيل (6) · تاريخ التسليم (1) · تم التسليم (1) · طلبات مُسلّمة (1) |
 | Keep it | أبقِه (6) · أبقِها (2) · أبقِ الطلب (1) |
 | Remove | إزالة (7) · احذفه (1) · حذف (1) |
 | Save | حفظ (8) · الحفظ (1) |
 | Status | الحالة (8) · تغيير حالة (1) |
 | TOTAL | الإجمالي (8) · المجموع (1) |
-| Delivered | تم التوصيل (5) · تاريخ التسليم (1) · تم التسليم (1) · طلبات مُسلّمة (1) |
 | Link | ربط (4) · الرابط (3) · الروابط (1) |
 | Login Failed | فشل تسجيل الدخول (7) · تعذّر تسجيل الدخول. تحقق من الاتصال ثم حاول مرة أخرى. (1) |
 | Password must be at least 8 characters | كلمة المرور يجب أن تكون على الأقل 8 أحرف (5) · يجب أن تكون كلمة المرور 8 أحرف على الأقل (2) · يجب أن تكون كلمة المرور على الأقل 8 أحرف (1) |
@@ -62,23 +63,26 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Review | المراجعة (4) · مراجعة (4) |
 | ACTIVE | نشط (3) · نشطة (2) · الجارية (1) · جارية (1) |
 | Created | تاريخ الإنشاء (4) · تم الإنشاء (2) · إنشاء (1) |
+| Deliveries | التوصيل (6) · التوصيلات (1) |
 | Invalid amount | مبلغ غير صالح (5) · المبلغ غير صالح (2) |
 | Method | طريقة الدفع (6) · الطريقة (1) |
+| Needs setup | يحتاج إكمال (6) · يحتاج إعداداً (1) |
 | Never | أبداً (6) · لا يوجد (1) |
-| Open | فتح (6) · مفتوحة (1) |
+| Not Paid | غير مدفوع (6) · غير مدفوعة (1) |
 | Save Changes | حفظ التغييرات (4) · حفظ التعديلات (3) |
 | ADMIN | أدمن (3) · مدير (3) |
+| Amount (LYD) | المبلغ (د.ل) (5) · المبلغ (دينار) (1) |
 | Change | تغيير (5) · غيّره (1) |
 | Check the connection and try again. | تحقق من الاتصال ثم حاول مرة أخرى. (3) · تحقق من الاتصال وحاول مرة أخرى. (3) |
-| Deliveries | التوصيل (5) · التوصيلات (1) |
-| Needs setup | يحتاج إكمال (5) · يحتاج إعداداً (1) |
+| Resolved | تم الحل (4) · محلولة (2) |
 | Show | اعرض (5) · عرض (1) |
-| Amount (LYD) | المبلغ (د.ل) (4) · المبلغ (دينار) (1) |
+| Transferred | تم التحويل (4) · المُحوَّل (2) |
 | Category | الفئة (4) · التصنيف (1) |
 | Closed | مغلق (3) · أُغلق (1) · مُقفل (1) |
 | Completed | مكتمل (3) · المكتملة (1) · مكتملة (1) |
 | Continue | أكمله (3) · التالي (1) · متابعة (1) |
 | Days | الأيام (2) · المدة (2) · يوم (1) |
+| Driver | السائق (4) · سائق (1) |
 | End | الانتهاء (2) · النهاية (2) · انتهاء (1) |
 | Lost | ضائع (4) · مفقود (1) |
 | Mark Delivered | تم التوصيل (4) · تم التسليم (1) |
@@ -87,11 +91,9 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | PAUSED | متوقف مؤقتاً (4) · متوقفة (1) |
 | Pending | قيد الانتظار (3) · المعلقة (1) · معلّقة (1) |
 | Pieces | القطع (4) · قطعة (1) |
-| Resolved | تم الحل (3) · محلولة (2) |
 | Server Error | خطأ في الخادم (4) · خطأ في السيرفر (1) |
 | Start | ابدأ (2) · البداية (2) · بدء (1) |
 | Stopped | متوقف (2) · تم إيقافه (1) · موقفة (1) · موقوف (1) |
-| Transferred | تم التحويل (4) · المُحوَّل (1) |
 | Unassigned | غير مُعيَّن (4) · غير مخصص (1) |
 | Actions | إجراءات (2) · الإجراءات (2) |
 | Add money | أضف مالاً (2) · أضف رصيداً (1) · إضافة رصيد (1) |
@@ -102,12 +104,13 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Cannot save | تعذّر الحفظ (3) · تعذر الحفظ (1) |
 | Connected | تم الربط (1) · رُبط في (1) · متصل (1) · متصلة (1) |
 | Copy Failed | فشل النسخ (3) · تعذر النسخ (1) |
-| Driver | السائق (3) · سائق (1) |
 | Failed | فشل (2) · فشلت (2) |
 | Link Meta campaign | ربط حملة ميتا (3) · اربط حملة ميتا (1) |
+| Linked | تم الربط (2) · سجل مرتبط (1) · مرتبط (1) |
 | Linked pages | الصفحات المربوطة (2) · الصفحات المرتبطة (2) |
 | No owner | بدون مالك (3) · لا يوجد مالك (1) |
 | None | بدون (2) · لا توجد (2) |
+| Open alerts | فتح التنبيهات (2) · التنبيهات المفتوحة (1) · تنبيهات مفتوحة (1) |
 | Plans & bundles | الباقات والاشتراكات (3) · الباقات (1) |
 | Please Wait | الرجاء الانتظار (2) · يرجى الانتظار (2) |
 | Qty | الكمية (2) · كمية (2) |
@@ -116,6 +119,8 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Remove photo | إزالة الصورة (2) · حذف الصورة (2) |
 | Sent | أُرسل (3) · أُرسلت (1) |
 | Serial | الرقم (3) · الرقم التسلسلي (1) |
+| Show older | اعرض الأقدم (3) · عرض الأقدم (1) |
+| Total Paid | إجمالي المدفوع (3) · إجمالي ما دفعته (1) |
 | Undo | تراجع (3) · إلغاء (1) |
 | USER | المستخدم (2) · مستخدم (2) |
 | Users | المستخدمون (3) · المستخدمين (1) |
@@ -132,11 +137,12 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Dashboard | اللوحة (1) · لوحة التحكم (1) · نظرة عامة (1) |
 | Draft saved | تم حفظ المسودة (2) · حُفظت المسودة (1) |
 | Duplicate | مكرر (2) · نسخ (1) |
+| Ended | انتهى (2) · انتهت (1) |
+| Entries | القيود (2) · سجل (1) |
 | For | للعميل (2) · لأجل (1) |
 | Full Administrator | أدمن كامل الصلاحيات (1) · مدير بصلاحيات كاملة (1) · مدير كامل الصلاحيات (1) |
 | Imported | تم الاستيراد (2) · تم استيراد (1) |
 | Intake | استقبال الطلبات (2) · الاستقبال (1) |
-| Linked | تم الربط (1) · سجل مرتبط (1) · مرتبط (1) |
 | Men | الرجال (2) · رجال (1) |
 | Meta code | رمز ميتا (2) · رمز Meta (1) |
 | Needs you | يحتاجك (2) · يحتاج إليك (1) |
@@ -153,6 +159,7 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Quoted fee | الرسوم المتفق عليها (2) · قيمة التوصيل المتفق عليها (1) |
 | Reason | السبب (2) · سبب القرار (1) |
 | Receipt attached | أرفقت الإيصال (1) · أُرفق الإيصال (1) · تم إرفاق الإيصال (1) |
+| Receipt value | قيمة الوصل (2) · قيمة الوصولات (1) |
 | Reference | الرمز المرجعي (1) · المرجع (1) · مرجع الشحنة (1) |
 | Refresh the data and try again. | حدّث البيانات ثم أعد المحاولة. (2) · حدّث البيانات ثم حاول مرة أخرى. (1) |
 | Refunded | تم الاسترجاع (2) · مسترد (1) |
@@ -161,11 +168,11 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Running | يعمل (2) · تعمل (1) |
 | Scheduled | مجدولة (2) · مجدول (1) |
 | Settle | التسوية (2) · تسوية (1) |
+| Settled | مسدَّد (2) · تمت التسوية (1) |
 | Share delivery information to WhatsApp | مشاركة معلومات التوصيل على واتساب (2) · مشاركة معلومات التوصيل على WhatsApp (1) |
 | Start Date | تاريخ البداية (2) · تاريخ البدء (1) |
 | Stop requests | طلبات الإيقاف (2) · طلبات إيقاف (1) |
 | Subscribed | تم الاشتراك (2) · مشتركة (1) |
-| Total Paid | إجمالي المدفوع (2) · إجمالي ما دفعته (1) |
 | Unlink | إلغاء الربط (2) · ألغِ الربط (1) |
 | Update | تحديث (2) · تعديل (1) |
 | When | التوقيت (2) · متى (1) |
@@ -228,11 +235,12 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Not sent | لم تُرسل (1) · لم يُرسل (1) |
 | Not subscribed | غير مشتركة (1) · لم يتم الاشتراك (1) |
 | Open the boosted post | افتح المنشور المروَّج (1) · فتح المنشور الأصلي (1) |
+| Open wallet | افتح المحفظة (1) · فتح المحفظة (1) |
 | Open WhatsApp | افتح واتساب (1) · فتح واتساب (1) |
 | Order | الترتيب (1) · طلب (1) |
 | Products | البضاعة (1) · المنتجات (1) |
 | Receipt Funding | تمويل الوصولات (1) · تمويل من الوصولات (1) |
-| Receipt value | قيمة الوصل (1) · قيمة الوصولات (1) |
+| Recorded in dollars | المسجّل بالدولار (1) · سُجّل الدين القديم بالدولار الآن (1) |
 | Reject | ارفض (1) · رفض (1) |
 | Removed | تم الحذف (1) · تمت الإزالة (1) |
 | Replies | الردود (1) · ردود (1) |
@@ -251,7 +259,6 @@ Some of these are right as they are (one English word with two meanings, a verb 
 | Serial Number | الرقم التسلسلي (1) · رقم الوصل (1) |
 | Server required | يتطلب الخادم (1) · يتطلب السيرفر (1) |
 | Server Unreachable | الخادم غير متاح (1) · تعذّر الوصول إلى الخادم (1) |
-| Settled | تمت التسوية (1) · مسدَّد (1) |
 | Setup needed | تحتاج إعداداً (1) · يحتاج إعداد (1) |
 | Social issues, elections or politics | القضايا الاجتماعية أو الانتخابات أو السياسة (1) · قضايا اجتماعية أو انتخابات أو سياسة (1) |
 | Stop requested | طلب إيقاف (1) · طُلب الإيقاف (1) |
@@ -303,6 +310,7 @@ Arabic that the code writes on its own: counted words ("يومان"), parts join
 | إعلان Meta هذا مرتبط بإعلان آخر (ربما مسودة مستوردة). | 1 | 15d-meta-ads.js |
 | ا | 1 | 13-filters-helpers.js |
 | اختر: | 1 | 15-modals.js |
+| استُبعد الإنفاق بعملة ${other[1]} (معيار شريك Meta يحتسب بالدولار فقط). | 1 | 15d-meta-ads.js |
 | استُخدم | 1 | 16-actions-io.js |
 | ال | 1 | 12-views.js |
 | الإعلان | 1 | 08-data-audit.js |
@@ -369,6 +377,7 @@ Arabic that the code writes on its own: counted words ("يومان"), parts join
 | كلمة المرور الحالية غير صحيحة. | 1 | 15-modals.js |
 | لا توجد تغييرات على الرصيد | 1 | 16-actions-io.js |
 | لا يُنقل التوصيل من «${trStatus(a)}» إلى «${trStatus(b)}»: مهمة التوصيل لا يُعاد فتحها ولا ترجع للخلف. | 1 | 08-data-audit.js |
+| لدى Meta إعلانات ذات إنفاق أكثر مما يقرؤه تحديث واحد، لذلك لم يُحتسب بعض الإنفاق وقد يكون العدد أقل من رقم Meta. | 1 | 15d-meta-ads.js |
 | محاولات كثيرة لتغيير كلمة المرور. الرجاء الانتظار ${…} دقيقة. | 1 | 15-modals.js |
 | مخالفات | 1 | systems/ads_studio/15q-studio-admin.js |
 | مخالفة | 1 | systems/ads_studio/15q-studio-admin.js |

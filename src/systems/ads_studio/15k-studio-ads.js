@@ -285,7 +285,12 @@ function studioAdsActions(request, stage) {
   if (status === 'Submitted' && own && (offered.has('withdraw') || !stage.fromServer) && canActOnRecord('adCampaignRequests', 'submit', creator)) out.push('withdraw');
   if (status === 'Approved' && offered.has('stop_refund') && canActOnRecord('adCampaignRequests', 'stop', creator)) out.push('stop');
   if (status === 'Approved' && offered.has('ask_to_stop')) out.push('ask_stop');
-  if ((offered.has('archive') || offered.has('delete')) && studioAdsCanArchive(request) && canActOnRecord('adCampaignRequests', 'delete', creator)) out.push('archive');
+  // Archive / Delete draft needs the plan: the server's DELETE of a request does (403 once it lapsed),
+  // as the classic read-only list (u3-studio-lapsed-help#2). A lapsed plan keeps the rest; Edit opens
+  // the builder's "plan not active" banner. While a stale cache hides a renewed plan, the button waits
+  // for the startup load's redraw.
+  if ((offered.has('archive') || offered.has('delete')) && studioAdsCanArchive(request) && adsStudioCanUse()
+    && canActOnRecord('adCampaignRequests', 'delete', creator)) out.push('archive');
   if (offered.has('ask')) out.push('ask');
   return out;
 }

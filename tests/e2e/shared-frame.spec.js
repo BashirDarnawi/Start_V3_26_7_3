@@ -61,7 +61,7 @@ test('the Admin changes area from the switcher by keyboard and pointer, each are
   await switcher.click();
   await page.locator('#app-sidebar .frame-head .frame-menu-list button', { hasText: 'Albayan Manager' }).click();
   await expect.poll(() => new URL(page.url()).pathname).toBe('/analytics');
-  expect(await sections(page)).toEqual(['Owner dashboard', 'Analytics', 'Customers', 'Receipts', 'Pages', 'Ads', 'Deliveries', 'Reconciliation', 'Collect a debt', 'Reminders', 'Users', 'Audit Logs', 'Settings']);
+  expect(await sections(page)).toEqual(['Owner dashboard', 'Analytics', 'Customers', 'Receipts', 'Pages', 'Ads', 'Daily summary', 'Deliveries', 'Reconciliation', 'Collect a debt', 'Reminders', 'Alerts', 'Users', 'Audit Logs', 'Settings']);
   await expect(page.locator('#app-sidebar .frame-link[aria-current="page"]')).toHaveText('Analytics');
   const lastLine = page.locator('#app-sidebar .workspace-sidebar-nav .frame-link').last();
   await expect(lastLine).toBeInViewport({ ratio: 1 });  // Settings needs no scrolling at 900 px high
@@ -110,7 +110,7 @@ test('from 901 to 1279 px the sidebar is a rail of icons that keeps every name a
   expect(layout).toEqual({ contentStart: 72, overflow: 0 });
   // Every line still has its name for a screen reader although only the icon is drawn.
   await expect(page.getByRole('button', { name: 'Receipts', exact: true }).first()).toBeAttached();
-  expect(await page.evaluate(() => Array.from(document.querySelectorAll('#app-sidebar .frame-link'), link => link.textContent.trim()).filter(Boolean).length)).toBe(13);
+  expect(await page.evaluate(() => Array.from(document.querySelectorAll('#app-sidebar .frame-link'), link => link.textContent.trim()).filter(Boolean).length)).toBe(15);  // 13 until the Daily summary and Alerts lines (2026-12-10)
   // The keyboard opens the rail to full width, so the names are readable while moving through it.
   await page.locator('#app-sidebar .frame-head summary').focus();
   await expect.poll(() => sidebarWidth(page)).toBe(264);

@@ -131,6 +131,26 @@ def _local_priced_at(payments: Any, rate: Decimal, collected_local: int) -> int:
     return int(min(total, Decimal(max(collected_local, 0))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+def _row_in_debt_lyd(row: dict[str, Any], priced_rate: Decimal, trusted_rate: Decimal) -> dict[str, Any]:
+    """A dollar row the completion form priced at ``priced_rate``, re-priced in the debt's own LYD.
+
+    amountLocal holds that LYD, so the row must too: kept at Rate 1 13.857, a $72.18 row read
+    1000.20 LYD beside amountLocal 700, and an office edit of the row wrote 1000.20 back into
+    amountLocal. Rate 1 scales by trusted_rate / priced_rate (4 decimals, what sanitize_json keeps
+    on the next save) and Rate 2 moves with it, so amount x Rate 1 / Rate 2 still backs the dollars
+    credited for the row (amount x the old Rate 1 / priced_rate). Outside the rate bounds the row
+    keeps its Rate 1 and backs those dollars at the priced rate, as before.
+    """
+    rate1 = Decimal(str(row.get("rate")))  # _priced_at read it as a finite number
+    low, high = Decimal(str(MIN_EXCHANGE_RATE)), Decimal(str(MAX_EXCHANGE_RATE))
+    if rate1 > low:
+        new_rate1 = (rate1 * trusted_rate / priced_rate).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        new_rate2 = new_rate1 * priced_rate / rate1
+        if low < new_rate1 <= high and low <= new_rate2 <= high:
+            return {**row, "rate": float(new_rate1), "rate2": float(new_rate2)}
+    return {**row, "rate2": _row_rate2_at(row, priced_rate)}
+
+
 def apply_delivery_completion_truth(
     receipt_id: str,
     old: dict[str, Any],
@@ -223,8 +243,20 @@ def apply_delivery_completion_truth(
         covered_local = 0
     # The customer only owes what the company has not already absorbed.
     outstanding_local = max(debt_local - covered_local, 0)
+    # The collected money in the debt's OWN LYD: the dollars a dollar row priced at the stored
+    # rate brought (amountUSD credits them below) are worth that many dollars at the debt
+    # ratio, which is trusted_rate whenever priced_rate is set. Judging on the raw LYD read
+    # $51 of USD cash on a $72.18 / 700 LYD Libyana plan (706.71 "LYD" at 13.857) as Paid,
+    # an exact $72.18 as 300.20 LYD overpaid, and a full $50 on a rate-1 receipt (50 "LYD")
+    # as 435 LYD still owed. Those dollars are whole cents first: converting the cent-rounded
+    # LYD straight across left 1 in 5 exact payments on a company-covered plan 0.01 LYD off
+    # the covered split, half of them Not Paid with $0.00 owed.
+    effective_local = collected_local
+    if priced_local and priced_rate and trusted_rate:
+        priced_usd = (Decimal(priced_local) / priced_rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        effective_local += int((priced_usd * trusted_rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)) - priced_local
 
-    over_local = collected_local - outstanding_local
+    over_local = effective_local - outstanding_local
     over_abs_minor = int(
         (Decimal(str(overpay_abs_local)) * Decimal(100)).quantize(
             Decimal("1"), rounding=ROUND_HALF_UP
@@ -235,13 +267,13 @@ def apply_delivery_completion_truth(
             Decimal("1"), rounding=ROUND_HALF_UP
         )
     )
-    if over_local > over_abs_minor and collected_local > debt_ceiling:
+    if over_local > over_abs_minor and effective_local > debt_ceiling:
         raise HTTPException(
             status_code=400,
             detail="Collected amount far exceeds the delivery debt; office confirmation required",
         )
 
-    diff = collected_local - outstanding_local
+    diff = effective_local - outstanding_local
     if diff == 0:
         payment_result = "PAID_EXACT"
         overpaid = 0
@@ -271,15 +303,24 @@ def apply_delivery_completion_truth(
     merged["debtAmountUSD"] = _financial_usd(debt_usd)
     merged["debtAmountLocal"] = _financial_usd(debt_local)
     merged["amountUSD"] = _financial_usd(collected_usd)
-    merged["amountLocal"] = _financial_usd(collected_local)
+    # Real LYD, as for every other completion (readers price the receipt at amountLocal /
+    # amountUSD).
+    merged["amountLocal"] = _financial_usd(effective_local)
+    if priced_local and priced_rate and trusted_rate:
+        # ONE LYD figure per receipt: the collected cash (the Deliveries card, driver cash held, the
+        # delivery report) said 1000.20 beside amountLocal 700. The driver's typed figure stays in the
+        # client's DELIVERED history row, which the lost-reply check compares.
+        merged["amountCollectedFromCustomer"] = _financial_usd(effective_local)
     if trusted_rate and isinstance(merged.get("payments"), list):
         # The stored rows must reproduce the dollars credited above. A row kept
         # at the driver's default rate re-derived other money on the next
         # office edit (a no-op save raised or cut the customer's USD credit).
-        # A dollar row priced at the stored rate keeps backing its own dollars.
+        # A dollar row priced at the stored rate keeps backing its own dollars,
+        # in the debt's own LYD once that LYD was converted (_row_in_debt_lyd).
         merged["payments"] = [
-            {**row, "rate2": _row_rate2_at(row, priced_rate if priced_rate and _priced_at(row, priced_rate) else trusted_rate)}
-            if isinstance(row, dict) else row
+            row if not isinstance(row, dict)
+            else _row_in_debt_lyd(row, priced_rate, trusted_rate) if priced_local and _priced_at(row, priced_rate)
+            else {**row, "rate2": _row_rate2_at(row, priced_rate if priced_rate and _priced_at(row, priced_rate) else trusted_rate)}
             for row in merged["payments"]
         ]
     if target["source"] == "linked_ads" and trusted_rate:

@@ -80,8 +80,11 @@ function shellPill(label, tone = 'slate') {
 const SHELL_VIEW_MODULES = Object.freeze({
   'control-center': 'analytics', analytics: 'analytics', customers: 'customers', receipts: 'receipts',
   pages: 'pages', ads: 'ads', deliveries: 'deliveries', reconciliation: 'analytics', users: 'users',
-  audit: 'auditLogs', settings: 'settings', 'clothes-system': 'clothesProducts'
+  audit: 'auditLogs', settings: 'settings', 'clothes-system': 'clothesProducts', today: 'receipts', alerts: 'receipts'
 });
+
+// The open office alerts as the server last counted them (officeAlertsPulse, src/12b0-admin-tools-loader.js).
+let _officeAlerts = { open: 0, read: false, busy: false };
 
 function shellCanOpen(viewId) {
   if (isAdminRole(state.currentUser?.role)) return true;
@@ -146,6 +149,8 @@ function shellMoreTiles() {
     { id: 'pages', icon: 'file-text', color: 'from-sky-500 to-blue-500', name: isAr ? 'الصفحات' : 'Pages', sub: isAr ? `${pagesCount} مُدارة` : `${pagesCount} managed` },
     { id: 'ads', icon: 'megaphone', color: 'from-indigo-500 to-violet-500', name: isAr ? 'الحملات الإعلانية' : 'Ad campaigns', sub: isAr ? `${activeAds} نشطة` : `${activeAds} active` },
     { id: 'deliveries', icon: 'truck', color: 'from-emerald-500 to-teal-500', name: isAr ? 'التوصيل' : 'Deliveries', sub: isAr ? `${pendingDeliveries} معلّقة` : `${pendingDeliveries} pending` },
+    { id: 'today', icon: 'calendar-check', color: 'from-blue-500 to-indigo-500', name: isAr ? 'ملخص اليوم' : 'Daily summary', sub: isAr ? 'النقد والوصولات والتوصيل' : 'Cash, receipts, deliveries' },
+    { id: 'alerts', icon: 'bell', color: 'from-amber-500 to-rose-500', name: isAr ? 'التنبيهات' : 'Alerts', sub: isAr ? `${_officeAlerts.open} مفتوحة` : `${_officeAlerts.open} open` },
     { id: 'reconciliation', icon: 'clipboard-check', color: 'from-amber-500 to-orange-500', name: isAr ? 'التسوية' : 'Reconciliation', sub: isAr ? 'النقد اليومي' : 'Daily cash' },
     { id: 'collect', icon: 'hand-coins', color: 'from-rose-500 to-pink-500', name: isAr ? 'تحصيل دين' : 'Collect a debt', sub: isAr ? 'المستحقات والتذكيرات' : 'Debts & reminders', allowed: shellCanCollect() },
     { id: 'users', icon: 'users', color: 'from-blue-500 to-cyan-500', name: isAr ? 'الفريق' : 'Team', sub: isAr ? `${usersCount} أعضاء` : `${usersCount} members` },
@@ -199,19 +204,21 @@ function shellMonthCollected(receipts) {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
   const prevStart = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
-  const inWindow = (value, from, to) => { const ts = new Date(value || 0).getTime(); return Number.isFinite(ts) && ts >= from && ts < to; };
+  const nextStart = new Date(now.getFullYear(), now.getMonth() + 1, 1).getTime();
+  // A stored day (YYYY-MM-DD, or with T00:00:00.000Z) is that local day, as trackingDayKey reads it.
+  const inWindow = (value, from, to) => { const day = /^(\d{4}-\d\d-\d\d)(T00:00:00(\.000)?Z)?$/.exec(value), ts = new Date(day ? `${day[1]}T00:00:00` : value || 0).getTime(); return Number.isFinite(ts) && ts >= from && ts < to; };
   const revenueReceipts = (Array.isArray(receipts) ? receipts : []).filter(r => r && !isTransferInReceipt(r) && r.receiptType !== 'CARRIED_BALANCE');
   // "Collected this month" is about when the money came in, not when the
   // receipt was written (a debt collected on the 3rd counts on the 3rd).
   const paidOn = r => (typeof getReceiptPaidDate === 'function' ? getReceiptPaidDate(r) : null) || r.createdAt || r.startDate;
   const cashIn = r => getReceiptPaymentState(r) === 'paid' || (!!r.deliveredAt && String(r.paymentResult || '') === 'UNDERPAID');  // driver-collected cash counts (liquidity rule L8)
-  const paidThisMonth = revenueReceipts.filter(r => cashIn(r) && inWindow(paidOn(r), monthStart, Infinity));
+  const paidThisMonth = revenueReceipts.filter(r => cashIn(r) && inWindow(paidOn(r), monthStart, nextStart));
   const paidLastMonth = revenueReceipts.filter(r => cashIn(r) && inWindow(paidOn(r), prevStart, monthStart));
   const collectedLyd = paidThisMonth.reduce((sum, r) => sum + shellReceiptLyd(r), 0);
   const collectedUsd = paidThisMonth.reduce((sum, r) => sum + (Number(r.amountUSD) || 0), 0);
   const prevLyd = paidLastMonth.reduce((sum, r) => sum + shellReceiptLyd(r), 0);
   const pct = prevLyd > 0 ? Math.round(((collectedLyd - prevLyd) / prevLyd) * 100) : null;
-  return { now, monthStart, inWindow, revenueReceipts, collectedLyd, collectedUsd, pct };
+  return { now, monthStart, nextStart, inWindow, revenueReceipts, collectedLyd, collectedUsd, pct };
 }
 
 // The staff Home starts with "Needs you" (DESIGN.md 7.4): a count, what it is and one button, only
@@ -239,6 +246,9 @@ function shellHomeNeeds(statsIndex) {
   if (shellCanOpen('ads')) add('ads-setup', getAdsVisibleToCurrentUser().filter(isMetaAdSetupPending).length, 'warning',
     shellText('ad needs setup', 'إعلان يحتاج استكمال البيانات'), shellText('ads need setup', 'إعلانات تحتاج استكمال البيانات'), shellText('Open ads', 'فتح الإعلانات'),
     "state.adSearch='';state.adReceiptFilter='';state.adFilters={status:'all',payment:'pending_setup',page:'all'};navigateTo('ads')");
+  // Alerts: the open ones (the server's count, read with the users refresh).
+  if (shellCanOpen('alerts')) add('alerts', _officeAlerts.open, 'warning',
+    shellText('alert is open', 'تنبيه مفتوح'), shellText('alerts are open', 'تنبيهات مفتوحة'), shellText('Open alerts', 'فتح التنبيهات'), "navigateTo('alerts')");
   // Reconciliation: "Ads ready for review".
   if (shellCanOpen('reconciliation')) add('reconciliation', getVisibleRecords(state.ads).filter(ad => isAdReadyForReconciliation(ad) && !isAdReconciliationDone(ad)).length, 'info',
     shellText('finished ad is waiting for reconciliation', 'إعلان منتهٍ بانتظار التسوية'), shellText('finished ads are waiting for reconciliation', 'إعلانات منتهية بانتظار التسوية'), shellText('Open', 'فتح'),
@@ -248,13 +258,13 @@ function shellHomeNeeds(statsIndex) {
 
 function renderManagerHomeHero(receipts, ads, canViewFinancials) {
   const isAr = state.language === 'ar';
-  const { now, monthStart, inWindow, revenueReceipts, collectedLyd, collectedUsd, pct } = shellMonthCollected(receipts);
+  const { now, monthStart, nextStart, inWindow, revenueReceipts, collectedLyd, collectedUsd, pct } = shellMonthCollected(receipts);
   // Live receipts only, like the analytics Receipts card.
-  const receiptsThisMonth = revenueReceipts.filter(r => !['canceled', 'lost'].includes(getReceiptPaymentState(r)) && inWindow(r.createdAt || r.startDate, monthStart, Infinity)).length;
+  const receiptsThisMonth = revenueReceipts.filter(r => !['canceled', 'lost'].includes(getReceiptPaymentState(r)) && inWindow(r.createdAt || r.startDate, monthStart, nextStart)).length;
   // Same month rule as the analytics breakdown (start date first) and the
   // same "actual spend" as the profit panel when that bundle is loaded.
   const adActual = a => (typeof getAdActualSpendUSDLite === 'function' ? getAdActualSpendUSDLite(a) : getAdSpendUSD(a));
-  const adSpendUsd = (Array.isArray(ads) ? ads : []).filter(a => a && inWindow(a.startDate || a.createdAt, monthStart, Infinity)).reduce((sum, a) => sum + adActual(a), 0);
+  const adSpendUsd = (Array.isArray(ads) ? ads : []).filter(a => a && inWindow(a.startDate || a.createdAt, monthStart, nextStart)).reduce((sum, a) => sum + adActual(a), 0);
   let owedLyd = 0;
   let owedCount = 0;
   // One pass over the customers' money for "Owed" and for the overdue line of "Needs you".
@@ -345,6 +355,11 @@ function collectSetFilter(mode) {
   render();
 }
 
+// Still owed (statementUnpaidCount, the overdue alert): a canceled delivery or a receipt the company covered in full owes nothing.
+function shellReceiptOwed(r) {
+  return getReceiptDebtType(r) !== 'none' && !((r.companyCoveredUSD != null || r.customerOutstandingUSD != null) && _receiptCustomerOutstandingUSD(r) <= 0.005);
+}
+
 function shellDebtorRows(index) {
   const statsIndex = index || buildCustomerStatsIndex();
   const now = Date.now();
@@ -353,7 +368,7 @@ function shellDebtorRows(index) {
     const stats = getCustomerStats(c.id, statsIndex);
     const view = customerBalanceView(stats);
     if (view.sign >= 0) return;  // the USD balance is the canonical one-pot value (printed below)
-    const unpaid = (statsIndex.receiptsByCustomer.get(String(c.id)) || []).filter(r => r && !r._deleted && getReceiptPaymentState(r) === 'not_paid');
+    const unpaid = (statsIndex.receiptsByCustomer.get(String(c.id)) || []).filter(shellReceiptOwed);
     let oldest = null;
     unpaid.forEach(r => { const ts = new Date(r.createdAt || r.startDate || 0).getTime(); if (Number.isFinite(ts) && ts > 0 && (oldest === null || ts < oldest)) oldest = ts; });
     const ageDays = oldest === null ? null : Math.max(0, Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(oldest).setHours(0, 0, 0, 0)) / TIME_CONSTANTS.MILLISECONDS_PER_DAY));
@@ -421,7 +436,7 @@ function renderCollectView() {
 async function openDebtorCollection(customerId) {
   const cid = String(customerId || '');
   const statsIndex = buildCustomerStatsIndex();
-  const unpaid = (statsIndex.receiptsByCustomer.get(cid) || []).filter(r => r && !r._deleted && getReceiptPaymentState(r) === 'not_paid');
+  const unpaid = (statsIndex.receiptsByCustomer.get(cid) || []).filter(shellReceiptOwed);
   const one = unpaid.length === 1 ? unpaid[0] : null;
   if (one && isUnpaidShopReceipt(one) && canActOnRecord('receipts', 'edit', one.createdBy)) {
     await editReceipt(one.id);
@@ -474,7 +489,8 @@ function remindDebtor(customerId) {
   if (!can('customers', 'viewContacts')) return;
   const row = shellDebtorRows().find(r => String(r.customer.id) === String(customerId));
   if (!row) return;
-  const phone = (getCustomerPhoneEntries(row.customer).map(entry => entry.value).find(Boolean)) || '';
+  const phones = getCustomerPhoneEntries(row.customer).map(entry => entry.value);
+  const phone = phones.find(value => buildWhatsAppLink(value)) || phones[0] || '';  // the first number WhatsApp can open
   if (!phone) {
     showNotification(shellText('No phone number', 'لا يوجد رقم هاتف'), shellText('Add a phone number to this customer first.', 'أضف رقم هاتف لهذا العميل أولاً.'), 'warning');
     return;
@@ -501,7 +517,7 @@ function remindAllOverdue() {
   const log = shellReminderLog();
   const dayAgo = Date.now() - TIME_CONSTANTS.MILLISECONDS_PER_DAY;
   const due = shellDebtorRows().filter(r => r.overdue && !(Number(log[String(r.customer.id)]) > dayAgo));
-  const next = due.filter(r => buildWhatsAppLink(getCustomerPhoneEntries(r.customer).map(entry => entry.value).find(Boolean) || ''));
+  const next = due.filter(r => getCustomerPhoneEntries(r.customer).some(entry => buildWhatsAppLink(entry.value)));
   const skipped = due.length - next.length;
   if (next.length) remindDebtor(next[0].customer.id);
   if (skipped) showNotification(shellText('No usable phone', 'لا يوجد رقم صالح'), shellText(`Skipped ${skipped} overdue customer(s) with no usable phone number.`, `تم تخطي ${skipped} من المتأخرين بلا رقم هاتف صالح.`), 'warning');
@@ -701,6 +717,7 @@ function shellDirectoryFact(label, value, tone = '') {
 function shellRecordAction(action, id, label, icon = 'arrow-up-right') {
   const handlers = {
     editCustomer: 'editCustomer(this.dataset.recordId)',
+    customerStatement: 'openCustomerStatement(this.dataset.recordId)',
     receiptAds: 'openReceiptAds(this.dataset.recordId)',
     receiptPhotos: 'openReceiptPhotoViewer(this.dataset.recordId, 0)',
     editReceipt: 'editReceipt(this.dataset.recordId)',
@@ -866,6 +883,7 @@ function shellCustomerRow(customer, stats, card, meta = {}) {
   // The card offers the likely next steps. "Pay debt from company funds" (Admin only) is in the details:
   // it was the widest button on every card and is rarely the next step.
   let actions = (meta.linkedReceiptsButton || '') + (meta.linkedPagesButton || '');
+  if (meta.canSeeBalance && shellCanOpen('receipts')) actions += shellRecordAction('customerStatement', id, isAr ? 'كشف حساب' : 'Statement', 'scroll-text');
   if (meta.canEditThisCustomer) actions += shellRecordAction('editCustomer', id, isAr ? 'تعديل' : 'Edit', 'pencil');
   return shellListRow({
     kind: 'customers', id, card,

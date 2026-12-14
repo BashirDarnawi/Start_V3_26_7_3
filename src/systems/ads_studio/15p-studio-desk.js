@@ -388,7 +388,9 @@ function studioDeskDecision(id) {
   if (!draft) {
     const request = findVisibleAdsStudioCampaign(key);
     const legacy = typeof adsStudioIsLegacyDailyRequest === 'function' && adsStudioIsLegacyDailyRequest(request);
-    draft = { reason: legacy ? 'budget_dates' : '', note: legacy && typeof adsStudioLegacyDailyNote === 'function' ? adsStudioLegacyDailyNote() : '', error: '', outcome: null,
+    // prefill: the D33 send-back text this desk wrote into the note box (in the language of that moment).
+    const prefill = legacy && typeof adsStudioLegacyDailyNote === 'function' ? String(adsStudioLegacyDailyNote() || '') : '';
+    draft = { reason: legacy ? 'budget_dates' : '', note: prefill, prefill, error: '', outcome: null,
       cycle: String((request && request.submittedAt) || '') };  // the send this draft is for
     _studioDesk.decisions.set(key, draft);
   }
@@ -632,7 +634,11 @@ function studioDeskDecide(id, decision, button = null, confirmed = false, versio
   }
   if (button) setAdsStudioActionButtonBusy(button, true);
   const pinned = Number(version) || Number(draft.version) || 0;
-  const operation = studioDeskDecideOnce(requestId, decision, note, decision === 'Approved' ? '' : draft.reason, pinned)
+  // The pre-filled send-back text of a legacy daily request ("send it again, the held amount goes back")
+  // is for Send back: an approval leaves it out (the approve sheet never shows it), a note the reviewer
+  // wrote or changed still goes with it.
+  const sent = decision === 'Approved' && draft.prefill && note === Security.plainText(draft.prefill, 1000) ? '' : note;
+  const operation = studioDeskDecideOnce(requestId, decision, sent, decision === 'Approved' ? '' : draft.reason, pinned)
     .catch(error => ({ ok: false, text: studioDeskErrorInfo(error).text }));
   _studioDesk.runs.set(key, operation);
   const cleanup = () => {
@@ -1194,7 +1200,7 @@ function renderStudioDeskMore(route) {
 function studioDeskCleanPulse(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const whole = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
-  return {
+  const clean = {
     waitingReview: whole(raw.waitingReview),
     stopRequests: whole(raw.stopRequests),
     openTickets: whole(raw.openTickets),
@@ -1202,6 +1208,27 @@ function studioDeskCleanPulse(raw) {
     alerts: whole(raw.alerts),
     paymentsWaiting: Number.isSafeInteger(raw.paymentsWaiting) ? whole(raw.paymentsWaiting) : null
   };
+  // The server's length of the desk's Settle list (studio_stop.launch_and_settle_counts), only when it sends one.
+  if (Number.isSafeInteger(raw.toSettle) && raw.toSettle >= 0) clean.toSettle = raw.toSettle;
+  return clean;
+}
+
+// The Settle badge. The desk's own Settle list counts a desk-linked ad as ended only once this desk has
+// read its Meta answer (GET …/results), and only Launch and Settle start those reads: on Requests or
+// Tickets an ad that ended in Meta was missing from the badge. The pulse's toSettle is the server's
+// length of that same list (the same results rows, worked out at most a minute ago), so the badge takes
+// it, never below the list itself; while every Meta answer the list needs was read lately, the list is
+// exact and is the count (a settlement made here shows at once, before the server's next count).
+function studioDeskSettleCount(pulse) {
+  const ended = studioDeskEndedList().length;
+  if (!pulse || !Number.isSafeInteger(pulse.toSettle)) return ended;
+  const now = Date.now();
+  const fresh = item => {
+    const entry = _studioDesk.results.get(String(item.id));
+    return !!entry && entry.state === 'done' && now - entry.at < STUDIO_DESK_RESULTS_TTL_MS;
+  };
+  const allRead = studioDeskApproved().every(item => String(item.settleBasis || '').trim() || !studioDeskWasLinked(item) || fresh(item));
+  return allRead ? ended : Math.max(ended, pulse.toSettle);
 }
 
 function studioDeskStopsNotTicketed(pulse) {
@@ -1264,7 +1291,7 @@ function studioDeskBadgeCounts() {
   return {
     requests: pulse ? pulse.waitingReview : 0,
     launch: studioDeskLaunchQueue().length,
-    settle: studioDeskEndedList().length,
+    settle: studioDeskSettleCount(pulse),
     tickets: pulse ? pulse.openTickets + studioDeskStopsNotTicketed(pulse) : 0,
     health: pulse ? pulse.alerts : 0,
     more: pulse && pulse.paymentsWaiting ? pulse.paymentsWaiting : 0

@@ -43,7 +43,7 @@ function studioDataSlot(kind) {
   const uid = studioMeUserId();
   if (_studioData.forUser !== uid) studioDataReset(uid);
   if (!_studioData.slots[kind]) {
-    _studioData.slots[kind] = { value: null, loadedAt: 0, failedAt: 0, error: null, promise: null, mark: '', again: false };
+    _studioData.slots[kind] = { value: null, loadedAt: 0, failedAt: 0, error: null, promise: null, mark: '', again: false, owed: false };
   }
   return _studioData.slots[kind];
 }
@@ -125,8 +125,10 @@ function studioDataRecheckLater(delayMs) {
 
 // Starts a read of one summary when it is due (see the constants above; maxAgeMs shortens the age a
 // screen accepts); force reads now (a read on its way is followed by one more, so an answer never
-// predates the action that asked). An answer counts from the moment its read started. Returns the
-// read's promise, or null when nothing was started.
+// predates the action that asked). An answer counts from the moment its read started. A read the app
+// cancels (leaving a page) learned nothing: it leaves the summary as due as it was, so the next screen
+// reads it (the rows it had not seen yet; a forced read stays owed, even within the minute). Returns
+// the read's promise, or null when nothing was started.
 function studioDataWant(kind, force = false, maxAgeMs = 0) {
   const path = STUDIO_DATA_READS[kind];
   const uid = studioMeUserId();
@@ -138,7 +140,7 @@ function studioDataWant(kind, force = false, maxAgeMs = 0) {
   }
   const now = Date.now();
   const mark = kind === 'pages' ? '' : studioDataMark(kind);
-  if (!force) {
+  if (!force && !slot.owed) {
     if (slot.failedAt && now - slot.failedAt < STUDIO_DATA_RETRY_MS) return null;
     const ttl = Math.min(kind === 'pages' ? STUDIO_DATA_PAGES_TTL_MS : STUDIO_DATA_TTL_MS, Number(maxAgeMs) > 0 ? Number(maxAgeMs) : Infinity);
     const age = now - slot.loadedAt;
@@ -149,8 +151,11 @@ function studioDataWant(kind, force = false, maxAgeMs = 0) {
     }
   }
   const generation = _studioData.generation;
+  const seen = slot.mark;
+  const owed = !!force || slot.owed;
   slot.mark = mark;
   slot.again = false;
+  slot.owed = false;
   const signal = studioReadSignal();
   const promise = studioApi(path, { method: 'GET' }).then(raw => {
     if (generation !== _studioData.generation) return;
@@ -166,7 +171,11 @@ function studioDataWant(kind, force = false, maxAgeMs = 0) {
     slot.error = null;
   }, error => {
     if (generation !== _studioData.generation) return;
-    if (studioReadCancelled(error, signal)) return;  // leaving a page cancels its reads (a timeout is a failure)
+    if (studioReadCancelled(error, signal)) {  // leaving a page cancels its reads (a timeout is a failure)
+      slot.mark = seen;  // a change it had not seen yet is still a change
+      slot.owed = owed;  // the money action's read still goes, on the next screen's draw
+      return;
+    }
     slot.failedAt = Date.now();
     slot.error = (error && error.studio) || studioErrorInfo(error, 'read');
   }).finally(() => {

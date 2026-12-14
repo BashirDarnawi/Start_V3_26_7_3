@@ -6,6 +6,7 @@
 let _lastRenderedView = null;
 let _lastRenderedUserId = null;
 let _lastFrameTab = '';  // the system section the sidebar marked at the last draw
+let _lastFrameAccess = null;  // the access the frame was drawn for
 let _renderInProgress = false;
 let _savedScrollPosition = { top: 0, left: 0 };
 let _resetScrollOnNextRender = false;
@@ -119,6 +120,8 @@ function render() {
     if (isLoggedIn) {
       // The gate may redirect away from a view the current user cannot open.
       enforceSecretFeaturesGate();
+      // An access change (live sync): staff leave "No access", and the frame is drawn again below.
+      if (state.currentView === 'no-access' && !isCurrentUserAdmin()) state.currentView = getAlbayanManagerLandingViewForUser(state.currentUser);
     }
     const currentView = state.currentView;
     const currentUserId = state.currentUser?.id;
@@ -126,10 +129,11 @@ function render() {
     // A system's sections are lines of the sidebar: when its list or its current section changes (a tab
     // picked inside the page, Back, the bundle arriving, its gate), the frame is drawn again with it.
     const frameTab = currentView === 'clothes-system' && typeof clothesFrameSections === 'function' ? String(clothesFrameSections()) : '';
+    const access = Security.stableJson([state.currentUser?.role, state.currentUser?.permissions, state.currentUser?.subscriptions || []]);
     // Check if we can do a partial update (same view, same user)
     const canPartialUpdate = _lastRenderedView === currentView &&
                              _lastRenderedUserId === currentUserId &&
-                             _lastFrameTab === frameTab &&
+                             _lastFrameTab === frameTab && (_lastFrameAccess ?? access) === access &&
                              isLoggedIn;
 
     // Preflight a same-view update before any layout lock or DOM work: identical HTML (the usual
@@ -270,6 +274,7 @@ function render() {
 
       _lastRenderedView = currentView;
       _lastFrameTab = frameTab;
+      _lastFrameAccess = access;
       _lastRenderedUserId = currentUserId;
     }
 
@@ -1226,7 +1231,10 @@ function getWorkspaceViewTitle(view = state.currentView) {
   const custom = {
     more: state.language === 'ar' ? 'المزيد' : 'More',
     collect: state.language === 'ar' ? 'تحصيل دين' : 'Collect a debt',
-    reminders: state.language === 'ar' ? 'التذكيرات' : 'Reminders'
+    reminders: state.language === 'ar' ? 'التذكيرات' : 'Reminders',
+    today: state.language === 'ar' ? 'ملخص اليوم' : 'Daily summary',
+    alerts: state.language === 'ar' ? 'التنبيهات' : 'Alerts',
+    statement: state.language === 'ar' ? 'كشف حساب' : 'Statement'
   }[view] || platformViewName(view);
   if (custom) return custom;
   const key = keyByView[view];
@@ -1460,7 +1468,7 @@ function renderSidebar() {
   const group = (label, lines) => lines ? `<section class="workspace-nav-group"><h2>${label}</h2>${lines}</section>` : '';
   const manager =
     group(isAr ? 'مساحة العمل' : 'Workspace', line('analytics', 'layout-dashboard', t('analytics')) + line('customers', 'smile', t('customers')) + line('receipts', 'receipt', t('receipts')) + line('pages', 'file-text', t('pages')) + line('ads', 'megaphone', t('ads'))) +
-    group(isAr ? 'العمليات' : 'Operations', line('delivery-dashboard', 'layout-dashboard', t('dashboard'), isDeliveryRole(user.role)) + line('deliveries', 'truck', t('deliveries')) + line('reconciliation', 'clipboard-check', t('jobReconciliation')) + line('collect', 'hand-coins', isAr ? 'تحصيل دين' : 'Collect a debt', collect) + line('reminders', 'bell-ring', isAr ? 'التذكيرات' : 'Reminders', collect && can('customers', 'viewContacts'))) +
+    group(isAr ? 'العمليات' : 'Operations', line('delivery-dashboard', 'layout-dashboard', t('dashboard'), isDeliveryRole(user.role)) + line('today', 'calendar-check', isAr ? 'ملخص اليوم' : 'Daily summary') + line('deliveries', 'truck', t('deliveries')) + line('reconciliation', 'clipboard-check', t('jobReconciliation')) + line('collect', 'hand-coins', isAr ? 'تحصيل دين' : 'Collect a debt', collect) + line('reminders', 'bell-ring', isAr ? 'التذكيرات' : 'Reminders', collect && can('customers', 'viewContacts')) + line('alerts', 'bell', isAr ? 'التنبيهات' : 'Alerts')) +
     group(isAr ? 'الإدارة' : 'Administration', line('users', 'users', t('users')) + line('audit', 'file-clock', t('auditLogs')) + line('settings', 'settings', t('settings')));
   // [first screen, icon, name]; an area is listed only for an account that may open it.
   const areas = [
@@ -1547,6 +1555,10 @@ function renderView() {
     case 'more': return renderMoreView();
     case 'collect': return renderCollectView();
     case 'reminders': return renderRemindersView();
+    case 'today': case 'alerts': case 'statement':
+      if (typeof renderTrackingView === 'function') return renderTrackingView(state.currentView);
+      ensureAdminToolsLoaded();
+      return renderAdminToolsLoadingState();
     case 'plans': return renderPlansView();
     case 'charge-wallet': return renderChargeWalletView();
     case 'analytics': return renderAnalyticsView();
@@ -1776,7 +1788,7 @@ function renderAnalyticsView() {
   // usage and outgoing transfers, and the transfer-in receipt carries the
   // moved money on the target side — summing remaining keeps transfers
   // availability-neutral (source −X, target +X).
-  const allPaidInclTransfers = receipts.filter(r => (r.status || '').toLowerCase() === 'paid');
+  const allPaidInclTransfers = receipts.filter(r => getReceiptPaymentState(r) === 'paid');
   let totalUsedFromReceipts = 0;
   const _usageIndex = buildReceiptUsageAdIndex(state.ads);  // one ads pass instead of one per paid receipt
   const availableReceiptBalance = Math.max(allPaidInclTransfers.reduce((sum, r) => {
@@ -2402,11 +2414,11 @@ function renderCustomersGrid(customers, statsIndex, duplicateCustomerIds, totalC
                            6411 balance while 6411.10 was actually owed. -->
                       <div class="text-center p-1.5 bg-slate-50 dark:bg-slate-800/50 rounded-lg">
                         <div class="text-[10px] text-slate-400">${isAr ? 'المصروف' : 'Spent'}</div>
-                        <div class="customer-money-cell font-bold text-slate-700 dark:text-slate-300">${fmt2(stats.totalSpentLYD)}</div>
+                        <div class="customer-money-cell font-bold text-slate-700 dark:text-slate-300">${fmt2(Math.round(stats.totalSpentLYD * 100) / 100)}</div>
                       </div>
                       <div class="text-center p-1.5 bg-emerald-50 dark:bg-emerald-900/20 rounded-lg">
                         <div class="text-[10px] text-emerald-600">${isAr ? 'المدفوع' : 'Paid'}</div>
-                        <div class="customer-money-cell font-bold text-emerald-600">${fmt2(stats.totalPaidLYD)}</div>
+                        <div class="customer-money-cell font-bold text-emerald-600">${fmt2(Math.round(stats.totalPaidLYD * 100) / 100)}</div>
                       </div>
                       <div class="text-center p-1.5 ${stats.balanceLYD >= 0 ? 'bg-blue-50 dark:bg-blue-900/20' : 'bg-rose-50 dark:bg-rose-900/20'} rounded-lg">
                         <div class="text-[10px] ${stats.balanceLYD >= 0 ? 'text-blue-600' : 'text-rose-600'}">${isAr ? 'الرصيد' : 'Balance'}</div>
@@ -2708,7 +2720,7 @@ function renderReceiptsView() {
       const tempNo = foldSearchText(receipt.tempReceiptNo || '');
       const phoneNumber = canSearchReceiptContacts ? foldSearchText(receipt.phoneNumber || '') : '';
       const numTerm = receiptSearchTerm.replace(/^#/, '') || receiptSearchTerm;          // cards show "#1234"
-      const digitsTerm = receiptSearchTerm.replace(/\D/g, '').replace(/^0+/, '');
+      const digitsTerm = _phoneLikeSearchDigits(receiptSearchTerm).replace(/^0+/, '');
       const phoneKeyHit = canSearchReceiptContacts && digitsTerm.length >= 4 && String(normalizeCustomerPhoneKey(receipt.phoneNumber || '') || '').includes(digitsTerm);
       if (!customerName.includes(receiptSearchTerm) && !finalNo.includes(numTerm) && !tempNo.includes(numTerm) && !phoneNumber.includes(receiptSearchTerm) && !phoneKeyHit) {
         return false;
@@ -2718,10 +2730,12 @@ function renderReceiptsView() {
   });
   // Each quick filter's count is the length of the list it opens (applyReceiptQuickFilter).
   const receiptTabCounts = [filteredReceipts.length, 0, 0, 0];
+  // A Canceled, Lost or Destroyed receipt that never held money has nothing to collect.
+  const toCollect = r => _receiptCollectedFraction(r) < 1 && (r.isPaid === true || !['canceled', 'lost'].includes(getReceiptPaymentState(r)));
   filteredReceipts.forEach(receipt => {
     if (getReceiptPaymentState(receipt) === 'not_paid') receiptTabCounts[1]++;
     if (getReceiptDebtType(receipt) !== 'none') receiptTabCounts[2]++;
-    if (_receiptCollectedFraction(receipt) < 1) receiptTabCounts[3]++;
+    if (toCollect(receipt)) receiptTabCounts[3]++;
   });
   filteredReceipts = filteredReceipts.filter(receipt => {
     // Status filter
@@ -2770,7 +2784,7 @@ function renderReceiptsView() {
     // Collected filter
     if (state.receiptCollectedFilter !== 'all') {
       // Partly collected = not collected yet.
-      if ((_receiptCollectedFraction(receipt) >= 1) !== (state.receiptCollectedFilter === 'collected')) return false;
+      if (state.receiptCollectedFilter === 'collected' ? _receiptCollectedFraction(receipt) < 1 : !toCollect(receipt)) return false;
     }
     
     return true;
@@ -3008,9 +3022,10 @@ function renderReceiptsView() {
           const displayedUsedUSD = hasCustomerDebt
             ? (Math.max(Number(usage.usedUSD || 0) - companyRowsUSD, 0) || debtFallbackUSD)
             : Number(usage.usedUSD || 0);
+          // A Canceled/Lost receipt or a released delivery funds no ad: no credit is left on it.
           const displayedRemainingUSD = hasCustomerDebt
             ? Math.max(Number(collectionTarget.amountUSD || 0) - displayedUsedUSD, 0)
-            : Number(usage.remainingUSD || 0);
+            : (receiptDebtType !== 'none' || getReceiptPaymentState(receipt) === 'paid' ? Number(usage.remainingUSD || 0) : 0);
           const remainingLYD = displayedRemainingUSD * fxRate;
 
           // Live user name → deleted-user tombstone → the record's own
@@ -3774,7 +3789,7 @@ function renderAdsView() {
                 const customer = customersById.get(ad.customerId);
                 // Gate Edit/Delete to match editAd/deleteAd (canActOnRecord on
                 // ad.creatorId) so view-only roles don't see dead buttons.
-                const canEditThisAd = canActOnRecord('ads', 'edit', ad.creatorId);
+                const canEditThisAd = canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId);
                 const canDeleteThisAd = canActOnRecord('ads', 'delete', ad.creatorId);
                 const adPhotoCount = getAdPhotoCount(ad);
                 const paymentState = getAdPaymentState(ad);
@@ -4125,7 +4140,7 @@ function renderDeliveriesView(logOnly) {
       const rawPhone = d.phoneNumber || customer?.phones?.[0] || '';
       const phoneText = (rawPhone && typeof rawPhone === 'object') ? String(rawPhone.number || rawPhone.phone || rawPhone.phoneNumber || rawPhone.value || '') : String(rawPhone);
       const phone = foldSearchText(phoneText);
-      const digitsTerm = term.replace(/\D/g, '').replace(/^0+/, '');
+      const digitsTerm = _phoneLikeSearchDigits(term).replace(/^0+/, '');  // 'D1891' is no phone
       const phoneKeyHit = digitsTerm.length >= 4 && String(normalizeCustomerPhoneKey(phoneText) || '').includes(digitsTerm);
       // A delivered job is found by its paper number too, not only the temporary D-number ('#4521' as well).
       const numberHit = [d.tempReceiptNo, d.finalReceiptNo, d.serialNumber].some(n => n && foldSearchText(n).includes(numTerm));
@@ -4223,7 +4238,7 @@ function renderDeliveriesView(logOnly) {
             : `<label class="ops-status-editor"><span class="sr-only">${isAr ? 'الحالة' : 'Status'}</span><select onchange="updateDeliveryStatus('${safeId}', this.value)" class="ops-select">${statusChoices.map(s => `<option value="${esc(s)}" ${ad.deliveryStatus === s ? 'selected' : ''}>${trStatus(s)}</option>`).join('')}</select></label>`}
           <button type="button" onclick="showDeliveryDetails('${safeId}')" class="ops-button ops-button--quiet"><i data-lucide="arrow-up-right" class="w-4 h-4"></i><span>${isAr ? 'التفاصيل' : 'Details'}</span></button>
           ${canShareDeliveryReceiptToWhatsApp(ad) ? `<button type="button" data-receipt-id="${safeId}" onclick="showDeliveryWhatsAppPrompt(this.dataset.receiptId, this)" class="ops-button ops-button--whatsapp" title="${isAr ? 'مشاركة على واتساب' : 'Share to WhatsApp'}" aria-label="${isAr ? 'مشاركة معلومات التوصيل على WhatsApp' : 'Share delivery information to WhatsApp'}"><i data-lucide="message-circle" class="w-4 h-4"></i><span>WhatsApp</span></button>` : ''}
-          ${active ? `<button type="button" onclick="openDeliveryCancelModal('${safeId}')" class="ops-button ops-button--quiet ops-button--danger"><i data-lucide="x-circle" class="w-4 h-4"></i><span>${t('cancel')}</span></button>` : ''}
+          ${active && (statusChoices.includes('Canceled') || canDoDeliveryAction('assign', ad.id)) ? `<button type="button" onclick="openDeliveryCancelModal('${safeId}')" class="ops-button ops-button--quiet ops-button--danger"><i data-lucide="x-circle" class="w-4 h-4"></i><span>${t('cancel')}</span></button>` : ''}
           ${canAssign && String(ad.deliveryStatus || '') !== 'Delivered' && statusChoices.includes('Office') ? `<button type="button" onclick="removeDeliveryMission('${safeId}')" class="ops-button ops-button--icon ops-button--danger" title="${isAr ? 'حذف المهمة' : 'Delete Mission'}" aria-label="${isAr ? 'حذف المهمة' : 'Delete Mission'}"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
         </footer>
       </article>`;
@@ -4438,17 +4453,19 @@ async function checkStuckDeliveries() {
   const hoursInput = await appPrompt(isAr ? 'البحث عن توصيلات عالقة لأكثر من كم ساعة؟ (الافتراضي: 72 = 3 أيام)' : 'Find deliveries stuck for more than how many hours? (default: 72 = 3 days)', '72');
   if (!hoursInput) return;
 
-  const hours = parseInt(normalizeDigitsAscii(String(hoursInput || '')), 10);
+  let hours = parseInt(normalizeDigitsAscii(String(hoursInput || '')), 10);
   if (isNaN(hours) || hours < 1) {
     showNotification(isAr ? 'خطأ في التحقق' : 'Validation Error', isAr ? 'الحد الأدنى ساعة واحدة' : 'Minimum 1 hour required', 'error');
     return;
   }
-  
+  const identity = getServerSessionIdentity();
   try {
     // apiJson sends the session cookie and handles timeouts/errors. Local mode checks this device's receipts.
     const result = isServerModeEnabled()
       ? await apiJson('/api/deliveries/check-stuck', { method: 'POST', body: { hours_threshold: hours } }, { timeoutMs: 30000 })
       : _localStuckDeliveries(hours);
+    if (!state.currentUser || serverSessionIdentityChanged(identity)) return;  // an answer after sign-out
+    hours = Number(result.hours_threshold) || hours;  // the check caps them at 720
 
     if (result.stuck_count === 0) {
       showNotification(isAr ? 'كل شيء جيد!' : 'All Good!', isAr ? `لا توجد توصيلات عالقة لأكثر من ${hours} ساعة` : `No deliveries stuck for more than ${hours} hours`, 'success');
@@ -5145,6 +5162,8 @@ function openDeliveryCancelModal(itemId) {
   } else if (!roleLower) {
     showNotification(isAr ? 'رفض الوصول' : 'Access Denied', isAr ? 'يرجى تسجيل الدخول' : 'Please login', 'error');
     return;
+  } else if (!can('deliveries', 'assign') && !canActOnRecord(receipt ? 'receipts' : 'ads', 'edit', item.createdBy || item.creatorId)) {
+    return denyDeliveryAction();  // as updateDeliveryStatus
   }
 
   if (String(item.deliveryStatus || '') === 'Delivered') {
@@ -5501,8 +5520,8 @@ function renderReconciliationView() {
                       label: isAr ? 'انتهى' : 'Ended'
                     };
               const informedBy = state.users.find(u => String(u.id) === String(ad.remainingCustomerInformedBy || ''));
-              const reconCustomer = Security.escapeHtml(customer?.name || (isAr ? 'العميل' : 'the customer'));
-              const reconWords = reconciliationWords(remainingUSD, customer?.name || (isAr ? 'العميل' : 'the customer'), hasSavedSpend);
+              const reconCustomer = Security.escapeHtml(customer?.name || ad.customerName || (isAr ? 'العميل' : 'the customer'));
+              const reconWords = reconciliationWords(remainingUSD, customer?.name || ad.customerName || (isAr ? 'العميل' : 'the customer'), hasSavedSpend);
               const informedDetails = informed
                 ? [
                     informedBy?.name || '',
@@ -5514,7 +5533,7 @@ function renderReconciliationView() {
                   <span class="ops-record-icon" aria-hidden="true"><i data-lucide="megaphone" class="w-5 h-5"></i></span>
                   <div class="ops-record-identity">
                     <p class="ops-eyebrow">${isAr ? 'إعلان' : 'Ad'} <bdi>#${Security.escapeHtml(String(ad.displayNumber || adNumbers.get(id) || id))}</bdi></p>
-                    <h2>${Security.escapeHtml(customer?.name || (isAr ? 'عميل غير معروف' : 'Unknown customer'))}</h2>
+                    <h2>${Security.escapeHtml(customer?.name || ad.customerName || (isAr ? 'عميل غير معروف' : 'Unknown customer'))}</h2>
                     <p>${Security.escapeHtml(page?.name || (isAr ? 'بدون صفحة' : 'No page'))}</p>
                     ${ad.metaAdName ? `<p class="ops-ad-name">${Security.escapeHtml(String(ad.metaAdName))}</p>` : ''}
                   </div>

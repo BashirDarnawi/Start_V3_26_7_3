@@ -358,7 +358,7 @@ def test_dollar_rows_convert_back_at_the_rate_the_completion_form_priced_them_at
     # units (420 LYD). Each part converts at the rate it was priced at: $30 + 420 / (700 / 72.18).
     split = _truth(old, 835.71, target, payments=[row("Cash (USD)", 30, 13.857), row("Libyana", 600, 0.7)])
     assert split["amountUSD"] == 73.31  # before: 60.31 (all at 13.857); the r1 patch: 86.17 (all at the ratio)
-    assert split["payments"][0]["rate2"] == 13.857  # the dollar row still backs its own $30
+    assert (split["payments"][0]["rate"], split["payments"][0]["rate2"]) == (9.698, 9.698)  # still backs its own $30, in the debt's own LYD (r5x #3)
     backed = main._receipt_payments_credit_minor(split["payments"])
     assert backed is not None and abs(backed - 7331) <= 1, split["payments"]
     # The method switch rounds the seeded Rate 1 to the cent (13.86): only that cent rounding remains.

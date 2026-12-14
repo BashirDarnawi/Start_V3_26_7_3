@@ -397,6 +397,20 @@ async function _mergeOnePageIntoMeta(keepPageId, losePageId, closedPeriods) {
     moved += 1;
   }
 
+  // The ads were read once, before the first move, and every move waited on the server. An ad saved
+  // on the old page in that time (another person's form still offered it) would be left on a deleted
+  // page: missing from the Meta page's list and counts, and out of reach of any later merge. Look
+  // again right before the delete, and keep the page while it still holds an ad.
+  const savedMeanwhile = getAdsForPage(plan.losePage.id).length;
+  if (savedMeanwhile) {
+    return {
+      ok: false, moved, total: plan.ads.length, name, keepName,
+      reason: isAr
+        ? `«${name}»: تم نقل ${moved} إعلان، لكن حُفظ ${savedMeanwhile} إعلان آخر على الصفحة القديمة أثناء الدمج، فلم تُحذف الصفحة القديمة. أعد الدمج لإكمال النقل.`
+        : `"${name}": ${moved} ad${moved === 1 ? '' : 's'} moved, but ${savedMeanwhile} more ad${savedMeanwhile === 1 ? ' was' : 's were'} saved on the old page during the merge, so the old page was kept. Run the merge again to finish.`
+    };
+  }
+
   const removed = await deleteRecord(state.pages, plan.losePage.id);
   if (!removed) {
     return {
@@ -996,6 +1010,26 @@ function _liveMergeAd(adId) {
   return (state.ads || []).find(item => item && String(item.id) === String(adId || '')) || null;
 }
 
+// A Meta link write whose answer never came back (the connection dropped, or the wait ran out) may
+// still have been applied. Both link endpoints replay a repeated operation id instead of applying it
+// twice, so `send` (which reuses one id) goes out once more and its answer says what happened. A
+// refusal (an HTTP status) is final and never repeated. When the second try fails too, the error is
+// marked mergeOutcomeUnknown: the first write may have gone through, and the caller must allow for it.
+async function _sendMergeMetaWrite(send) {
+  try {
+    return await send();
+  } catch (error) {
+    if (!_isConnectionFailure(error)) throw error;
+  }
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  try {
+    return await send();
+  } catch (error) {
+    if (error && typeof error === 'object') error.mergeOutcomeUnknown = true;
+    throw error;
+  }
+}
+
 async function runAdMerge(keepAdId, draftAdId) {
   const isAr = state.language === 'ar';
   if (!isMergeToolsAdmin()) {
@@ -1020,6 +1054,8 @@ async function runAdMerge(keepAdId, draftAdId) {
   const draftId = String(plan.draftAd.id);
   const keepId = String(plan.keepAd.id);
   let released = false;
+  // A write's answer was lost on both tries: which ad holds the Meta link is not known.
+  let outcomeUnknown = false;
   try {
     // 0. While Meta has asked Albayan to wait, the unlink below still succeeds but neither the new
     //    link nor the restore can be made: the Meta ad ended up linked to neither copy and the pair
@@ -1045,37 +1081,80 @@ async function runAdMerge(keepAdId, draftAdId) {
     // 1. Release the link. Meta allows one Albayan ad per Meta ad and the check
     //    ignores deleted rows, so the draft has to let go before the real ad can
     //    take over.
-    const draftBefore = _liveMergeAd(draftId);
+    //    The Meta check above waited on the network, and live sync can bring another person's save in
+    //    that time (a customer or a receipt on the draft). Check the pair again here, in the same step
+    //    that reads the version the server verifies: the unlink then acts on exactly the row that
+    //    passed the check, or the server refuses it as changed.
+    const current = getAdMergePlan(keepId, draftId);
+    if (current.blocked || current.metaAdId !== metaAdId) {
+      showNotification(
+        isAr ? 'تعذّر الدمج' : 'Cannot merge',
+        current.blocked || (isAr ? 'تغيّر الإعلان أثناء الدمج. حدّث البيانات ثم أعد المحاولة.' : 'The ad changed during the merge. Refresh and try again.'),
+        'warning'
+      );
+      return;
+    }
+    const draftBefore = current.draftAd;
     // Without a known version the server cannot detect that someone else edited
     // the ad first, so refuse rather than overwrite blindly.
     if (!Number.isFinite(Number(draftBefore?._lastModified))) {
       throw new Error(isAr ? 'حدّث البيانات ثم أعد المحاولة.' : 'Refresh the data and try again.');
     }
-    const unlinked = await apiUnlinkMetaAd(
-      draftId,
-      Number(draftBefore._lastModified),
-      Security.generateSecureId('merge_unlink')
-    );
+    const unlinkVersion = Number(draftBefore._lastModified);
+    const unlinkOperation = Security.generateSecureId('merge_unlink');
+    let unlinked;
+    try {
+      unlinked = await _sendMergeMetaWrite(() => apiUnlinkMetaAd(draftId, unlinkVersion, unlinkOperation));
+    } catch (error) {
+      // No answer either time: the draft may already have let go, so it is put back below.
+      if (error?.mergeOutcomeUnknown) {
+        released = true;
+        outcomeUnknown = true;
+      }
+      throw error;
+    }
     applyValidatedServerEntityBatch([{ collection: 'ads', entity: unlinked.ad }], 'adMergeUnlink');
     released = true;
 
     // 2. Give the link to the ad that actually holds the money. This also pulls
     //    the Meta photo, budget, spend and schedule onto it.
+    //    The unlink waited on the network too. The kept ad must still be a live, hand-made ad with no
+    //    Meta link of its own, checked in the same step that reads its version, or the link would
+    //    replace a link another admin has just made.
     const keepBefore = _liveMergeAd(keepId);
+    if (!keepBefore || keepBefore._deleted || String(keepBefore.metaAdId || '').trim() || isImportedMetaAd(keepBefore)) {
+      throw new Error(isAr ? 'تغيّر الإعلان أثناء الدمج. حدّث البيانات ثم أعد المحاولة.' : 'The ad changed during the merge. Refresh and try again.');
+    }
     if (!Number.isFinite(Number(keepBefore?._lastModified))) {
       throw new Error(isAr ? 'حدّث البيانات ثم أعد المحاولة.' : 'Refresh the data and try again.');
     }
-    const linked = await apiLinkMetaAd(
-      keepId,
-      metaAdId,
-      Number(keepBefore._lastModified),
-      Security.generateSecureId('merge_link')
-    );
+    const linkVersion = Number(keepBefore._lastModified);
+    const linkOperation = Security.generateSecureId('merge_link');
+    let linked;
+    try {
+      linked = await _sendMergeMetaWrite(() => apiLinkMetaAd(keepId, metaAdId, linkVersion, linkOperation));
+    } catch (error) {
+      if (error?.mergeOutcomeUnknown) outcomeUnknown = true;
+      throw error;
+    }
     applyValidatedServerEntityBatch([{ collection: 'ads', entity: linked.ad }], 'adMergeLink');
     released = false;
 
     // 3. Only now is the empty draft redundant. A draft carries no money, so
-    //    removing it returns nothing and unwinds nothing.
+    //    removing it returns nothing and unwinds nothing. The link waited on Meta, so look at the
+    //    draft again: a customer, an amount or a receipt saved on it meanwhile makes it a real ad,
+    //    and it is kept for a person to review.
+    const draftAfter = _liveMergeAd(draftId);
+    if (draftAfter && !draftAfter._deleted && metaDraftCarriesMoney(draftAfter)) {
+      showNotification(
+        isAr ? 'تم الربط' : 'Linked',
+        isAr
+          ? 'انتقل ربط Meta بنجاح، لكن أُضيف إلى النسخة المستوردة عميل أو مبلغ أو وصل أثناء الدمج، فلم تُحذف. راجعها قبل حذفها.'
+          : 'The Meta link moved successfully, but the imported copy was given a customer, an amount or a receipt during the merge, so it was kept. Review it before deleting it.',
+        'warning'
+      );
+      return;
+    }
     const removed = await deleteRecord(state.ads, draftId);
     if (!removed) {
       showNotification(
@@ -1093,22 +1172,25 @@ async function runAdMerge(keepAdId, draftAdId) {
   } catch (error) {
     // The draft gave up its link and the real ad never took it. Put it back so
     // the pair is exactly as it was and the merge can simply be retried.
+    // When an answer was lost the draft may still hold its link: putting it back then only refreshes it.
     if (released) {
       try {
         const draftNow = _liveMergeAd(draftId);
-        const restored = await apiLinkMetaAd(
-          draftId,
-          metaAdId,
-          Number(draftNow?._lastModified),
-          Security.generateSecureId('merge_restore')
-        );
+        const restoreVersion = Number(draftNow?._lastModified);
+        const restoreOperation = Security.generateSecureId('merge_restore');
+        const restored = await _sendMergeMetaWrite(() => apiLinkMetaAd(draftId, metaAdId, restoreVersion, restoreOperation));
         applyValidatedServerEntityBatch([{ collection: 'ads', entity: restored.ad }], 'adMergeRestore');
-      } catch (_) {
+      } catch (restoreError) {
+        // After a lost answer the link may already sit on either ad: "link it back" alone could be wrong.
         showNotification(
           isAr ? 'يحتاج انتباهك' : 'Needs your attention',
-          isAr
-            ? `لم يكتمل الدمج وبقيت النسخة المستوردة بدون ربط. اربطها يدوياً بإعلان Meta رقم ${metaAdId}.`
-            : `The merge did not finish and the imported copy is left unlinked. Link it back to Meta ad ${metaAdId} by hand.`,
+          outcomeUnknown || restoreError?.mergeOutcomeUnknown
+            ? (isAr
+              ? `انقطع الاتصال أثناء الدمج، فلا يُعرف بأي إعلان يرتبط إعلان Meta رقم ${metaAdId} الآن. حدّث البيانات وتحقق: إذا ظهر على الإعلان الباقي فقد تم الدمج وبقي حذف النسخة الفارغة فقط، وإذا لم يظهر على أي إعلان فاربط النسخة المستوردة به يدوياً.`
+              : `The connection dropped during the merge, so it is not known which ad Meta ad ${metaAdId} is linked to now. Refresh and check: if the kept ad shows it, the merge is done and only the empty copy is left to delete; if no ad shows it, link the imported copy back to it by hand.`)
+            : (isAr
+              ? `لم يكتمل الدمج وبقيت النسخة المستوردة بدون ربط. اربطها يدوياً بإعلان Meta رقم ${metaAdId}.`
+              : `The merge did not finish and the imported copy is left unlinked. Link it back to Meta ad ${metaAdId} by hand.`),
           'error'
         );
       }

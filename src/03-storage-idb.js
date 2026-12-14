@@ -300,8 +300,9 @@ function idbAtomicWrite(puts, deleteKeys) {
   if (!db) return Promise.resolve(false);
   return new Promise((resolve, reject) => {
     const task = () => new Promise((innerResolve, innerReject) => {
+      let tx;
       try {
-        const tx = db.transaction([DATA_STORE_NAME], 'readwrite');
+        tx = db.transaction([DATA_STORE_NAME], 'readwrite');
         const store = tx.objectStore(DATA_STORE_NAME);
         tx.oncomplete = () => innerResolve(true);
         tx.onerror = (e) => innerReject(tx.error || e?.target?.error);
@@ -309,6 +310,8 @@ function idbAtomicWrite(puts, deleteKeys) {
         for (const v of (puts || [])) store.put(v);
         for (const k of (deleteKeys || [])) store.delete(k);
       } catch (e) {
+        // A put() that throws does not abort: roll back the puts queued before it.
+        try { tx?.abort(); } catch (_) {}
         innerReject(e);
       }
     });

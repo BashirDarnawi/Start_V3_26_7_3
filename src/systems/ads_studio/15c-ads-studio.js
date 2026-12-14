@@ -19,6 +19,12 @@ let _adsStudioEditingBaseline = 0;
 let _adsStudioDraft = null;
 let _adsStudioSearch = '';
 let _adsStudioPhotoToken = 0;
+// The token of the photo pick still compressing (0 = none): it belongs to the open draft while it equals
+// _adsStudioPhotoToken. "Save & submit" waits for it (saveAndSubmitAdsStudioDraftOnce).
+let _adsStudioPhotoBusyToken = 0;
+// Each opening of the builder tab (setAdsStudioTab, an address restore): a slow Duplicate tapped before it never
+// replaces the draft the customer went back to, also once they closed it again (duplicateAdsStudioCampaign).
+let _adsStudioBuilderOpens = 0;
 let _adsStudioConfirmationChecked = false;
 let _adsStudioSavePromise = null;
 let _adsStudioSaveAndSubmitPromise = null;
@@ -221,6 +227,7 @@ function adsStudioTabsForUser() {
 function setAdsStudioTab(tabId) {
   if (!adsStudioTabsForUser().some(tab => tab.id === tabId)) return;
   if (tabId === 'builder' && !_adsStudioDraft) beginAdsStudioCampaign();
+  if (tabId === 'builder') _adsStudioBuilderOpens++;
   _adsStudioActiveTab = tabId;
   try { updateUrlParams({ tab: tabId }, true); } catch (_) {}
   render();
@@ -232,6 +239,7 @@ function restoreAdsStudioTabFromUrl() {
     if (tab && adsStudioTabsForUser().some(item => item.id === tab)) {
       _adsStudioActiveTab = tab;
       if (tab === 'builder' && !_adsStudioDraft) beginAdsStudioCampaign();
+      if (tab === 'builder') _adsStudioBuilderOpens++;
     }
   } catch (_) {}
 }
@@ -321,7 +329,7 @@ function getVisibleAdsStudioCampaigns() {
   let records = getVisibleRecords(state.adCampaignRequests || []);
   if (!isCurrentUserAdmin() && !currentUserHasPermission('adCampaignRequests', 'view')) {
     const uid = String(state.currentUser?.id || '');
-    records = records.filter(item => String(item?.createdBy || '') === uid);
+    records = records.filter(item => uid && String(item?.createdBy || '') === uid);  // a session without an id owns nothing
   }
   // A review-only employee must not browse a customer's unfinished copy or
   // targeting. Only workflow-visible states belong in the staff portal.
@@ -1466,7 +1474,8 @@ async function adsStudioReloadCampaign(id) {
 
 // One key per (amount, method) until the request is created: a retry after
 // a lost reply replays the same request instead of piling up duplicates on
-// the admin's pending list.
+// the admin's pending list. `listed`: the list under the form has shown the
+// request this key made.
 let _adsStudioChargeIdem = { fingerprint: '', key: '' };
 function adsStudioOpenChargeForm(amountMinor = 0) {
   // The v2 customer layout draws its screens from the address, never from the classic tab: the paywall's
@@ -2131,6 +2140,11 @@ async function duplicateAdsStudioCampaign(id, button = null, extend = false) {
   if (!adsStudioCanCreate()) return;
   let campaign = findVisibleAdsStudioCampaign(id);
   if (!campaign) return;
+  // As startAdsStudioCampaign: the tap is counted now, so whatever the customer starts while the photos load
+  // (New request, Edit, another copy, a sign-out, or Continue back to the open draft) wins over this copy.
+  const copyToken = ++_adsStudioPhotoToken;
+  const copyUserId = String(state.currentUser?.id || '');
+  const copyOpens = _adsStudioBuilderOpens;
   setAdsStudioActionButtonBusy(button, true);
   try {
     try {
@@ -2139,6 +2153,8 @@ async function duplicateAdsStudioCampaign(id, button = null, extend = false) {
       showNotification(adsStudioText('Could not load creative', 'تعذر تحميل الصور'), adsStudioText('Check the connection and try again.', 'تحقق من الاتصال وحاول مرة أخرى.'), 'error');
       return;
     }
+    if (copyToken !== _adsStudioPhotoToken || copyUserId !== String(state.currentUser?.id || '')
+      || copyOpens !== _adsStudioBuilderOpens) return;
     if (campaign._mediaOmitted === true && getEntityPhotoCountHint('adCampaignRequests', campaign) > 0 && !isEntityMediaHydrated('adCampaignRequests', campaign)) {
       showNotification(adsStudioText('Could not load creative', 'تعذر تحميل الصور'), adsStudioText('Check the connection and try again.', 'تحقق من الاتصال وحاول مرة أخرى.'), 'error');
       return;
@@ -2147,7 +2163,6 @@ async function duplicateAdsStudioCampaign(id, button = null, extend = false) {
     // The copy keeps the source's number of days (its durationDays, or its dates for an older request).
     const sourceDays = adsStudioCampaignDays(src);
     const durationDays = sourceDays >= 1 && sourceDays <= 366 ? sourceDays : 7;
-    _adsStudioPhotoToken++;
     _adsStudioEditingId = _adsStudioNewDraftId = '';
     _adsStudioEditingBaseline = 0;
     _adsStudioWizardStep = 1;
@@ -2935,6 +2950,7 @@ async function uploadAdsStudioCreativeFiles(fileList) {
     showNotification(adsStudioText('Selection too large', 'الصور المحددة كبيرة جداً'), adsStudioText('Select up to 40 MB of original images at one time.', 'اختر صوراً أصلية بحجم إجمالي لا يتجاوز 40 ميجابايت في المرة الواحدة.'), 'warning');
     return;
   }
+  _adsStudioPhotoBusyToken = token;
   try {
     const compressed = [];
     for (const file of selected) {
@@ -2949,7 +2965,10 @@ async function uploadAdsStudioCreativeFiles(fileList) {
       state.currentView !== 'ads-studio' ||
       _adsStudioActiveTab !== 'builder'
     ) return;
-    const next = existing.concat(compressed.filter(Boolean));
+    // Added to the photos the draft holds NOW, not to those it held at the pick: a photo removed meanwhile
+    // stays removed, so removing one no longer has to cancel these (removeAdsStudioCreative).
+    const kept = Array.isArray(draftRef.creativeImages) ? draftRef.creativeImages : [];
+    const next = kept.concat(compressed.filter(Boolean)).slice(0, 3);
     const totalBytes = next.reduce((sum, src) => sum + adsStudioDataUrlDecodedBytes(src), 0);
     if (totalBytes > ADS_STUDIO_MAX_TOTAL_CREATIVE_BYTES) {
       showNotification(adsStudioText('Images too large', 'الصور كبيرة جداً'), adsStudioText('Combined images must be 5 MB or less after compression.', 'يجب ألا يتجاوز الحجم الإجمالي للصور 5 ميجابايت بعد الضغط.'), 'error');
@@ -2959,6 +2978,8 @@ async function uploadAdsStudioCreativeFiles(fileList) {
     refreshAdsStudioCreativePreview();
   } catch (_) {
     showNotification(adsStudioText('Upload failed', 'تعذر رفع الصورة'), adsStudioText('Please choose another image.', 'يرجى اختيار صورة أخرى.'), 'error');
+  } finally {
+    if (_adsStudioPhotoBusyToken === token) _adsStudioPhotoBusyToken = 0;
   }
 }
 
@@ -3006,10 +3027,11 @@ function adsStudioIsValidBoostRef(value) {
   return ['facebook.com', 'fb.watch', 'instagram.com'].some(h => host === h || host.endsWith('.' + h));
 }
 
+// No photo token bump: a photo still compressing joins the photos left when it ends (uploadAdsStudioCreativeFiles
+// reads them then), so the one removed never comes back and the new one is not lost.
 function removeAdsStudioCreative(index) {
   if (!_adsStudioDraft) return;
   _adsStudioDraft.creativeImages = (Array.isArray(_adsStudioDraft.creativeImages) ? _adsStudioDraft.creativeImages : []).filter((_, i) => i !== Number(index));
-  _adsStudioPhotoToken++;
   refreshAdsStudioCreativePreview();
 }
 
@@ -3511,6 +3533,7 @@ function sanitizedAdsStudioDraft() {
     callToAction: text(d.callToAction, 80),
     destination,
     locations: list(d.locations, ...ADS_STUDIO_LIST_LIMITS.locations),
+    locationKeys: [],  // this wizard edits places as text: a v2 chip kept from before would no longer match them
     ageMin: Math.max(18, Math.min(65, Math.trunc(Number(d.ageMin) || 18))),
     ageMax: Math.max(18, Math.min(65, Math.trunc(Number(d.ageMax) || 65))),
     genders: list(d.genders, 3),
@@ -3602,18 +3625,22 @@ async function saveAdsStudioDraftOnce(closeAfter = true, stabilityAttempt = 0) {
   if (!sameSaveContext) return null;
   _adsStudioEditingId = id;
   _adsStudioNewDraftId = '';
-  if (current) {
+  if (current && _adsStudioDraft) {
     const liveDraft = _adsStudioDraft;
-    _adsStudioDraft = {
+    const merged = {
       ...current,
       ...liveDraft,
       creativeImages: Array.isArray(liveDraft?.creativeImages) ? liveDraft.creativeImages.slice(0, 3) : payload.creativeImages
     };
+    // Folded into the open draft, never swapped for a new object: a photo still compressing for this draft
+    // lands in it (uploadAdsStudioCreativeFiles drops a photo whose draft object changed, as a New request,
+    // an Edit or a sign-out do). The draft stays one object per request, as the v2 builder (15l) relies on.
+    for (const key of Object.keys(merged)) if (key !== '__proto__') liveDraft[key] = merged[key];
     // The echo is the lean copy: _mediaOmitted/_photoCount describe the photos IT left out. The builder
     // holds its photos itself, so the markers never come along; kept, they let a draft whose last photo
     // was removed pass the photo check (adsStudioValidateStep) on the old count.
-    delete _adsStudioDraft._mediaOmitted;
-    delete _adsStudioDraft._photoCount;
+    delete liveDraft._mediaOmitted;
+    delete liveDraft._photoCount;
   }
   // A customer can continue typing while a slow mobile upload is in flight.
   // Save the newest revision before closing or submitting; after three rapid
@@ -3761,6 +3788,12 @@ function saveAndSubmitAdsStudioDraft(button = null) {
 }
 
 async function saveAndSubmitAdsStudioDraftOnce() {
+  // A photo the customer added that is still compressing would be left out of the request: the send closes
+  // the builder and the late photo has no draft to join (the optional photo of a boosted post, or a 2nd/3rd).
+  if (_adsStudioPhotoBusyToken && _adsStudioPhotoBusyToken === _adsStudioPhotoToken) {
+    showNotification(adsStudioText('Photos still loading', 'الصور قيد التحميل'), adsStudioText('Wait a few seconds until your photos are ready, then send again.', 'انتظر بضع ثوانٍ حتى تصبح صورك جاهزة، ثم أرسل مرة أخرى.'), 'warning');
+    return;
+  }
   const errors = adsStudioValidateStep(4);
   if (errors.length) { showNotification(adsStudioText('Campaign incomplete', 'الحملة غير مكتملة'), errors[0], 'error'); return; }
   const confirmation = document.getElementById('ads-studio-confirm-accurate');
@@ -4064,6 +4097,10 @@ async function refreshAdsStudioWallet() {
     // Never show one account's wallet rows to another after a user switch.
     if (forUser === String(state.currentUser?.id || '')) {
       _adsStudioWalletMine = Array.isArray(mine?.requests) ? mine.requests : [];
+      // A lost create reply's request is now a card under the form, with how to pay it: its replay is never
+      // "created" again (adsStudioCreateWalletCharge). The mark lives on the key: a Refresh that fails keeps it.
+      const kept = _adsStudioChargeIdem.key;
+      if (kept && _adsStudioWalletMine.some(row => row?.data?.idempotencyKey === kept)) _adsStudioChargeIdem.listed = true;
       _adsStudioWalletPendingAll = pendingAll;
       _adsStudioWalletForUser = forUser;
       _adsStudioWalletLoadFailed = false;
@@ -4122,7 +4159,13 @@ async function adsStudioCreateWalletCharge() {
   }
   _adsStudioChargeBusy = true;
   try {
-    let created = await apiWalletPaymentRequestCreate(amountMinor, method, adsStudioChargeIdemKey(amountMinor, `${method}|${currency}`), currency);
+    const key = adsStudioChargeIdemKey(amountMinor, `${method}|${currency}`);
+    // Read before the send: a list that arrives while it is on its way was not seen before this press.
+    const listed = _adsStudioChargeIdem.listed === true;
+    let created = await apiWalletPaymentRequestCreate(amountMinor, method, key, currency);
+    // A replay of a request the list already showed waiting, maybe paid: never "created" again. The key is
+    // spent below, as after any answer, so the next request is a new one.
+    const alreadyWaiting = listed && created?.data?.status === 'pending';
     if (['canceled', 'confirmed'].includes(created?.data?.status)) {
       // The kept key replayed the request of a lost reply, since cancelled or confirmed: never "created"
       // again. The key is spent; a new key makes the new request (once: it finds no older request).
@@ -4131,7 +4174,15 @@ async function adsStudioCreateWalletCharge() {
     }
     _adsStudioChargeIdem = { fingerprint: '', key: '' };
     adsStudioChargeDraft().amount = '';  // a later redraw never offers the same amount again
-    showNotification(adsStudioText('Charge request created', 'تم إنشاء طلب الشحن'), adsStudioPayInstruction(created?.data || {}), 'success');
+    if (alreadyWaiting) {
+      const ref = String(created.data.reference || '');
+      showNotification(adsStudioText('Request already waiting', 'الطلب قيد الانتظار بالفعل'), adsStudioText(
+        `${ref} is already in My charge requests: pay it only once. To add more money, create a new request.`,
+        `الطلب ${ref} موجود بالفعل في «طلبات الشحن الخاصة بي»: ادفعه مرة واحدة فقط. لإضافة رصيد آخر أنشئ طلباً جديداً.`
+      ), 'warning');
+    } else {
+      showNotification(adsStudioText('Charge request created', 'تم إنشاء طلب الشحن'), adsStudioPayInstruction(created?.data || {}), 'success');
+    }
   } catch (e) {
     showNotification(adsStudioText('Could not create the charge', 'تعذر إنشاء طلب الشحن'), adsStudioWalletRefusal(e), 'error');
   } finally {

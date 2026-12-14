@@ -20,9 +20,10 @@
 //   - Add money (?tab=wallet&id=add-money; Back returns to the wallet): purpose first (my ads in
 //     dollars, or my plan in dinars), amount ($10/$25/$50/$100 or typed, Arabic digits too),
 //     method, a confirm screen, then the PAY- code and how to pay. One idempotency key per
-//     (user, currency, amount, method) until the server answers with the request (kept across
-//     reopening Add money), so a retry after a lost answer replays the same request instead of
-//     adding a second one (a replay that finds it cancelled or confirmed makes a new one). Other
+//     (user, currency, amount, method) until the server answers with the request or the wallet
+//     shows it waiting (kept across reopening Add money), so a retry after a lost answer replays the
+//     same request instead of adding a second one (a replay that finds it cancelled or confirmed
+//     makes a new one; a request the wallet already showed, maybe paid, is never "created" again). Other
 //     screens open it with studioWalletOpenAdd(purpose, amountMinor): the request builder's "Add
 //     money" (15l) asks for the missing dollars.
 // Account (?tab=account) — name (read only), language, theme, the optional WhatsApp number with
@@ -48,6 +49,8 @@ const STUDIO_WALLET_METHOD_RE = /^[a-z0-9_]{2,40}$/;
 // (server/wallet_payments.py) in the reader's words. Anything else goes through the studio map.
 const STUDIO_WALLET_REFUSALS = Object.freeze([
   ['Too many unpaid charge requests', 'You already have 5 payment requests waiting. Pay or cancel one of them first.', 'لديك 5 طلبات دفع تنتظر. ادفع أحدها أو ألغِه أولاً.'],
+  // The daily cap (HTTP 429, wallet_payments.MAX_PAYMENT_REQUESTS_PER_DAY) lasts up to a day, never "a minute".
+  ['Too many charge requests today', 'You made too many payment requests today. Try again tomorrow, or ask the Albayan team.', 'أنشأت طلبات دفع كثيرة اليوم. أعد المحاولة غداً، أو اسأل فريق البيان.'],
   ['Minimum wallet charge is', 'The smallest amount you can add is 1.00.', 'أقل مبلغ يمكنك إضافته هو 1.00.'],
   ['Unknown payment method', 'This payment method is no longer offered. Choose another one.', 'طريقة الدفع هذه لم تعد متاحة. اختر طريقة أخرى.'],
   ['The wallet is charged in USD or LYD', 'Money can be added in dollars or dinars only.', 'يمكن إضافة المال بالدولار أو الدينار فقط.'],
@@ -67,7 +70,7 @@ const _studioWallet = {
   requestsAt: 0, listLoading: null, listAgain: false,
   methods: null, rate: 0, methodsFailed: false, methodsLoading: null,
   add: null,                               // the Add money flow (studioWalletNewFlow)
-  idem: { fingerprint: '', key: '' },      // the create's idempotency key, until the server answers with the request
+  idem: { fingerprint: '', key: '' },      // the create's idempotency key, until the server answers with the request or the wallet shows it
   busy: new Set(),                         // single-flight: 'create', 'cancel:<id>', 'receipt:<id>'
   plansAsked: false,
   whereOpen: false                         // "Where is every dollar?" stays open across redraws
@@ -145,9 +148,12 @@ function studioWalletLydEstimate(amountMinor, rate) {
 }
 
 function studioWalletErrorText(error, kind = 'action') {
-  const detail = error && error.payload && typeof error.payload.detail === 'string' ? error.payload.detail : '';
   const status = Number(error && error.status) || 0;
-  if (detail && status >= 400 && status < 500 && status !== 429) {
+  // apiJson keeps a 429's detail only as its message (no payload): the daily cap is told apart by its
+  // words; the per-minute limit ("Too many wallet payment requests") keeps the studio's "wait a minute".
+  const detail = error && error.payload && typeof error.payload.detail === 'string' ? error.payload.detail
+    : (status === 429 && error && typeof error.message === 'string' ? error.message : '');
+  if (detail && status >= 400 && status < 500) {
     const hit = STUDIO_WALLET_REFUSALS.find(([start]) => detail.startsWith(start));
     if (hit) return adsStudioText(hit[1], hit[2]);
   }
@@ -229,7 +235,8 @@ function studioWalletRequestRow(entity) {
     createdAt: studioWalletText(data.createdAt, 40),
     confirmedAt: studioWalletText(data.confirmedAt, 40),
     canceledAt: studioWalletText(data.canceledAt, 40),
-    hasReceipt: Number(data._photoCount || 0) > 0 || !!data.receiptPhotoAt || !!data.receiptPhoto
+    hasReceipt: Number(data._photoCount || 0) > 0 || !!data.receiptPhotoAt || !!data.receiptPhoto,
+    idempotencyKey: typeof data.idempotencyKey === 'string' ? data.idempotencyKey : ''  // never drawn: renderStudioWalletPending spends a kept key it shows
   };
 }
 
@@ -254,8 +261,9 @@ function studioWalletMethodName(id) {
 }
 
 // The payment methods and today's dollar rate: read once. After a failure only a person asks
-// again (Try again, Refresh), so a screen that redraws never loops on a failing read. An answer
-// without a rate blocks dollars the same way: a person's retry asks again (the methods stay shown).
+// again (Try again, Refresh), so a screen that redraws never loops on a failing read; the screens
+// that miss them say so with Try again (Add money's method step, the wallet's waiting payments). An
+// answer without a rate blocks dollars the same way: a person's retry asks again (the methods stay shown).
 function studioWalletLoadMethods(retry = false) {
   if (_studioWallet.methods && (_studioWallet.rate > 0 || retry !== true)) return Promise.resolve(_studioWallet.methods);
   if (_studioWallet.methodsLoading) return _studioWallet.methodsLoading;
@@ -572,6 +580,11 @@ function renderStudioWalletPayCard(item, methodName, how, actions, noBuy) {
 function renderStudioWalletPending(summary) {
   const rows = studioWalletPendingRows(summary);
   if (!rows.length) return '';
+  // The request a lost Add money answer left behind is shown waiting here (its list row has the kept key),
+  // so it may get paid: the key is spent and the next Add money makes a new request, never "created" again.
+  // A list read alone spends nothing: a customer still on the confirm screen retries into the same request.
+  const kept = _studioWallet.idem.key;
+  if (kept && rows.some(item => item.request && item.request.idempotencyKey === kept)) _studioWallet.idem = { fingerprint: '', key: '' };
   const noBuy = adsStudioBuyingHidden();  // the iPhone app (15c): the request and Cancel, never how to pay it
   const card = item => {
     const request = item.request;
@@ -580,11 +593,23 @@ function renderStudioWalletPending(summary) {
     return renderStudioWalletPayCard(item, request && request.method ? studioWalletMethodName(request.method) : '',
       renderStudioWalletInstruction(request, item.reference), `${noBuy ? '' : renderStudioWalletReceipt(request)}${cancel}`, noBuy);
   };
+  // A failed methods read is not asked again by a redraw: a waiting payment whose method it left unknown
+  // misses its method's instructions and the receipt button, so the section says so, with Try again.
+  const methodsLost = !noBuy && _studioWallet.methodsFailed
+    && rows.some(item => item.request && item.request.method && !studioWalletMethod(item.request.method));
   return `
             <section class="studio-v2-wallet-section" data-testid="studio-wallet-pending" aria-labelledby="studio-wallet-pending-title">
               <h2 id="studio-wallet-pending-title" class="studio-v2-wallet-h2">${studioEsc(adsStudioText('Payment requests', 'طلبات الدفع'))}</h2>
+              ${methodsLost ? renderStudioWalletMethodsProblem(adsStudioText(
+    'The payment methods could not be read, so the steps to pay and the receipt button may be missing below.',
+    'تعذّرت قراءة طرق الدفع، لذلك قد تنقص أدناه خطوات الدفع وزر إرفاق الإيصال.'), 'studio-wallet-methods-problem') : ''}
               ${rows.map(card).join('')}
             </section>`;
+}
+
+// The methods read failed: the reason and Try again (a person's retry, studioWalletRetryMethods).
+function renderStudioWalletMethodsProblem(text, testid = '') {
+  return `<div class="studio-v2-wallet-banner is-bad" role="alert"${testid ? ` data-testid="${testid}"` : ''}>${studioWalletIcon('circle-alert')}<div class="studio-v2-wallet-banner-body"><p class="studio-v2-wallet-banner-text">${studioEsc(text)}</p><button type="button" class="studio-v2-action" data-testid="studio-wallet-methods-retry" onclick="studioWalletRetryMethods()">${studioWalletIcon('refresh-cw')}<span>${studioEsc(adsStudioText('Try again', 'أعد المحاولة'))}</span></button></div></div>`;
 }
 
 function renderStudioWalletReserved(reserved) {
@@ -947,9 +972,10 @@ async function studioWalletCreate() {
     return;
   }
   if (currency === 'USD' && !(_studioWallet.rate > 0)) return;  // the confirm screen explains why
-  // One key per (user, currency, amount, method) until the server answers with the request: a retry
-  // after a lost answer, even from a reopened Add money, replays the same request on the server
-  // instead of making a second one (the classic charge screen keeps its key the same way, 12c).
+  // One key per (user, currency, amount, method) until the server answers with the request or the
+  // wallet shows it waiting (renderStudioWalletPending): a retry after a lost answer, even from a reopened
+  // Add money, replays the same request on the server instead of making a second one (the classic charge
+  // screen keeps its key the same way, 12c).
   const fingerprint = `${uid}|${currency}|${parsed.minor}|${method.id}`;
   if (_studioWallet.idem.fingerprint !== fingerprint || !_studioWallet.idem.key) {
     _studioWallet.idem = { fingerprint, key: Security.generateSecureId('studiopay') };
@@ -1111,7 +1137,7 @@ function renderStudioWalletMethodStep(flow) {
   } else if (_studioWallet.methodsLoading || !_studioWallet.methodsFailed) {
     list = `<p class="studio-v2-wallet-loading" role="status">${studioEsc(adsStudioText('Reading the payment methods…', 'جارٍ قراءة طرق الدفع…'))}</p>`;
   } else {
-    list = `<div class="studio-v2-wallet-banner is-bad" role="alert">${studioWalletIcon('circle-alert')}<div class="studio-v2-wallet-banner-body"><p class="studio-v2-wallet-banner-text">${studioEsc(adsStudioText('The payment methods could not be read.', 'تعذّرت قراءة طرق الدفع.'))}</p><button type="button" class="studio-v2-action" data-testid="studio-wallet-methods-retry" onclick="studioWalletRetryMethods()">${studioWalletIcon('refresh-cw')}<span>${studioEsc(adsStudioText('Try again', 'أعد المحاولة'))}</span></button></div></div>`;
+    list = renderStudioWalletMethodsProblem(adsStudioText('The payment methods could not be read.', 'تعذّرت قراءة طرق الدفع.'));
   }
   return `
             <h2 class="studio-v2-wallet-h2">${studioEsc(adsStudioText('How will you pay?', 'كيف ستدفع؟'))}</h2>

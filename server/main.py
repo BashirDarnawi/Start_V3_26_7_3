@@ -87,6 +87,7 @@ from .systems.ads_studio.ad_campaign_actions import (
 )
 from .systems.ads_studio.ad_campaign_fields import prepare_ad_campaign_fields, validate_ad_campaign_image_source
 from .delivery_ops import create_delivery_ops_router
+from .office_alerts import create_office_alerts_router
 from .audit_routes import create_audit_router
 from .receipt_references import (
     build_receipt_reference_index as _build_receipt_reference_index,
@@ -132,10 +133,12 @@ from .settlement_truth import (
 )
 from .unpaid_receipt_payment_plan import (
     canonicalize_unpaid_in_shop_payment_plan as _canonicalize_unpaid_in_shop_payment_plan,
+    covered_closed_receipt_reopened as _covered_closed_receipt_reopened,
     enforce_explicit_paid_to_debt_conversion as _enforce_explicit_paid_to_debt_conversion,
     normalize_receipt_paid_pair as _financial_normalize_receipt_paid_pair,
     run_legacy_unpaid_receipt_payment_plan_backfill as _run_unpaid_payment_plan_backfill,
 )
+from .r5x_kept_debt_rows import kept_rows as _financial_kept_rows, price_sent_rows as _financial_price_sent_rows, rows_echo_budget as _financial_rows_echo_budget
 from .auth_limits import (
     _app_exchange_rate_check,
     _app_handoff_rate_check,
@@ -4070,7 +4073,7 @@ def bootstrap(user: dict[str, Any] = Depends(current_user)):
 # shadow entities (e.g. a junk type="users" row that never reaches the real auth
 # users table). Real accounts, deliveries, audit logs and settings each have
 # their own dedicated, properly-gated endpoints.
-_NON_STORE_COLLECTIONS = frozenset({"users", "deliveries", "settings", "analytics", "auditLogs", "metaHealthState"}) | (
+_NON_STORE_COLLECTIONS = frozenset({"users", "deliveries", "settings", "analytics", "auditLogs", "metaHealthState", "officeAlerts", "officeAlertState"}) | (
     SOCIAL_STUDIO_COLLECTIONS  # router-only: /api/social-studio validates ownership + Meta ids
 )
 
@@ -7341,6 +7344,18 @@ def _financial_validate_shop_due_receipt(
         raise HTTPException(status_code=409, detail="Insufficient In Shop receipt balance")
 
 
+def _financial_shop_coverage_link(ad: dict[str, Any]) -> str:
+    """The receipt a Not Paid In Shop ad stays linked to after the company covered its due rows there, else "".
+
+    Coverage moves the due rows into companyFundingAllocations and keeps receiptId, so a stop below the
+    company share can tie the returned cents back to that receipt (restore_released_due_baselines). An edit
+    refused the ad's paid rows over it, and an edit or a relink of another row cleared the link (409 later)."""
+    if _financial_ad_payment_status(ad) != "not_paid" or str(ad.get("collectionMethod") or "") != "in_shop":
+        return ""
+    link = _financial_shop_debt_link(ad)
+    return link if _financial_ad_company_usage(ad, link) > 0 else ""
+
+
 def _financial_derive_ad(
     actor: dict[str, Any],
     requested: dict[str, Any],
@@ -7645,7 +7660,8 @@ def _financial_derive_ad(
         and _financial_ad_payment_status(existing) == "not_paid"
         and str(existing.get("collectionMethod") or "") == "in_shop"
         and not _financial_allocations(existing.get("dueAllocations"), "stored dueAllocations")
-        and not _financial_shop_debt_link(existing)  # "" too for a receiptId an older edit stamped with its own paid row
+        and (not _financial_shop_debt_link(existing)  # "" too for a receiptId an older edit stamped with its own paid row
+             or _financial_shop_coverage_link(existing))  # or the receipt whose due rows the company covered in full
     ):
         # Canceling/loss of the linked unpaid receipt releases its due row but
         # deliberately keeps the original ad debt.  A later ordinary edit must
@@ -7666,9 +7682,14 @@ def _financial_derive_ad(
             ad_rows=ad_rows,
             current_ad_id=current_ad_id,
         )
-        amount_minor = _financial_minor(
-            existing.get("amountUSD"), "existing In Shop ad amount"
-        )
+        amount_minor = _financial_minor(existing.get("amountUSD"), "existing In Shop ad amount")
+        if "collectionPayments" in clean:  # a manual ad lands here too: its Financial Details set the budget, as at creation
+            payments, rows_minor = _financial_price_sent_rows(clean.get("collectionPayments"), existing, _financial_collection_payments)
+            if rows_minor and not _financial_rows_echo_budget(payments, rows_minor, amount_minor, existing, _financial_collection_payments):
+                amount_minor = rows_minor  # rows that only echo the budget (the form's round-trip row) keep it to the cent
+            payments = payments if rows_minor else []
+        else:  # an edit that leaves the rows out keeps them, and the budget (a legacy row the pricing refuses goes, as before)
+            payments = _financial_kept_rows(existing, _financial_collection_payments)
         paid_minor = sum(
             _financial_minor(row["amountUSD"], "shop receipt allocation")
             for row in paid_allocations
@@ -7678,10 +7699,11 @@ def _financial_derive_ad(
                 status_code=400,
                 detail="In Shop paid funding cannot exceed the ad amount",
             )
-        linked_id = ""
+        # Its company rows still sit on the covered receipt: keep that link unless this request clears it (to delete that
+        # receipt) or moves the ad to another customer (a low stop then put the returned cents on the old customer's receipt).
+        linked_id = _financial_shop_coverage_link(existing) if all(str(base.get(key) or "") == str(existing.get(key) or "") for key in ("receiptId", "customerId")) else ""
         base["deliveryPersonId"] = ""
         base["deliveryStatus"] = "Office"
-        payments = []
     else:
         if any(
             _financial_allocations(value, name)
@@ -8128,6 +8150,8 @@ def _financial_apply_relink(
         result["hasMergedPaidFunds"] = False
         result["linkedDeliveryReceiptId"] = ""
         result["receiptId"] = linked_id if linked_id else (paid_ids[0] if paid_ids and payment_status == "paid" else "")  # as _financial_derive_ad
+        if not result["receiptId"] and payment_status == "not_paid":  # company rows are never relinked: keep their receipt's link
+            result["receiptId"] = _financial_shop_coverage_link(existing)
     result["isPaid"] = payment_status == "paid"
     result["paymentStatus"] = payment_status
 
@@ -9593,13 +9617,8 @@ def _financial_patch_receipt_atomic(
             if str(clean.get("status") or "") == "Destroyed":
                 raise HTTPException(status_code=400, detail="A receipt cannot become destroyed; record the torn paper as a new destroyed receipt")
             _financial_normalize_receipt_paid_pair(old, clean)  # first: {isPaid: true} alone becomes status Paid, and the reopen guard below must see that
-            if str(old.get("status") or "") in {"Canceled", "Lost"} and str(clean.get("status") or "") in {"Not Paid", "Paid"}:
-                try:
-                    _covered_before = float(old.get("companyCoveredUSD") or 0)
-                except (TypeError, ValueError):
-                    _covered_before = 0.0
-                if _covered_before > 0:  # its ad rows were released on cancel; reopening would let the company pay the same debt twice
-                    raise HTTPException(status_code=409, detail="A canceled receipt the company already covered cannot be reopened; record a new receipt")
+            if str(clean.get("status") or "") in {"Not Paid", "Paid"} and _covered_closed_receipt_reopened(old, clean.get("status")):
+                raise HTTPException(status_code=409, detail="A canceled receipt the company already covered cannot be reopened; record a new receipt")
             if keep_collected_money:  # the generic PATCH only: completion, settle and unsettle own this money
                 _keep_delivered_collected_money(old, clean)
             if convert_funding_to_debt:
@@ -9693,6 +9712,8 @@ def _financial_patch_receipt_atomic(
             _apply_coverage_settlement_truth(old, merged, due_total=_financial_due_total, delivery_truth_allowed=_truth_allowed,
                                              old_rows_minor=_receipt_payments_credit_minor(old.get("payments")),
                                              new_rows_minor=_receipt_payments_credit_minor(merged.get("payments")))
+            if _covered_closed_receipt_reopened(old, merged.get("status")):  # the completion truth set the status itself
+                raise HTTPException(status_code=409, detail="A canceled receipt the company already covered cannot be reopened; record a new receipt")
             canceled_due_source = (
                 (
                     str(merged.get("deliveryStatus") or "") == "Canceled"
@@ -10009,6 +10030,7 @@ def settle_receipt_and_linked_ads(
 ):
     """Turn receipt debt into paid ad funding as one idempotent commit."""
     require_same_origin(request)
+    _refuse_oversized_record(body.data)  # as create, PATCH and /api/ads/mutate: the receipt form saves every Paid receipt here
     # Delivery users must complete a temporary receipt through the generic
     # PATCH route.  That path verifies assignment, transition order, final
     # receipt number, proof photo and collected amounts before it computes any
@@ -10117,6 +10139,7 @@ def unsettle_receipt_and_linked_ads(
     commit — the exact reverse of the settle cascade. Each linked ad's paid
     rows for THIS receipt move into its due pool, conserved to the cent."""
     require_same_origin(request)
+    _refuse_oversized_record(body.data)  # same size limit as /settle and every other record writer
     # Mirrors the settle endpoint's rule: a delivery-role grant must never
     # reclassify money. Drivers only complete deliveries through the verified
     # PATCH workflow.
@@ -14101,6 +14124,9 @@ app.include_router(
         ctx={"user_has_permission": user_has_permission},
     )
 )
+app.include_router(create_office_alerts_router(  # /api/office-alerts: what needs a person (server/office_alerts.py)
+    current_user_dependency=current_user, require_same_origin=require_same_origin,
+    ctx={"user_has_permission": lambda *a, **k: user_has_permission(*a, **k), "audit": lambda *a, **k: audit(*a, **k)}))
 # Must be registered before the SPA catch-all, or index.html would answer the
 # verification requests and both platforms would reject the association.
 app.include_router(create_app_links_router())
@@ -14139,7 +14165,7 @@ FRONTEND_ROUTES = {
     "/charge-wallet",
     "/more",
     "/collect",
-    "/reminders",
+    "/reminders", "/today", "/alerts", "/statement",
     "/account",
 }
 

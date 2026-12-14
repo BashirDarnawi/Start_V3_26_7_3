@@ -26,7 +26,7 @@ AUTO_SERIAL_GROUPS: dict[str, tuple[str, ...]] = {
 }
 _GROUP_OF = {method: prefix for prefix, methods in AUTO_SERIAL_GROUPS.items() for method in methods}
 _NUMBER_FIELDS = ("serialNumber", "finalReceiptNo", "tempReceiptNo")
-SCAN_FIELDS = ("paymentMethod", "payments", "status")  # read with the number fields, never the photos
+SCAN_FIELDS = ("paymentMethod", "payments", "status", "deliveryStatus")  # read with the number fields, never the photos
 
 
 def payment_methods(data: Any) -> list[str]:
@@ -53,8 +53,11 @@ def reissuable_prefix(data: Any, serial: str) -> str:
 
 def _legacy_s_digits(row: dict[str, Any]) -> bool:
     """getNextAutoSerialNumber's legacy branch: bare digits on a live receipt paid by an S method and no
-    manual one (the S group used plain numbers before the prefix existed)."""
+    manual one (the S group used plain numbers before the prefix existed). A delivery receipt's number
+    is the driver's paper number (a D# receipt, or one already Delivered), never an S-series number."""
     if str(row.get("f_status") or "") == "Destroyed":
+        return False
+    if str(row.get("f_tempreceiptno") or "").strip() or str(row.get("f_deliverystatus") or "") == "Delivered":
         return False
     methods = payment_methods({"paymentMethod": row.get("f_paymentmethod"), "payments": row.get("f_payments")})
     groups = {_GROUP_OF.get(method) for method in methods}

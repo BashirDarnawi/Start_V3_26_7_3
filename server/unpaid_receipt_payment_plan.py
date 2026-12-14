@@ -34,6 +34,11 @@ _TRANSFER_AMOUNT_FIELDS = {
     "transferredAmount", "transferredUSD", "outgoingTransferTotalUSD",
     "amountTransferred", "transferAmountUSD",
 }
+# Every receipt status, keyed by its lowercase form. main.py folds and refuses
+# "Destroyed" before normalize_receipt_paid_pair runs, so no edit reaches it here.
+_RECEIPT_STATUSES = {
+    status.lower(): status for status in ("Paid", "Not Paid", "Canceled", "Lost", "Destroyed")
+}
 
 
 def _decimal(value: Any) -> Decimal | None:
@@ -145,14 +150,43 @@ def _legacy_plan_evidence(receipt: dict[str, Any]) -> tuple[bool, str]:
     return True, "exact legacy planned LYD bank-transfer row"
 
 
+def _fold_requested_status(old: dict[str, Any], updates: dict[str, Any]) -> None:
+    """Make an edit's status one the guards can read, before any of them runs.
+
+    The covered-receipt reopen guard (main.py) tests the requested status for
+    exactly "Paid" / "Not Paid". A blank, null or wrong-case status used to get
+    past it and still store a receipt every paid-reader counts, and an invented
+    one moved a receipt out of Canceled so the next plain reopen met no guard.
+    A blank status names no state (missing is unknown, not a new state), so it
+    is treated as absent. The stored value sent back unchanged is kept, so an
+    old row with a historical status still saves.
+    """
+    if "status" not in updates:
+        return
+    raw = updates["status"]
+    text = "" if raw is None else str(raw).strip()
+    if not text:
+        del updates["status"]
+        return
+    if raw == old.get("status"):
+        return
+    canonical = _RECEIPT_STATUSES.get(text.lower())
+    if canonical is None:
+        raise HTTPException(
+            status_code=400, detail="Receipt status must be Paid, Not Paid, Canceled or Lost"
+        )
+    updates["status"] = canonical
+
+
 def normalize_receipt_paid_pair(old: dict[str, Any], updates: dict[str, Any]) -> None:
     """Keep receipt status/isPaid canonical for generic and dedicated paths."""
-    explicit_status = "status" in updates
     explicit_paid = "isPaid" in updates
-    requested_status = str(updates.get("status") or "") if explicit_status else ""
     requested_paid = updates.get("isPaid") if explicit_paid else None
     if explicit_paid and not isinstance(requested_paid, bool):
         raise HTTPException(status_code=400, detail="Receipt isPaid must be true or false")
+    _fold_requested_status(old, updates)
+    explicit_status = "status" in updates
+    requested_status = str(updates.get("status") or "") if explicit_status else ""
     if explicit_status and explicit_paid:
         contradictory = (
             (requested_status == "Paid" and requested_paid is not True)
@@ -177,6 +211,21 @@ def normalize_receipt_paid_pair(old: dict[str, Any], updates: dict[str, Any]) ->
                 if old_status in {"Not Paid", "Canceled", "Lost", "Destroyed"}
                 else "Not Paid"
             )
+
+
+def covered_closed_receipt_reopened(old: dict[str, Any], new_status: Any) -> bool:
+    """True when a Canceled or Lost receipt the company already covered would come back to life.
+
+    Its ad rows were released when it was closed, so reopening it would let the company pay the same
+    debt twice. The receipt write checks this twice: on the requested status, and again after the
+    delivery completion truth, which writes the status itself (a completion body carries none).
+    """
+    if str(old.get("status") or "") not in {"Canceled", "Lost"} or str(new_status or "") in {"Canceled", "Lost"}:
+        return False
+    try:
+        return float(old.get("companyCoveredUSD") or 0) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def enforce_explicit_paid_to_debt_conversion(

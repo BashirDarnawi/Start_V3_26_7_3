@@ -558,7 +558,7 @@ def test_staff_pulse_counts_by_audience(people):
     assert "paymentsWaiting" not in base_reviewer and isinstance(base_admin["paymentsWaiting"], int)
     assert set(base_admin) == {"waitingReview", "stopRequests", "openTickets", "stopTicketsOpen", "paymentsWaiting",
                                "toLaunch", "toSettle", "alerts", "updatedAt"}
-    assert set(base_reviewer) == {"waitingReview", "stopRequests", "openTickets", "stopTicketsOpen", "alerts", "updatedAt"}
+    assert set(base_reviewer) == {"waitingReview", "stopRequests", "openTickets", "stopTicketsOpen", "toSettle", "alerts", "updatedAt"}
 
     _services_on()
     _campaign(owner["id"], "waiting1", status="Submitted")
@@ -642,7 +642,7 @@ def test_staff_pulse_counts_the_desk_launch_and_settle_lists_for_admins(people, 
     assert after["toLaunch"] - base["toLaunch"] == 3  # fresh, lapsed, oddbasis: Approved, live, no Meta campaign id at all
     assert after["toSettle"] - base["toSettle"] == 4  # lapsed, ended, byhand, asked: Approved, not settled, stage 10
     as_reviewer = _pulse(reviewer).json()
-    assert "toLaunch" not in as_reviewer and "toSettle" not in as_reviewer  # the dashboard is the admin's
+    assert "toLaunch" not in as_reviewer and as_reviewer["toSettle"] == after["toSettle"]  # the desk's Settle badge
     assert all(type(value) is int for key, value in after.items() if key != "updatedAt")  # counts only
     assert not any(campaign_id in json.dumps(after) for campaign_id in ads.values())
 
@@ -679,7 +679,7 @@ def test_staff_pulse_reuses_the_launch_and_settle_counts_for_a_minute(people, mo
     _campaign(owner["id"], "newlaunch", endDate="2026-09-20")  # to launch and, past its end, to settle
     clock[0] += studio_stop.LAUNCH_SETTLE_CACHE_SECONDS - 1
     assert pulse() == first and len(reads) == 1  # every open admin screen asks every few seconds: one read a minute
-    with db_conn() as conn:  # a reviewer's pulse never works these out
+    with db_conn() as conn:  # a reviewer's pulse reuses the same cached count
         studio_stop.staff_pulse(conn, people["reviewer"]["id"], admin=False, now=THURSDAY_OPEN)
     assert len(reads) == 1
     clock[0] += 2

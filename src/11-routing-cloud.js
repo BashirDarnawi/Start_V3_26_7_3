@@ -29,7 +29,11 @@ const VIEW_TO_PATH = {
   'charge-wallet': '/charge-wallet',
   'more': '/more',
   'collect': '/collect',
-  'reminders': '/reminders'
+  'reminders': '/reminders',
+  // Tracking screens (lazy, admin-tools.js: src/12e..12h)
+  'today': '/today',
+  'alerts': '/alerts',
+  'statement': '/statement'
 };
 
 // Reverse map: path to view
@@ -138,7 +142,8 @@ function restoreViewStateFromUrl(view) {
     const receiptFilter = params.receipt && Security.isValidRecordId(params.receipt)
       ? String(params.receipt)
       : '';
-    if (customerFilter || receiptFilter) {
+    // A Back that only closes a dialog keeps the filters of the link on show.
+    if ((customerFilter || receiptFilter) && (customerFilter !== state.receiptCustomerFilter || receiptFilter !== state.receiptRecordFilter)) {
       state.receiptSearch = '';
       state.receiptStatusFilter = 'all';
       state.receiptPaymentFilter = 'all';
@@ -154,7 +159,7 @@ function restoreViewStateFromUrl(view) {
     const receiptFilter = params.receipt && Security.isValidRecordId(params.receipt)
       ? String(params.receipt)
       : '';
-    if (receiptFilter) {
+    if (receiptFilter && receiptFilter !== state.adReceiptFilter) {
       state.adSearch = '';
       state.adFilters = { status: 'all', payment: 'all', page: 'all' };
     }
@@ -219,7 +224,7 @@ function clearUrlParams(keys) {
 
 // Update browser URL without reload. Carries the view's sub-state (Clothes
 // tab, service id) so the address always reproduces the screen you are on.
-function updateUrlForView(view, replace = false) {
+function updateUrlForView(view, replace = false, sentinel = false) {
   // The studio shell lives at ONE address: never rewrite to manager paths.
   const path = IS_STUDIO_SHELL
     ? (window.location.pathname || '/studio')
@@ -241,6 +246,8 @@ function updateUrlForView(view, replace = false) {
   const entry = { view };
   try { if (view === 'ads-studio' && window.history.state && window.history.state.studioV2) entry.studioV2 = window.history.state.studioV2; } catch (_) {}
   if (samePlace) {
+    // A drawer/palette pick of this same screen consumes its sentinel (replaced, it made Back a dead press).
+    if (sentinel && _overlaySentinelDepth > 0) { _overlaySentinelDepth--; consumeOverlayHistoryEntry(); return; }
     try { window.history.replaceState(entry, '', newUrl); } catch (_) {}
     return;
   }
@@ -415,7 +422,9 @@ function restoreModalFromUrl() {
       // own reset (a hand-kept copy here missed the Ads Studio customer preset,
       // the mixed-receipt target, the carried-receipt mode and the Clothes drafts).
       resetClosedModalState(false);
-      document.querySelectorAll('#app-modal').forEach(el => el.remove());
+      // A question (answered Cancel), the duplicate warning and the ad edit history above the form go with it.
+      closeAppAsk();
+      document.querySelectorAll('#app-modal, #duplicate-receipt-warning, #edit-history-modal').forEach(el => el.remove());
     }
   }
 }
@@ -500,7 +509,7 @@ function navigateToInternal(view, pushHistory = true) {
       // and Back from the new view returns to the pre-overlay screen in one
       // press. See the overlay history model in 01b-mobile-runtime.js.
       const consumesOverlaySentinel = !!(window.history.state && window.history.state.overlaySentinel);
-      updateUrlForView(view, consumesOverlaySentinel);
+      updateUrlForView(view, consumesOverlaySentinel, consumesOverlaySentinel);
     }
   }
   
@@ -850,19 +859,21 @@ document.addEventListener('keydown', (e) => {
   else dialog.remove();
 }, true);
 
-// The photo preview and the main-photo picker open ABOVE a form. Take Escape here, in capture phase,
-// so one press closes only the top layer and never the form underneath (which lost everything typed).
+// The photo preview, main-photo picker, duplicate-number warning and edit history open ABOVE a form. Take Escape here,
+// in capture phase, so one press closes only the top layer and never the form underneath (which lost everything typed).
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || state.commandPaletteOpen || document.getElementById('app-ask')) return;
   const viewer = document.getElementById('receipt-photo-viewer');
   const picker = viewer ? null : document.getElementById('ad-primary-photo-picker');
-  if (!viewer && !picker) return;
+  const layer = document.querySelector('#duplicate-receipt-warning, #edit-history-modal');
+  if (!viewer && !picker && !layer) return;
   e.preventDefault();
   e.stopImmediatePropagation();
   if (viewer) {
     if (typeof closeReceiptPhotoViewer === 'function') closeReceiptPhotoViewer();
     else viewer.remove();
-  } else if (typeof closeAdPrimaryPhotoPicker === 'function') closeAdPrimaryPhotoPicker();
+  } else if (!picker) layer.remove();
+  else if (typeof closeAdPrimaryPhotoPicker === 'function') closeAdPrimaryPhotoPicker();
   else picker.remove();
 }, true);
 

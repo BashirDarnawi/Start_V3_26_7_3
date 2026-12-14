@@ -318,21 +318,19 @@ function metaAdsActiveRemainingSummary() {
   // Remaining budget of ads whose Meta ad is ACTIVE, per ad account (local only). Open-ended
   // ads (daily budget, no end) have no total: listed apart, never counted as 0.
   const byAccount = new Map();
+  const owners = new Map();
   let totalMinor = 0;
   let count = 0;
-  let openEnded = 0;
-  let currency = 'USD';
-  let currencySet = false;
-  (state.ads || []).forEach(ad => {
-    if (!ad || ad._deleted || ad.recordType === 'receipt' || !ad.metaAdId) return;
-    if (String(ad.metaEffectiveStatus || '').toUpperCase() !== 'ACTIVE') return;
-    if (!currencySet && ad.metaCurrency) { currency = String(ad.metaCurrency); currencySet = true; }
-    if (metaAdsPlannedTotalMinor(ad) <= 0) {
-      openEnded += 1;
-      return;
-    }
-    const remaining = metaAdsTotalRemainingMinor(ad);
-    totalMinor += remaining;
+  const code = ad => String(ad.metaCurrency || '').trim().toUpperCase();
+  // A shared budget (ad set, or campaign for CBO) counts once, minus the spend of each of its Meta ads once.
+  const owner = ad => ad.metaBudgetSource === 'campaign' && ad.metaCampaignId ? `c${ad.metaCampaignId}` : ad.metaAdSetId ? `s${ad.metaAdSetId}` : `a${ad.metaAdId}`;
+  const linked = (state.ads || []).filter(ad => ad && !ad._deleted && ad.recordType !== 'receipt' && ad.metaAdId);
+  const active = linked.filter(ad => String(ad.metaEffectiveStatus || '').toUpperCase() === 'ACTIVE');
+  const funded = active.filter(ad => metaAdsPlannedTotalMinor(ad) > 0);
+  // One currency (USD if any): EUR is never added as $; other or unknown ones are counted apart.
+  const currency = funded.some(metaAdCurrencyIsKnownUSD) ? 'USD' : (funded.map(code).find(Boolean) || 'USD');
+  funded.forEach(ad => {
+    if (code(ad) !== currency) return;
     count += 1;
     const key = String(ad.metaAdAccountId || ad.metaAdAccountName || 'unknown');
     const row = byAccount.get(key) || {
@@ -340,14 +338,23 @@ function metaAdsActiveRemainingSummary() {
       totalMinor: 0,
       count: 0
     };
-    row.totalMinor += remaining;
     row.count += 1;
     byAccount.set(key, row);
+    if (!owners.has(owner(ad))) owners.set(owner(ad), { ad, row, left: metaAdsTotalRemainingMinor(ad) });
+  });
+  new Map(linked.map(ad => [ad.metaAdId, ad])).forEach(ad => {
+    const o = owners.get(owner(ad));
+    if (o && o.ad.metaAdId !== ad.metaAdId) o.left -= Math.max(0, Number(ad.metaSpendMinor) || 0);
+  });
+  owners.forEach(o => {
+    totalMinor += Math.max(o.left, 0);
+    o.row.totalMinor += Math.max(o.left, 0);
   });
   return {
     totalMinor,
     count,
-    openEnded,
+    openEnded: active.length - funded.length,
+    otherCurrency: funded.length - count,
     currency,
     byAccount: [...byAccount.values()].sort((a, b) => b.totalMinor - a.totalMinor)
   };

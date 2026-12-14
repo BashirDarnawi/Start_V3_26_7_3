@@ -34,6 +34,13 @@ No production records were accessed or changed to develop these improvements.
   completion that took 1 Jan 1970 as its end date gets end = start again, as
   an import of an ad with no end stores it. Its start date and a completed
   ad's dates are never changed.
+- A Studio request's Meta results row that an older results sync (before
+  2026-11-16) ended on Meta's zero time is read as not ended: the zero time
+  counts as no end, and the delivery end, the 48-hour final read, the drift
+  watch and the never-delivered mark that sync stamped from it are unknown. The
+  next results sync pass reads such a row again although its reads had
+  stopped, and works them out from what Meta says now. The request's own money
+  fields are not changed.
 - `server/legacy_lyd_debt.py` handles an old unpaid ad whose debt on a receipt
   is recorded only in dinars (`dueAmountToUseLYD`) with no exchange rate the
   server trusts. Every reader counts that figure as $0, so the stop, relink, an
@@ -65,7 +72,11 @@ No production records were accessed or changed to develop these improvements.
   that books a Driver ad's unfunded spend from the collected cash (the
   settle's existing conversion, which records those dollars as paid funding),
   a re-stop or relink of a twin (its stop baseline already holds the debt in
-  dollars), and, in local mode, a receipt cancel or a settle's twin drop.
+  dollars), and, in local mode, a settle's twin drop. In local mode a receipt
+  cancel (the receipt form's Canceled or Lost, or a driver's delivery cancel)
+  releases the ads' due funding on the receipt as the server's does, clears
+  the figure the same way and keeps the same history entry; the device's own
+  audit log gets the release row.
 - Frontend normalization runs on supported older records before rendering,
   using the existing persistence compatibility rules rather than a second
   independent financial migration system.

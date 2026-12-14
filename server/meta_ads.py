@@ -141,6 +141,11 @@ _PARTNER_AD_PAGE_MISS_LIMIT = 2_000
 _PARTNER_MISS_RETRY_MS = 24 * 60 * 60 * 1000
 # A lookup that failed for a passing reason (5xx, timeout) is retried after about an hour.
 _PARTNER_MISS_TRANSIENT_RETRY_MS = 60 * 60 * 1000
+# Shown when an account's spend read stopped at its page cap (get_ad_spend_rows_90d ``truncated``).
+_PARTNER_CAPPED_SCAN_NOTE = (
+    "Meta has more ads with spend than one refresh reads, so some spend is not counted "
+    "and the count may be lower than Meta's."
+)
 _META_PARTNER_LOCK = threading.Lock()
 # Money Meta reports in each ad account (Meta Insights, admin read-only). One small
 # GET per account; cached briefly so opening the dialog never re-reads Meta.
@@ -1595,6 +1600,13 @@ class MetaAdsError(RuntimeError):
         self.provider_code = _clean_text(provider_code, 20)
 
 
+class _PagedRows(list):
+    """The rows of one paged Graph read (a plain list to every caller). ``truncated`` is True when
+    the page cap ended the read while Meta still offered a next page: the rows are not all of them."""
+
+    truncated = False
+
+
 class MetaAdsClient:
     """Small fixed-host client; access tokens are sent only in an auth header."""
 
@@ -1830,7 +1842,7 @@ class MetaAdsClient:
             return payload
 
     def _paged(self, path: str, params: dict[str, Any], *, max_pages: int = 5) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
+        rows = _PagedRows()
         cursor = ""
         for _ in range(max_pages):
             page_params = dict(params)
@@ -1846,6 +1858,8 @@ class MetaAdsClient:
             if not paging.get("next") or not next_cursor or next_cursor == cursor:
                 break
             cursor = next_cursor
+        else:
+            rows.truncated = True  # the cap stopped the read with a next page still on offer
         return rows
 
     def list_accounts(self) -> list[dict[str, Any]]:
@@ -2186,6 +2200,10 @@ class MetaAdsClient:
         ONE paced GET of the campaign (with its ad sets' budgets expanded), plus the owning ad
         account's currency (one more paced GET, and only for an allowlisted account). Budgets are
         Meta's minor units of that currency (0 when not set at that level).
+
+        ``name`` is cleaned for storage (no angle brackets or NUL); ``nameExact`` is False when that
+        cleaning dropped characters, so the stored name is not Meta's and must never be written back
+        to Meta as the campaign's old name.
         """
         clean = _meta_id(campaign_id, "Meta campaign")
         row = self._get(
@@ -2208,9 +2226,12 @@ class MetaAdsClient:
             except MetaAdsError as error:
                 if error.retryable:
                     raise
+        raw_name = str(row.get("name") or "")
+        name = _clean_text(raw_name, 400)
         return {
             "id": clean,
-            "name": _clean_text(row.get("name"), 400),
+            "name": name,
+            "nameExact": name == raw_name.strip(),  # outer spaces aside, nothing was dropped or cut
             "accountId": account,
             "effectiveStatus": _clean_text(row.get("effective_status"), 40),
             "dailyBudgetMinor": _minor_units(row.get("daily_budget")),
@@ -2399,7 +2420,11 @@ class MetaAdsClient:
     def get_ad_spend_rows_90d(
         self, account_id: Any, *, max_pages: int = 8
     ) -> list[dict[str, Any]]:
-        """Per-ad spend over the last 90 days (partner 'active pages' metric)."""
+        """Per-ad spend over the last 90 days (partner 'active pages' metric).
+
+        The list's ``truncated`` is True when the page cap stopped the read before Meta's last
+        page (more ads spent than one read takes): the caller must not present it as complete.
+        """
         normalized_account = self._ensure_allowed_account(account_id)
         rows = self._paged(
             f"act_{normalized_account}/insights",
@@ -2411,7 +2436,8 @@ class MetaAdsClient:
             },
             max_pages=min(max(int(max_pages or 8), 1), 20),
         )
-        result: list[dict[str, Any]] = []
+        result = _PagedRows()
+        result.truncated = getattr(rows, "truncated", False) is True
         for row in rows:
             ad_id = _clean_text(row.get("ad_id"), 40)
             if not _META_ID_RE.fullmatch(ad_id):
@@ -3640,6 +3666,17 @@ def _insert_internal_entity(
     }
 
 
+def _page_owner_ids(customer_ids: Any, customer_id: Any = None, customer: Any = None) -> list[str]:
+    """A page's owners by the app's rule (getPageCustomerIds): the customerIds list, once present,
+    decides even when empty; a page saved before that list existed names its one owner in the scalar
+    customerId (older still: customer), which still counts."""
+    if isinstance(customer_ids, list):
+        values = customer_ids
+    else:
+        values = [customer_id if str(customer_id or "").strip() else customer]
+    return [owner for owner in (str(value or "").strip() for value in values) if owner]
+
+
 def _ensure_import_page(
     conn: Any, snapshot: dict[str, Any]
 ) -> tuple[str, str, bool]:
@@ -3675,6 +3712,8 @@ def _ensure_import_page(
                 ("metaPageId", "meta_page_id"),
                 ("name", "page_name"),
                 ("customerIds", "customer_ids_json"),
+                ("customerId", "legacy_customer_id"),
+                ("customer", "legacy_customer"),
             ),
         )
         for row in rows:
@@ -3689,11 +3728,12 @@ def _ensure_import_page(
             # the imported ad to that customer. Leave it alone: the import
             # creates a fresh ownerless page instead, and the Duplicate-pages
             # tool lets an admin merge the two deliberately if they ARE one.
+            # An old page with no customerIds list names its owner in the scalar.
             try:
-                owners = json_loads(row.get("customer_ids_json") or "[]")
+                owners = json_loads(row.get("customer_ids_json"))  # None when the list is absent
             except Exception:
                 owners = None
-            if isinstance(owners, list) and any(str(cid or "").strip() for cid in owners):
+            if _page_owner_ids(owners, row.get("legacy_customer_id"), row.get("legacy_customer")):
                 continue
             matched_row, matched_data = _entity_by_id(conn, "pages", str(row["id"]))
             break
@@ -3748,7 +3788,7 @@ def _ensure_import_page(
             updated["metaPagePictureUrl"] = meta_picture
         updated["metaImportSource"] = "meta_ads"
         updated.setdefault("metaImportedAt", _iso_now())
-        if not updated.get("customerIds"):
+        if not _page_owner_ids(updated.get("customerIds"), updated.get("customerId"), updated.get("customer")):
             updated["metaImportState"] = "needs_owner"
         else:
             updated["metaImportState"] = "complete"
@@ -5031,7 +5071,7 @@ def read_instagram_media_owner(page_id: Any, media_id: Any) -> dict[str, str]:
 
 
 def read_studio_campaign(campaign_id: Any) -> dict[str, Any]:
-    """One Meta campaign for the link step: ``{id, name, accountId, effectiveStatus,
+    """One Meta campaign for the link step: ``{id, name, nameExact, accountId, effectiveStatus,
     dailyBudgetMinor, lifetimeBudgetMinor, adSetDailyBudgetMinor, adSetLifetimeBudgetMinor,
     currency}`` (MetaAdsClient.get_campaign). Raises MetaAdsError (``not_configured``,
     ``invalid_id``, ``not_found``, ``rate_limited``, ...)."""
@@ -5364,11 +5404,13 @@ def _compute_partner_page_stats(
     account_errors: list[str] = []
     notes: list[str] = []
     accounts_scanned = 0
+    capped_accounts = 0
     rate_limited_scan = False
     foreign_currencies: set[str] = set()
     for account_id in config.allowed_account_ids:
         try:
-            for row in client.get_ad_spend_rows_90d(account_id):
+            spend_rows = client.get_ad_spend_rows_90d(account_id)
+            for row in spend_rows:
                 ad_id = str(row.get("adId") or "")
                 currency = _clean_text(row.get("currency"), 12).upper()
                 if currency and currency != "USD":
@@ -5380,6 +5422,8 @@ def _compute_partner_page_stats(
                     row.get("spendMinor")
                 )
             accounts_scanned += 1
+            if getattr(spend_rows, "truncated", False) is True:
+                capped_accounts += 1
         except MetaAdsError as error:
             account_errors.append(error.public_message)
             if error.code == "rate_limited":
@@ -5393,6 +5437,10 @@ def _compute_partner_page_stats(
         fallback = dict(state) if isinstance(state.get("pages"), list) else {}
         fallback["accountErrors"] = account_errors[:5]
         return _public_partner_stats(fallback)
+    if capped_accounts:
+        # The rows after the page cap never reach the totals: say the count is a floor, first
+        # (the dialog shows every note in this order; the scan is partial below: short TTL, map kept).
+        notes.append(_PARTNER_CAPPED_SCAN_NOTE)
     if foreign_currencies:
         notes.append(
             "Spend in "
@@ -5523,7 +5571,9 @@ def _compute_partner_page_stats(
     # that left the 90-day window; always keep the NEWEST entries when the
     # cap applies (they were just paid for with real Graph requests).
     clean_full_scan = (
-        accounts_scanned == len(config.allowed_account_ids) and not account_errors
+        accounts_scanned == len(config.allowed_account_ids)
+        and not account_errors
+        and not capped_accounts  # rows past the cap did not leave the window: keep their mappings
     )
     if clean_full_scan:
         resolved_map = {
@@ -6117,11 +6167,19 @@ def apply_meta_snapshot(
             # A degraded pass that could not read the ad set/campaign must not
             # wipe the known budget picture. The budget block is preserved as
             # a unit, and the remaining money is recomputed against the
-            # (still updating) spend so it can genuinely reach zero.
-            if (
-                schedule_unavailable
-                and not _minor_units(merged.get("metaTotalBudgetMinor"))
-                and _minor_units(data.get("metaTotalBudgetMinor"))
+            # (still updating) spend so it can genuinely reach zero. A daily
+            # budget with no end date plans no total ("open_ended"), so a pass
+            # that read no budget at all keeps that one by its daily amount.
+            budget_amounts = ("metaDailyBudgetMinor", "metaLifetimeBudgetMinor", "metaTotalBudgetMinor")
+            if schedule_unavailable and (
+                (
+                    not _minor_units(merged.get("metaTotalBudgetMinor"))
+                    and _minor_units(data.get("metaTotalBudgetMinor"))
+                )
+                or (
+                    not any(_minor_units(merged.get(key)) for key in budget_amounts)
+                    and any(_minor_units(data.get(key)) for key in budget_amounts)
+                )
             ):
                 for budget_key in (
                     "metaDailyBudgetMinor",

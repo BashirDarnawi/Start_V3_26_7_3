@@ -414,11 +414,17 @@ class ActiveConnection:
 # state: "none" (no row), "unreadable" (row exists, key cannot open it), "ok" (view available)
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, Any] = {"at": None, "state": "none", "view": None, "identity": None}
+# Bumped by every invalidate(). _resolve reads the record outside the lock, so a read taken just before a
+# Disconnect or an account change would otherwise store the deleted key or the old selection AFTER that
+# invalidate() and serve it for a whole TTL: a _resolve that sees this number change never writes the cache.
+_GENERATION = 0
 
 
 def invalidate() -> None:
-    """Forget the cached view: the next caller re-reads the record."""
+    """Forget the cached view: the next caller re-reads the record (a read already under way is not cached)."""
+    global _GENERATION
     with _CACHE_LOCK:
+        _GENERATION += 1
         _CACHE.update({"at": None, "state": "none", "view": None, "identity": None})
 
 
@@ -442,12 +448,15 @@ def _resolve() -> tuple[str, ActiveConnection | None]:
         if at is not None and now - at < CACHE_TTL_SECONDS:
             return _CACHE["state"], _CACHE["view"]
         previous = (_CACHE["state"], _CACHE["view"], _CACHE["identity"])
+        generation = _GENERATION
     try:
         record = _read_row(CONNECTION_ID)
     except _ReadError:
         with _CACHE_LOCK:
-            # Retry soon, keep what we knew (a first-ever failure means "environment key").
-            _CACHE["at"] = now - CACHE_TTL_SECONDS + _ERROR_RETRY_SECONDS
+            # Retry soon, keep what we knew (a first-ever failure means "environment key"). After an
+            # invalidate() meanwhile nothing is known any more: the next caller reads again at once.
+            if _GENERATION == generation:
+                _CACHE["at"] = now - CACHE_TTL_SECONDS + _ERROR_RETRY_SECONDS
             return _CACHE["state"], _CACHE["view"]
     if record is None:
         state, view, identity = "none", None, None
@@ -466,7 +475,10 @@ def _resolve() -> tuple[str, ActiveConnection | None]:
                 state, view = "unreadable", None
                 _quiet("the stored key cannot be read; the hosting key is used until an admin reconnects")
     with _CACHE_LOCK:
-        _CACHE.update({"at": now, "state": state, "view": view, "identity": identity})
+        # An invalidate() since this read began (Disconnect, Connect, an account change) may postdate the row
+        # read: the result answers this caller only, and the next caller reads the record again.
+        if _GENERATION == generation:
+            _CACHE.update({"at": now, "state": state, "view": view, "identity": identity})
     return state, view
 
 

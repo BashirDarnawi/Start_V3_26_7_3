@@ -977,8 +977,9 @@ def _parse_limit(raw: Any) -> int:
     if raw is None or raw == "":
         return ALERTS_PAGE_DEFAULT
     value = str(raw).strip()
-    # isascii first: "²" or "١٠" pass isdigit() but int() refuses the first one (a 500, not a 400).
-    if not (value.isascii() and value.isdigit()) or not 1 <= int(value) <= ALERTS_PAGE_MAX:
+    # isascii first: "²" or "١٠" pass isdigit() but int() refuses the first one (a 500, not a 400);
+    # and the length: int() refuses more than 4300 digits (a ValueError, a 500 too).
+    if not (value.isascii() and value.isdigit() and len(value) <= len(str(ALERTS_PAGE_MAX))) or not 1 <= int(value) <= ALERTS_PAGE_MAX:
         studio_error(400, "INVALID_VALUE", f"limit must be a whole number from 1 to {ALERTS_PAGE_MAX}")
     return int(value)
 

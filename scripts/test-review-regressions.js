@@ -1208,7 +1208,7 @@ async function main() {
     const manager = f.sidebar('receipts');
     assert.deepEqual(f.areas(manager), ['control-center', 'analytics', 'ads-studio', 'clothes-system', 'services-hub']);
     assert.ok(/aria-current="true"><i data-lucide="briefcase-business"><\/i><span>Albayan Manager<\/span><i data-lucide="check">/.test(manager), 'the area on screen carries the tick');
-    assert.deepEqual(f.lines(manager), ['control-center', 'analytics', 'customers', 'receipts', 'pages', 'ads', 'deliveries', 'reconciliation', 'collect', 'reminders', 'users', 'audit', 'settings'],
+    assert.deepEqual(f.lines(manager), ['control-center', 'analytics', 'customers', 'receipts', 'pages', 'ads', 'today', 'deliveries', 'reconciliation', 'collect', 'reminders', 'alerts', 'users', 'audit', 'settings'],
       'before: Collect a debt and Reminders were only on Home and More, and the way to another area was the Services Hub');
     assert.ok(manager.includes(`onclick="navigateTo('receipts')" aria-current="page" class="frame-link alb-nav-active"`));
     assert.ok(!manager.includes("navigateTo('delivery-dashboard')"), 'the driver\'s own dashboard is not an Admin section');
@@ -1236,7 +1236,7 @@ async function main() {
     const employee = permissions => ({ id: 'emp1', name: 'Sara', role: 'Employee', permissions });
     const office = frameFixture(employee({ analytics: ['view'], customers: ['view'], receipts: ['view', 'add'] }), 'customers');
     const html = office.sidebar();
-    assert.deepEqual(office.lines(html), ['analytics', 'customers', 'receipts', 'reconciliation']);
+    assert.deepEqual(office.lines(html), ['analytics', 'customers', 'receipts', 'today', 'reconciliation', 'alerts']);
     assert.deepEqual(office.areas(html), [], 'one area: no switcher');
     assert.ok(html.includes('<div class="frame-one">') && html.includes('<b>Albayan Manager</b>'));
     for (const closed of ['control-center', 'services-hub', 'smart-systems', 'wallet', 'plans', 'charge-wallet', 'users', 'audit', 'settings', 'collect', 'reminders']) {
@@ -1244,9 +1244,9 @@ async function main() {
     }
     // Collect a debt needs receipts and customers.viewBalance; Reminders also needs customers.viewContacts.
     const collector = frameFixture(employee({ customers: ['view', 'viewBalance'], receipts: ['view'] }), 'receipts');
-    assert.deepEqual(collector.lines(collector.sidebar()), ['customers', 'receipts', 'collect']);
+    assert.deepEqual(collector.lines(collector.sidebar()), ['customers', 'receipts', 'today', 'collect', 'alerts']);
     const reminder = frameFixture(employee({ customers: ['view', 'viewBalance', 'viewContacts'], receipts: ['view'] }), 'receipts');
-    assert.deepEqual(reminder.lines(reminder.sidebar()), ['customers', 'receipts', 'collect', 'reminders']);
+    assert.deepEqual(reminder.lines(reminder.sidebar()), ['customers', 'receipts', 'today', 'collect', 'reminders', 'alerts']);
     // A second area appears with the permission for it, and the switcher with it.
     const withClothes = frameFixture(employee({ customers: ['view'], clothesProducts: ['viewOwn'] }), 'customers');
     assert.deepEqual(withClothes.areas(withClothes.sidebar()), ['customers', 'clothes-system']);
@@ -1424,7 +1424,7 @@ async function main() {
       f.run(list[0].press);
       return list.map(tab => `${tab.words} ${tab.count}`);
     };
-    assert.deepEqual(walk('receipts', 'receipt-quick-filters'), ['All 5', 'Unpaid 2', 'Debt 2', 'Not collected 4']);
+    assert.deepEqual(walk('receipts', 'receipt-quick-filters'), ['All 5', 'Unpaid 2', 'Debt 2', 'Not collected 3']);  // r5 (Canceled, never held money) no longer counts (round 5 #23)
     assert.deepEqual(walk('ads', 'ad-quick-filters'), ['All 5', 'Needs setup 1', 'Unpaid 2', 'Stopped 2'], 'an ad that needs setup is not also counted as unpaid, as in the filter');
     assert.deepEqual(walk('customers', 'customer-quick-filters'), ['All 3', 'Has debt 3', 'Has credit 0']);
     assert.deepEqual(walk('pages', 'page-quick-filters'), ['All 3', 'Needs owner 2']);
@@ -1447,7 +1447,7 @@ async function main() {
     // Arabic words, the colour of a pressed tab, and no balance tabs for an account that may not see balances.
     f.state.language = 'ar'; f.state.currentView = 'receipts'; f.run("applyReceiptQuickFilter('debt')");
     const arabic = tabs(String(f.run('renderView()')), 'receipt-quick-filters');
-    assert.deepEqual(arabic.map(tab => `${tab.words} ${tab.count} ${tab.tone}`.trim()), ['الكل 5', 'غير مدفوع 2', 'عليه دين 2 is-active is-danger', 'غير مُحصّل 4']);
+    assert.deepEqual(arabic.map(tab => `${tab.words} ${tab.count} ${tab.tone}`.trim()), ['الكل 5', 'غير مدفوع 2', 'عليه دين 2 is-active is-danger', 'غير مُحصّل 3']);
     f.state.language = 'en'; f.run("applyReceiptQuickFilter('all')");
     f.state.currentUser = { id: 'emp', name: 'Sara', role: 'Employee', permissions: { customers: ['view'] } };
     f.state.currentView = 'customers';
@@ -5966,6 +5966,9 @@ async function main() {
     sandbox.appConfirm = async text => { asked.push(text); return false; };  // the app's own question box
     sandbox.createAutoBackup = () => {};
     sandbox.addAuditLog = () => {};
+    // exportData() is the startup stub: the tool itself ships in admin-tools.js (src/16c-admin-backup.js).
+    run(fs.readFileSync(path.join(__dirname, '..', 'src', '16c-admin-backup.js'), 'utf8'));
+    sandbox.ensureAdminToolsLoaded = async () => {};
     await run('exportData()');
     const clothes = clothesFixture();
     clothes.run('Platform.detect()').isCapacitor = true;

@@ -894,12 +894,14 @@ let _sessionCache = { user: null, timestamp: 0, cacheDurationMs: 10000, identity
 let _sessionRequest = null;
 let _authMeRequestGeneration = 0;
 
-async function apiListUsersForUi() {
+async function apiListUsersForUi(force = false) {
   const identity = getServerSessionIdentity();
+  // Copies: state.users rows are edited in place, and a refused edit must not reach the cache.
+  const copy = () => JSON.parse(JSON.stringify(_usersListCache.data ?? null));
   // Return cached data if fresh (within 30 seconds)
   const now = Date.now();
-  if (_usersListCache.identity === identity && _usersListCache.data && (now - _usersListCache.timestamp) < _usersListCache.cacheDurationMs) {
-    return _usersListCache.data;
+  if (!force && _usersListCache.identity === identity && _usersListCache.data && (now - _usersListCache.timestamp) < _usersListCache.cacheDurationMs) {
+    return copy();
   }
   
   // Admins (and users with the users.view or users.managePermissions permission) can access the full
@@ -914,7 +916,7 @@ async function apiListUsersForUi() {
       );
       if (serverSessionIdentityChanged(identity)) throw makeSessionChangedError();
       _usersListCache = { data: result, timestamp: now, cacheDurationMs: 30000, identity };
-      return result;
+      return copy();
     } catch (e) {
       if (e?.status !== 403) throw e;
       const result = await withRetry(
@@ -923,13 +925,13 @@ async function apiListUsersForUi() {
       );
       if (serverSessionIdentityChanged(identity)) throw makeSessionChangedError();
       _usersListCache = { data: result, timestamp: now, cacheDurationMs: 30000, identity };
-      return result;
+      return copy();
     }
   } catch (e) {
     // On error (either endpoint), return cached data even if stale
     if (_usersListCache.identity === identity && _usersListCache.data) {
       console.warn('[apiListUsersForUi] Using stale cache due to error');
-      return _usersListCache.data;
+      return copy();
     }
     throw e;
   }
@@ -1463,7 +1465,8 @@ async function apiLoadCollectionAll(collection, { forceRefresh = false, includeM
   }
 }
 
-async function apiGetEntity(collection, id, { timeoutMs = 15000 } = {}) {
+// The timer covers the body: a full media record (every photo inline) gets the media budget.
+async function apiGetEntity(collection, id, { timeoutMs = LIGHTWEIGHT_MEDIA_COLLECTIONS.has(collection) ? ADS_STUDIO_MEDIA_TIMEOUT_MS : 15000 } = {}) {
   return await requestValidatedServerEntity(collection, 'get', () =>
     apiJson(`/api/collections/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`, { method: 'GET' }, { timeoutMs })
   );
@@ -1518,7 +1521,7 @@ async function ensureEntityMediaLoaded(collection, id) {
     // A live delta can win while the item GET is in flight. Retry once instead
     // of replacing that newer summary with an older full response.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const entity = await apiGetEntity(name, safeId, { timeoutMs: name === 'adCampaignRequests' ? ADS_STUDIO_MEDIA_TIMEOUT_MS : 15000 });
+      const entity = await apiGetEntity(name, safeId);
       if (serverSessionIdentityChanged(identity)) throw makeSessionChangedError();
       const full = entity?.data ? Security.sanitizeRecord(name, entity.data) : null;
       const latest = findCurrent();
@@ -2661,7 +2664,8 @@ async function serverLoadAllData() {
   // Users list for UI (delivery assignment, etc.)
   if (loadAborted()) return abortedResult();
   try {
-    const usersList = await apiListUsersForUi();
+    // A full load (manual Sync) skips the 30 s cache; a failed read still falls back to it.
+    const usersList = await apiListUsersForUi(true);
     if (loadAborted()) return abortedResult();
     if (Array.isArray(usersList)) {
       // Ensure current user is present and retains permissions

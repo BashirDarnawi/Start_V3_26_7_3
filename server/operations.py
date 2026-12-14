@@ -1066,6 +1066,18 @@ def _watch_studio_jobs() -> None:
         print(f"[albayan] Studio jobs watch failed: {type(exc).__name__}")
 
 
+def _check_office_alerts() -> None:
+    """The office alerts job (server/office_alerts.py): it decides itself whether a check is due
+    and whether another process is already running one. Imported late and guarded whole, like the
+    studio watch: the backups and the server alerts never depend on it."""
+    try:
+        from .office_alerts import run_office_alerts
+
+        run_office_alerts()
+    except Exception as exc:
+        print(f"[albayan] Office alerts check failed: {type(exc).__name__}")
+
+
 def _cleanup_old_backups(directory: Path, retention_days: int) -> None:
     cutoff = time.time() - retention_days * 86400
     def _mtime(path: Path) -> float:
@@ -1292,6 +1304,7 @@ def _backup_worker() -> None:
                         metrics,
                     )
             _watch_studio_jobs()  # P3-21: the studio heartbeat and its pending staff notifications
+            _check_office_alerts()  # the office's own alerts: stuck deliveries, ending ads, old unpaid receipts
             _worker_stop.wait(300)
     finally:
         with _state_lock:

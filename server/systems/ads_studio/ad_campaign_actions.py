@@ -1314,6 +1314,9 @@ def _link_meta_campaign(
                 # What the UNLINK undoes: this campaign's name before any rename, and the removal.
                 "metaCampaignId": meta_id,
                 "previousMetaName": meta_name,
+                # False when storing cleaned the name (angle brackets, NUL, a cut): the unlink must not
+                # write the cleaned copy back as the campaign's "original" name. A read without the key counts as exact.
+                "previousMetaNameExact": meta.get("nameExact") is not False,
                 "collisionRepairId": str(copies.get("repairId") or ""),
             },
         }
@@ -1372,6 +1375,7 @@ def _rename_back(meta_id: str, account: str, ref: str, previous: str) -> str:
     studio code (a name staff changed since is left alone). The client's rename_campaign sends studio
     names only, so this goes through the same paced system-token lane (MetaAdsClient._post, as Social
     Studio's replies do). Returns done, no_permission, linked_again, name_changed or failed; never raises.
+    (The unlink itself reports name_not_exact, without calling this, when the stored name was cleaned.)
     """
     try:
         if not _meta.studio_token_can_manage_ads(account):
@@ -1521,7 +1525,9 @@ def _unlink_meta_campaign(
                 raise HTTPException(status_code=409, detail="Conflict: record has changed")  # rolls the restore back too
     entity = {**entity, "data": {**data, "_lastModified": modified}, "lastModified": modified}
     if rename_back:
-        outcome = _rename_back(meta_id, account, str(data.get("studioRef") or ""), previous)
+        # A link stored before previousMetaNameExact existed has no key: today's rename-back.
+        outcome = ("name_not_exact" if link.get("previousMetaNameExact") is False
+                   else _rename_back(meta_id, account, str(data.get("studioRef") or ""), previous))
         result = {**result, "renamedBack": outcome == "done", "renameBack": outcome}
         later_data = {**data, "metaUnlinkResult": result}
         with (nullcontext() if ctx["is_postgres"]() else ctx["sqlite_patch_lock"]()), db_conn() as conn:

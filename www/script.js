@@ -364,7 +364,8 @@ function setMobileColdStartBlocked(blocked) {
 }
 
 function showMobileConnectivityNotice({ serverReachable = _mobileServerReachable } = {}) {
-  if (!connectivityUiEnabled() || !mobileRuntimeNeedsServer()) {
+  // Local mode works offline: no banner (init draws it once server mode is known).
+  if (!connectivityUiEnabled() || !mobileRuntimeNeedsServer() || !state.serverMode) {
     removeMobileConnectivityNotice();
     return;
   }
@@ -408,7 +409,7 @@ function showMobileConnectivityNotice({ serverReachable = _mobileServerReachable
 }
 
 async function retryMobileConnection() {
-  if (!mobileRuntimeNeedsServer()) {
+  if (!mobileRuntimeNeedsServer() || (!state.serverMode && state.currentUser)) {
     removeMobileConnectivityNotice();
     return true;
   }
@@ -2859,8 +2860,9 @@ function idbAtomicWrite(puts, deleteKeys) {
   if (!db) return Promise.resolve(false);
   return new Promise((resolve, reject) => {
     const task = () => new Promise((innerResolve, innerReject) => {
+      let tx;
       try {
-        const tx = db.transaction([DATA_STORE_NAME], 'readwrite');
+        tx = db.transaction([DATA_STORE_NAME], 'readwrite');
         const store = tx.objectStore(DATA_STORE_NAME);
         tx.oncomplete = () => innerResolve(true);
         tx.onerror = (e) => innerReject(tx.error || e?.target?.error);
@@ -2868,6 +2870,8 @@ function idbAtomicWrite(puts, deleteKeys) {
         for (const v of (puts || [])) store.put(v);
         for (const k of (deleteKeys || [])) store.delete(k);
       } catch (e) {
+        // A put() that throws does not abort: roll back the puts queued before it.
+        try { tx?.abort(); } catch (_) {}
         innerReject(e);
       }
     });
@@ -3699,8 +3703,9 @@ const PERMISSION_TEMPLATES = {
 
 // Helper function to check if user has permission
 function hasPermission(userId, module, action) {
-  // System/admin always has access
-  if (!userId || userId === 'system') return true;
+  // 'system' passes; a missing id (nobody signed in) never does.
+  if (userId === 'system') return true;
+  if (!userId) return false;
 
   let user = (state.users || []).find(u => u && u.id === userId);
   // FALLBACK: state.users may hold a permission-less stub (/api/users/public); login and /api/auth/me
@@ -4388,77 +4393,6 @@ function _ecdsaDerToRaw(sig, n = 32) {
   return out;
 }
 
-// Minimal CBOR decoder for WebAuthn objects (maps/arrays/bytes/ints/strings)
-function _cborDecode(data) {
-  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-  let offset = 0;
-
-  function read(n) {
-    const end = offset + n;
-    if (end > bytes.length) throw new Error('CBOR: out of range');
-    const out = bytes.slice(offset, end);
-    offset = end;
-    return out;
-  }
-
-  function readUInt(ai) {
-    if (ai < 24) return ai;
-    if (ai === 24) return read(1)[0];
-    if (ai === 25) {
-      const v = read(2);
-      return (v[0] << 8) | v[1];
-    }
-    if (ai === 26) {
-      const v = read(4);
-      return (v[0] * 2 ** 24) + (v[1] << 16) + (v[2] << 8) + v[3];
-    }
-    throw new Error('CBOR: unsupported int size');
-  }
-
-  function decodeItem() {
-    const first = read(1)[0];
-    const major = first >> 5;
-    const ai = first & 0x1f;
-
-    if (major === 0) return readUInt(ai);
-    if (major === 1) return -1 - readUInt(ai);
-    if (major === 2) {
-      const len = readUInt(ai);
-      return read(len); // Uint8Array
-    }
-    if (major === 3) {
-      const len = readUInt(ai);
-      const s = read(len);
-      return new TextDecoder().decode(s);
-    }
-    if (major === 4) {
-      const len = readUInt(ai);
-      const arr = [];
-      for (let i = 0; i < len; i++) arr.push(decodeItem());
-      return arr;
-    }
-    if (major === 5) {
-      const len = readUInt(ai);
-      const m = new Map();
-      for (let i = 0; i < len; i++) {
-        const k = decodeItem();
-        const v = decodeItem();
-        m.set(k, v);
-      }
-      return m;
-    }
-    if (major === 7) {
-      if (ai === 20) return false;
-      if (ai === 21) return true;
-      if (ai === 22) return null;
-      if (ai === 23) return undefined;
-    }
-    throw new Error('CBOR: unsupported type');
-  }
-
-  const value = decodeItem();
-  return { value, readBytes: offset };
-}
 
 function _getRpId() {
   const host = String(location.hostname || '').trim();
@@ -4481,121 +4415,10 @@ function _listAllStoredPasskeys() {
   return out;
 }
 
-async function passkeyRegisterCurrentUser() {
-  try {
-    if (isServerModeEnabled()) {
-      showNotification(
-        state.language === 'ar' ? 'غير متاح' : 'Not Available',
-        state.language === 'ar'
-          ? 'إضافة مفتاح مرور تتطلب دعم WebAuthn على الخادم (قريباً).'
-          : 'Adding a passkey requires server WebAuthn endpoints (coming soon).',
-        'info'
-      );
-      return;
-    }
-    if (!_isPasskeySupported()) {
-      showNotification(state.language === 'ar' ? 'غير مدعوم' : 'Not Supported', state.language === 'ar' ? 'مفاتيح المرور تتطلب HTTPS أو localhost.' : 'Passkeys require HTTPS or localhost.', 'error');
-      return;
-    }
-    if (!state.currentUser?.id) {
-      showNotification(state.language === 'ar' ? 'غير مسجل الدخول' : 'Not Logged In', state.language === 'ar' ? 'الرجاء تسجيل الدخول أولاً لإضافة مفتاح مرور.' : 'Please login first to add a passkey.', 'error');
-      return;
-    }
-
-    const rpId = _getRpId();
-    if (!rpId) {
-      showNotification(state.language === 'ar' ? 'غير مدعوم' : 'Not Supported', state.language === 'ar' ? 'مفاتيح المرور تتطلب أصل ويب (HTTPS/localhost).' : 'Passkeys require a web origin (HTTPS/localhost).', 'error');
-      return;
-    }
-
-    const user = state.users.find(u => u && !u._deleted && u.id === state.currentUser.id) || state.currentUser;
-    const challenge = crypto.getRandomValues(new Uint8Array(32));
-
-    const publicKey = {
-      challenge,
-      rp: { name: t('appName') },
-      user: {
-        id: new TextEncoder().encode(String(user.id)),
-        name: String(user.email || user.id),
-        displayName: String(user.name || user.email || user.id)
-      },
-      pubKeyCredParams: [
-        { type: 'public-key', alg: -7 } // ES256
-      ],
-      authenticatorSelection: {
-        residentKey: 'preferred',
-        userVerification: 'preferred'
-      },
-      timeout: TIME_CONSTANTS.WEBAUTHN_TIMEOUT_MS,
-      attestation: 'none'
-    };
-
-    const cred = await navigator.credentials.create({ publicKey });
-    if (!cred) throw new Error('Passkey creation cancelled');
-
-    const rawId = cred.rawId;
-    const credentialId = _bufToB64url(rawId);
-
-    // Parse attestationObject → authData → COSE key
-    const attObj = new Uint8Array(cred.response.attestationObject);
-    const { value: attMap } = _cborDecode(attObj);
-    if (!(attMap instanceof Map)) throw new Error('Invalid attestation');
-    const authData = attMap.get('authData');
-    if (!(authData instanceof Uint8Array)) throw new Error('Invalid authData');
-
-    const view = new DataView(authData.buffer, authData.byteOffset, authData.byteLength);
-    const flags = authData[32];
-    const hasAttestedCredData = (flags & 0x40) !== 0;
-    if (!hasAttestedCredData) throw new Error('Authenticator did not return credential data');
-
-    // authData layout: rpIdHash(32) | flags(1) | signCount(4) | aaguid(16) | credIdLen(2) | credId | coseKey
-    let p = 37; // 32 + 1 + 4
-    p += 16; // aaguid
-    const credIdLen = (authData[p] << 8) | authData[p + 1];
-    p += 2;
-    const credIdBytes = authData.slice(p, p + credIdLen);
-    p += credIdLen;
-    const coseBytes = authData.slice(p);
-    const { value: coseKey } = _cborDecode(coseBytes);
-    if (!(coseKey instanceof Map)) throw new Error('Invalid COSE key');
-
-    const kty = coseKey.get(1);
-    const alg = coseKey.get(3);
-    const crv = coseKey.get(-1);
-    const x = coseKey.get(-2);
-    const y = coseKey.get(-3);
-    if (kty !== 2 || alg !== -7 || crv !== 1 || !(x instanceof Uint8Array) || !(y instanceof Uint8Array)) {
-      throw new Error('Unsupported passkey algorithm (only ES256/P-256 supported)');
-    }
-
-    const jwk = {
-      kty: 'EC',
-      crv: 'P-256',
-      x: _bufToB64url(x),
-      y: _bufToB64url(y),
-      ext: true
-    };
-
-    const existingPasskeys = Array.isArray(user.passkeys) ? user.passkeys : [];
-    const exists = existingPasskeys.some(k => k && k.id === credentialId);
-    if (!exists) {
-      const nextPasskeys = [...existingPasskeys, {
-        id: credentialId,
-        publicKeyJwk: jwk,
-        alg: 'ES256',
-        createdAt: Date.now()
-      }];
-      const saved = await updateRecord(state.users, user.id, { passkeys: nextPasskeys });
-      if (!saved) return;
-    }
-
-    showNotification(state.language === 'ar' ? 'نجاح' : 'Success', state.language === 'ar' ? 'تمت إضافة مفتاح المرور بنجاح' : 'Passkey added successfully', 'success');
-    render(); // refresh settings UI
-  } catch (e) {
-    console.error('Passkey register error:', e);
-    showNotification(state.language === 'ar' ? 'خطأ' : 'Error', e.message || (state.language === 'ar' ? 'فشلت إضافة مفتاح المرور' : 'Failed to add passkey'), 'error');
-  }
-}
+// Adding and removing a passkey ship in admin-tools.js (src/04b-passkey-setup.js) for the startup
+// budget; sign-in stays here, the login screen needs it before any bundle.
+function passkeyRegisterCurrentUser() { return _runLazyTool(() => typeof passkeyRegisterCurrentUserNow === 'function' && passkeyRegisterCurrentUserNow); }
+function removePasskey(credentialId) { return _runLazyTool(() => typeof removePasskeyNow === 'function' && (() => removePasskeyNow(credentialId))); }
 
 async function passkeySignIn() {
   try {
@@ -4693,38 +4516,6 @@ async function passkeySignIn() {
   } catch (e) {
     console.error('Passkey sign-in error:', e);
     showNotification(state.language === 'ar' ? 'فشل الدخول بمفتاح المرور' : 'Passkey Login Failed', e.message || (state.language === 'ar' ? 'فشل تسجيل الدخول بمفتاح المرور' : 'Failed to sign in with passkey'), 'error');
-  }
-}
-
-async function removePasskey(credentialId) {
-  try {
-    if (isServerModeEnabled()) {
-      showNotification(
-        state.language === 'ar' ? 'غير متاح' : 'Not Available',
-        state.language === 'ar'
-          ? 'إدارة مفاتيح المرور تتطلب دعم WebAuthn على الخادم.'
-          : 'Managing passkeys requires server WebAuthn endpoints.',
-        'info'
-      );
-      return;
-    }
-    if (!state.currentUser?.id) {
-      showNotification(state.language === 'ar' ? 'خطأ' : 'Error', state.language === 'ar' ? 'غير مسجل الدخول' : 'Not logged in', 'error');
-      return;
-    }
-    const id = String(credentialId || '').trim();
-    if (!id) return;
-    const user = state.users.find(u => u && !u._deleted && u.id === state.currentUser.id);
-    if (!user) return;
-    const keys = Array.isArray(user.passkeys) ? user.passkeys : [];
-    const next = keys.filter(k => k && k.id !== id);
-    const saved = await updateRecord(state.users, user.id, { passkeys: next });
-    if (!saved) return;
-    showNotification(state.language === 'ar' ? 'تم الحذف' : 'Removed', state.language === 'ar' ? 'تم حذف مفتاح المرور' : 'Passkey removed', 'success');
-    render();
-  } catch (e) {
-    console.error('removePasskey error:', e);
-    showNotification(state.language === 'ar' ? 'خطأ' : 'Error', e.message || (state.language === 'ar' ? 'فشل حذف مفتاح المرور' : 'Failed to remove passkey'), 'error');
   }
 }
 
@@ -5623,9 +5414,11 @@ const idbSync = {
 };
 // Set when a boot without IndexedDB took a marked (newest) snapshot: saveState keeps it marked.
 let _inlineSnapshotAdopted = false;
-// Collections start-up took from the snapshot that no IndexedDB write has saved yet: until a flush
-// writes them the snapshot is their only copy, so saveState keeps the collections in it, marked.
+// Collections the snapshot holds that no IndexedDB write has saved yet: until a flush writes them
+// the snapshot is their only copy, so saveState keeps the collections in it, marked.
 const _inlineUnsavedCollections = new Set();
+// Collections IndexedDB wrote after saveState stored the snapshot: a marked copy of one is older.
+const _idbWrittenSinceSave = new Set();
 
 function resetDirtyCollectionQueueForScopeChange() {
   if (idbSync.timer) clearTimeout(idbSync.timer);
@@ -5873,7 +5666,7 @@ async function flushDirtyCollections() {
         // The save reports a dead connection as a refusal: hand it to the recovery below.
         if (saved === false && _idbConnectionLost) throw Object.assign(new Error('IndexedDB connection lost'), { name: 'InvalidStateError' });
         if (saved === false) failed.push(name);
-        else written.push(name);
+        else { written.push(name); _idbWrittenSinceSave.add(name); }
       } catch (e) {
         // iOS force-closed the connection (dead but truthy handle): null it so
         // saveState() keeps collections in the snapshot, then reopen below.
@@ -6038,6 +5831,8 @@ function saveState() {
       // and loadState honors it only under the marker it was saved with.
       const partial = PERSISTED_COLLECTIONS.filter(_collectionChangesUnsaved);
       if (partial.length > 0) toSave._collectionsInlinePartial = { at: stamp, names: partial };
+      // Without IndexedDB none is written: a reopened connection keeps them until a flush does.
+      if (!db) PERSISTED_COLLECTIONS.forEach(key => partial.includes(key) || _inlineUnsavedCollections.add(key));
     }
     // The studio shell must never rewrite the manager's remembered page.
     if (typeof IS_STUDIO_SHELL !== 'undefined' && IS_STUDIO_SHELL) {
@@ -6090,6 +5885,7 @@ function saveState() {
     }
 
     localStorage.setItem('albayan_complete_state', dataString);
+    _idbWrittenSinceSave.clear();
     // Storage-eviction sentinel: in local mode with real data, leave a cookie
     // behind so a later browser wipe of localStorage+IndexedDB (Safari ITP,
     // Chrome storage pressure) is distinguishable from a genuine first run.
@@ -6102,7 +5898,7 @@ function saveState() {
       // CRITICAL: without IndexedDB, this localStorage snapshot is the ONLY
       // persisted copy of the business data. Overwriting it with a reduced,
       // collection-less snapshot would destroy that copy — so in no-IDB mode
-      // we keep the last good snapshot untouched and just warn the user.
+      // we keep the last good snapshot and just warn the user.
       if (!db) {
         console.warn('Storage quota exceeded and IndexedDB is unavailable — keeping the previous snapshot to protect data.');
         try {
@@ -6114,21 +5910,28 @@ function saveState() {
             'error'
           );
         } catch (_) {}
-        return;
       }
       // IndexedDB holds every audit log: retry the same snapshot with fewer, never a short list of keys
       // (it lost the local recovery key, mode override and server markers only this snapshot holds).
       for (const keepLogs of [50, 0]) {
-        if (!sanitizedToSave) break;
+        if (!sanitizedToSave || !db) break;
         try {
           sanitizedToSave.logs = Security.sanitizeObject(state.logs.slice(0, keepLogs));
           localStorage.setItem('albayan_complete_state', JSON.stringify(sanitizedToSave));
+          _idbWrittenSinceSave.clear();
           _maybeSetHadDataSentinel();
           return;
-        } catch (e) {
-          // Still over the quota: the previous snapshot stays (a marked one still wins next start).
-        }
+        } catch (e) {}
       }
+      // Still over the quota: the previous snapshot stays, minus copies IndexedDB has written since.
+      if (_idbWrittenSinceSave.size) try {
+        const prior = JSON.parse(localStorage.getItem('albayan_complete_state'));
+        if (prior?._collectionsInline) {
+          _idbWrittenSinceSave.forEach(k => delete prior[k]);
+          localStorage.setItem('albayan_complete_state', JSON.stringify(prior));
+        }
+        _idbWrittenSinceSave.clear();
+      } catch (_) {}
     } else {
       // Only show error for non-quota issues
     }
@@ -6351,6 +6154,8 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
   if (hidden) for (const name of PERSISTED_COLLECTIONS) legacy[name] = withHidden(name, legacy[name]);
   // Without IndexedDB nothing can complete what the snapshot calls incomplete: it stays so.
   if (!hadConnection && legacy._collectionsInline && getCollectionStorageScope() === 'local') {
+    // What it left out (IndexedDB wrote it) is unread at an inconclusive boot: incomplete too.
+    if (window.__albayanIdbOpenInconclusive === true) PERSISTED_COLLECTIONS.forEach(name => Array.isArray(legacy[name]) || partial.add(name));
     partial.forEach(name => _inlinePartialCollections.add(name));
   }
   let connectionLost = false;
@@ -6359,6 +6164,8 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
   // and warns. Another tab holding the writer lock is no refusal: that tab saves.
   const resave = async (name) => {
     _idbConnectionLost = false;
+    // The writer loops to the stored chunk count unchecked: a huge one is protected instead.
+    if ((await idbGet(DATA_STORE_NAME, getCollectionMetaKey(name)).catch(() => null))?.chunkCount > 1e5) { markCollectionCorrupted(name); _notifyCollectionCorruption(name); return false; }
     if (await saveCollectionToIndexedDB(name, state[name]) !== false || isAnotherTabWriter()) return true;
     _inlineUnsavedCollections.add(name);
     if (_idbConnectionLost) {
@@ -6383,7 +6190,8 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
       continue;
     }
 
-    if (db) {
+    // The newest copy wins anyway: a failed read must not leave it flagged and unwritten.
+    if (db && !newestInline(name)) {
       try {
         loaded = await loadCollectionFromIndexedDB(name);
       } catch (e) {
@@ -7397,9 +7205,9 @@ function showNotification(title, message, type = 'info', action = null) {
   const notifKey = `${type}|${title}|${message}`.slice(0, 400);
   const existing = Array.from(container.children).find(el => el.dataset && el.dataset.notifKey === notifKey);
   const act = action && action.label && typeof action.run === 'function' ? action : null;
-  // An action belongs to the record of THIS message: an identical message still on screen (the same amount
-  // collected on another receipt a moment ago) is replaced, never reused with its earlier action.
-  if (existing && act) {
+  // An action belongs to the record of its own message: an identical message still on screen (the same amount
+  // collected on another receipt a moment ago) is replaced when either offers one, never reused with its action.
+  if (existing && (act || existing.querySelector('.notification-action'))) {
     if (existing._hideTimer) clearTimeout(existing._hideTimer);
     existing.remove();
   } else if (existing) {
@@ -7772,11 +7580,8 @@ function _localLegacyDueMinor(ad) {
   const lyd = Number(rawLocal);
   if (!Number.isFinite(lyd) || lyd < 0) throw new Error('Stored funding amount is invalid');
   if (lyd === 0) return 0;
-  if (typeof ad?.exchangeRate === 'boolean') throw new Error('Stored funding exchange rate is invalid');
-  const rate = Number(ad?.exchangeRate);
-  if (!Number.isFinite(rate) || rate <= 0) throw new Error('Stored funding exchange rate is invalid');
-  if (rate <= 0.001 || rate === 1) return 0;  // the 0.001 sentinel / an unset rate never converts (mirrors _financial_ad_due_usage)
-  return _localFundingMinor(lyd / rate);
+  if (!_oldLydRateTrusted(ad?.exchangeRate)) return 0;  // no trusted rate is $0, never a refusal (_financial_legacy_lyd_due_minor)
+  return _localFundingMinor(lyd / Number(ad.exchangeRate));
 }
 
 // u1#3: the receipt of an old Not Paid Driver/In-Shop debt kept ONLY in dueAmountToUseLYD, no trusted rate, else ''.
@@ -8162,6 +7967,10 @@ function planLocalReceiptDebtAdUpdates(receiptId, nextReceipt = null) {
     const due = _localFundingMap(ad.dueAllocations);
     for (const key of due.keys()) {
       if (String(key) !== rid) throw new Error('A receipt funding an ad that owes another receipt must remain paid');
+    }
+    const legacyRid = _legacyDueReceiptIdForAd(ad);  // a rowless old debt kept only as the scalar mirror is debt too, as the server
+    if (!due.size && legacyRid && legacyRid !== rid && _localLegacyDueMinor(ad) > 0) {
+      throw new Error('A receipt funding an ad that owes another receipt must remain paid');
     }
     due.set(rid, (due.get(rid) || 0) + moved);
 
@@ -8900,6 +8709,10 @@ const PLATFORM_ADMIN_ONLY_VIEWS = new Set(['services-hub', 'control-center', 'sm
 const VIEW_PERMISSION_MODULES = {
   collect: 'receipts',
   reminders: 'customers',
+  // Tracking screens: each one checks the rest of what it shows itself (as Collect does).
+  today: 'receipts',
+  alerts: 'receipts',
+  statement: 'customers',
   'control-center': 'analytics',
   analytics: 'analytics',
   customers: 'customers',
@@ -9354,6 +9167,7 @@ const _SERVER_REFUSAL_AR = [
   ['Cannot reset the password of a user who holds permissions you do not', 'لا يمكنك تغيير كلمة مرور مستخدم يملك صلاحيات لا تملكها.'],
   ["Reassign a paid receipt's customer", 'وصل له رصيد أو إعلانات لا يتغير عميله بالتعديل؛ استخدم تحويل رصيد الوصل.', 'A receipt with money or ads keeps its customer; use a receipt balance transfer.'],
   ['A canceled receipt the company already covered', 'غطّت الشركة هذا الوصل الملغى فلا يُعاد فتحه؛ سجّل وصلاً جديداً.'],
+  ['Receipt status must be Paid, Not Paid, Canceled or Lost', 'حالة الوصل غير معروفة. اختر: مدفوع أو غير مدفوع أو ملغي أو مفقود، ثم احفظ.', 'This receipt status is not known. Choose Paid, Not Paid, Canceled or Lost, then save.'],
   ['The company already covered', 'لا يمكن أن يقل مبلغ الوصل عن المبلغ الذي غطّته الشركة منه.'],
   ['This receipt is partly covered by the company', 'هذا الوصل مغطّى جزئياً من الشركة: سجّل مبلغ الوصل الكامل أو المبلغ الصافي الذي دفعه العميل فعلاً.'],
   ['Insufficient available receipt balance', 'رصيد الوصل المتاح لا يكفي.'],
@@ -10453,12 +10267,14 @@ let _sessionCache = { user: null, timestamp: 0, cacheDurationMs: 10000, identity
 let _sessionRequest = null;
 let _authMeRequestGeneration = 0;
 
-async function apiListUsersForUi() {
+async function apiListUsersForUi(force = false) {
   const identity = getServerSessionIdentity();
+  // Copies: state.users rows are edited in place, and a refused edit must not reach the cache.
+  const copy = () => JSON.parse(JSON.stringify(_usersListCache.data ?? null));
   // Return cached data if fresh (within 30 seconds)
   const now = Date.now();
-  if (_usersListCache.identity === identity && _usersListCache.data && (now - _usersListCache.timestamp) < _usersListCache.cacheDurationMs) {
-    return _usersListCache.data;
+  if (!force && _usersListCache.identity === identity && _usersListCache.data && (now - _usersListCache.timestamp) < _usersListCache.cacheDurationMs) {
+    return copy();
   }
   
   // Admins (and users with the users.view or users.managePermissions permission) can access the full
@@ -10473,7 +10289,7 @@ async function apiListUsersForUi() {
       );
       if (serverSessionIdentityChanged(identity)) throw makeSessionChangedError();
       _usersListCache = { data: result, timestamp: now, cacheDurationMs: 30000, identity };
-      return result;
+      return copy();
     } catch (e) {
       if (e?.status !== 403) throw e;
       const result = await withRetry(
@@ -10482,13 +10298,13 @@ async function apiListUsersForUi() {
       );
       if (serverSessionIdentityChanged(identity)) throw makeSessionChangedError();
       _usersListCache = { data: result, timestamp: now, cacheDurationMs: 30000, identity };
-      return result;
+      return copy();
     }
   } catch (e) {
     // On error (either endpoint), return cached data even if stale
     if (_usersListCache.identity === identity && _usersListCache.data) {
       console.warn('[apiListUsersForUi] Using stale cache due to error');
-      return _usersListCache.data;
+      return copy();
     }
     throw e;
   }
@@ -11022,7 +10838,8 @@ async function apiLoadCollectionAll(collection, { forceRefresh = false, includeM
   }
 }
 
-async function apiGetEntity(collection, id, { timeoutMs = 15000 } = {}) {
+// The timer covers the body: a full media record (every photo inline) gets the media budget.
+async function apiGetEntity(collection, id, { timeoutMs = LIGHTWEIGHT_MEDIA_COLLECTIONS.has(collection) ? ADS_STUDIO_MEDIA_TIMEOUT_MS : 15000 } = {}) {
   return await requestValidatedServerEntity(collection, 'get', () =>
     apiJson(`/api/collections/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`, { method: 'GET' }, { timeoutMs })
   );
@@ -11077,7 +10894,7 @@ async function ensureEntityMediaLoaded(collection, id) {
     // A live delta can win while the item GET is in flight. Retry once instead
     // of replacing that newer summary with an older full response.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const entity = await apiGetEntity(name, safeId, { timeoutMs: name === 'adCampaignRequests' ? ADS_STUDIO_MEDIA_TIMEOUT_MS : 15000 });
+      const entity = await apiGetEntity(name, safeId);
       if (serverSessionIdentityChanged(identity)) throw makeSessionChangedError();
       const full = entity?.data ? Security.sanitizeRecord(name, entity.data) : null;
       const latest = findCurrent();
@@ -12220,7 +12037,8 @@ async function serverLoadAllData() {
   // Users list for UI (delivery assignment, etc.)
   if (loadAborted()) return abortedResult();
   try {
-    const usersList = await apiListUsersForUi();
+    // A full load (manual Sync) skips the 30 s cache; a failed read still falls back to it.
+    const usersList = await apiListUsersForUi(true);
     if (loadAborted()) return abortedResult();
     if (Array.isArray(usersList)) {
       // Ensure current user is present and retains permissions
@@ -13691,6 +13509,7 @@ async function serverLiveSyncOnce() {
   const now = Date.now();
   if ((now - (_serverLiveSync.lastUsersSyncAt || 0)) > (SERVER_API.usersSyncIntervalMs || 60000)) {
     _serverLiveSync.lastUsersSyncAt = now;
+    officeAlertsPulse();  // not awaited: the open-alerts count must not hold the sync back
     try {
       const usersBefore = JSON.stringify(state.users || []);
       const usersList = await apiListUsersForUi();
@@ -14585,7 +14404,8 @@ function closeSensitiveAuthenticatedUi() {
     () => _closeCompanyCoverageReceiptPicker(false),
     () => closeMetaInsightsModal(), () => closeMetaAdsConnectionModal(),
     () => closeCommandPalette(), () => closeAnalyticsBreakdown(false), () => closeDollarPurchaseManager(false), () => closeAppAsk(),
-    () => resetAdsStudioSessionState(), () => resetReceiptCustomerRiskWarningState()
+    () => resetAdsStudioSessionState(), () => resetReceiptCustomerRiskWarningState(),
+    () => officeAlertsReset()  // lost access too: alerts read with the old access
   ];
   for (const close of closers) { try { close(); } catch (_) {} }
   for (const id of AUTHENTICATED_DIALOG_IDS) document.getElementById(id)?.remove();
@@ -14674,11 +14494,13 @@ function resetAuthenticatedServerCaches() {
   try { if (typeof _walletPayMethods !== 'undefined') { _walletPayMethods = null; _walletPayRate = null; } } catch (_) {}
   try { if (typeof _chargeWalletIdem !== 'undefined') _chargeWalletIdem = { fingerprint: '', key: '' }; } catch (_) {}
   try { if (typeof _adsStudioChargeIdem !== 'undefined') _adsStudioChargeIdem = { fingerprint: '', key: '' }; } catch (_) {}
+  try { _officeAlerts = { open: 0, read: false, busy: false }; _statementCustomerId = ''; if (typeof trackingReset === 'function') trackingReset(); } catch (_) {}
   try {
     if (typeof _controlCenter === 'object' && _controlCenter) {
       _controlCenter.operations = null; _controlCenter.meta = null; _controlCenter.loadedAt = 0; _controlCenter.error = '';
     }
   } catch (_) {}
+  try { if (typeof resetPlanManagerSession === 'function') resetPlanManagerSession(); } catch (_) {}
 }
 
 function discardPendingServerUserUpdates() {
@@ -14885,7 +14707,11 @@ const VIEW_TO_PATH = {
   'charge-wallet': '/charge-wallet',
   'more': '/more',
   'collect': '/collect',
-  'reminders': '/reminders'
+  'reminders': '/reminders',
+  // Tracking screens (lazy, admin-tools.js: src/12e..12h)
+  'today': '/today',
+  'alerts': '/alerts',
+  'statement': '/statement'
 };
 
 // Reverse map: path to view
@@ -14994,7 +14820,8 @@ function restoreViewStateFromUrl(view) {
     const receiptFilter = params.receipt && Security.isValidRecordId(params.receipt)
       ? String(params.receipt)
       : '';
-    if (customerFilter || receiptFilter) {
+    // A Back that only closes a dialog keeps the filters of the link on show.
+    if ((customerFilter || receiptFilter) && (customerFilter !== state.receiptCustomerFilter || receiptFilter !== state.receiptRecordFilter)) {
       state.receiptSearch = '';
       state.receiptStatusFilter = 'all';
       state.receiptPaymentFilter = 'all';
@@ -15010,7 +14837,7 @@ function restoreViewStateFromUrl(view) {
     const receiptFilter = params.receipt && Security.isValidRecordId(params.receipt)
       ? String(params.receipt)
       : '';
-    if (receiptFilter) {
+    if (receiptFilter && receiptFilter !== state.adReceiptFilter) {
       state.adSearch = '';
       state.adFilters = { status: 'all', payment: 'all', page: 'all' };
     }
@@ -15075,7 +14902,7 @@ function clearUrlParams(keys) {
 
 // Update browser URL without reload. Carries the view's sub-state (Clothes
 // tab, service id) so the address always reproduces the screen you are on.
-function updateUrlForView(view, replace = false) {
+function updateUrlForView(view, replace = false, sentinel = false) {
   // The studio shell lives at ONE address: never rewrite to manager paths.
   const path = IS_STUDIO_SHELL
     ? (window.location.pathname || '/studio')
@@ -15097,6 +14924,8 @@ function updateUrlForView(view, replace = false) {
   const entry = { view };
   try { if (view === 'ads-studio' && window.history.state && window.history.state.studioV2) entry.studioV2 = window.history.state.studioV2; } catch (_) {}
   if (samePlace) {
+    // A drawer/palette pick of this same screen consumes its sentinel (replaced, it made Back a dead press).
+    if (sentinel && _overlaySentinelDepth > 0) { _overlaySentinelDepth--; consumeOverlayHistoryEntry(); return; }
     try { window.history.replaceState(entry, '', newUrl); } catch (_) {}
     return;
   }
@@ -15271,7 +15100,9 @@ function restoreModalFromUrl() {
       // own reset (a hand-kept copy here missed the Ads Studio customer preset,
       // the mixed-receipt target, the carried-receipt mode and the Clothes drafts).
       resetClosedModalState(false);
-      document.querySelectorAll('#app-modal').forEach(el => el.remove());
+      // A question (answered Cancel), the duplicate warning and the ad edit history above the form go with it.
+      closeAppAsk();
+      document.querySelectorAll('#app-modal, #duplicate-receipt-warning, #edit-history-modal').forEach(el => el.remove());
     }
   }
 }
@@ -15356,7 +15187,7 @@ function navigateToInternal(view, pushHistory = true) {
       // and Back from the new view returns to the pre-overlay screen in one
       // press. See the overlay history model in 01b-mobile-runtime.js.
       const consumesOverlaySentinel = !!(window.history.state && window.history.state.overlaySentinel);
-      updateUrlForView(view, consumesOverlaySentinel);
+      updateUrlForView(view, consumesOverlaySentinel, consumesOverlaySentinel);
     }
   }
   
@@ -15706,19 +15537,21 @@ document.addEventListener('keydown', (e) => {
   else dialog.remove();
 }, true);
 
-// The photo preview and the main-photo picker open ABOVE a form. Take Escape here, in capture phase,
-// so one press closes only the top layer and never the form underneath (which lost everything typed).
+// The photo preview, main-photo picker, duplicate-number warning and edit history open ABOVE a form. Take Escape here,
+// in capture phase, so one press closes only the top layer and never the form underneath (which lost everything typed).
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || state.commandPaletteOpen || document.getElementById('app-ask')) return;
   const viewer = document.getElementById('receipt-photo-viewer');
   const picker = viewer ? null : document.getElementById('ad-primary-photo-picker');
-  if (!viewer && !picker) return;
+  const layer = document.querySelector('#duplicate-receipt-warning, #edit-history-modal');
+  if (!viewer && !picker && !layer) return;
   e.preventDefault();
   e.stopImmediatePropagation();
   if (viewer) {
     if (typeof closeReceiptPhotoViewer === 'function') closeReceiptPhotoViewer();
     else viewer.remove();
-  } else if (typeof closeAdPrimaryPhotoPicker === 'function') closeAdPrimaryPhotoPicker();
+  } else if (!picker) layer.remove();
+  else if (typeof closeAdPrimaryPhotoPicker === 'function') closeAdPrimaryPhotoPicker();
   else picker.remove();
 }, true);
 
@@ -15993,6 +15826,7 @@ function getAdActualSpendUSDLite(ad) {
 let _lastRenderedView = null;
 let _lastRenderedUserId = null;
 let _lastFrameTab = '';  // the system section the sidebar marked at the last draw
+let _lastFrameAccess = null;  // the access the frame was drawn for
 let _renderInProgress = false;
 let _savedScrollPosition = { top: 0, left: 0 };
 let _resetScrollOnNextRender = false;
@@ -16106,6 +15940,8 @@ function render() {
     if (isLoggedIn) {
       // The gate may redirect away from a view the current user cannot open.
       enforceSecretFeaturesGate();
+      // An access change (live sync): staff leave "No access", and the frame is drawn again below.
+      if (state.currentView === 'no-access' && !isCurrentUserAdmin()) state.currentView = getAlbayanManagerLandingViewForUser(state.currentUser);
     }
     const currentView = state.currentView;
     const currentUserId = state.currentUser?.id;
@@ -16113,10 +15949,11 @@ function render() {
     // A system's sections are lines of the sidebar: when its list or its current section changes (a tab
     // picked inside the page, Back, the bundle arriving, its gate), the frame is drawn again with it.
     const frameTab = currentView === 'clothes-system' && typeof clothesFrameSections === 'function' ? String(clothesFrameSections()) : '';
+    const access = Security.stableJson([state.currentUser?.role, state.currentUser?.permissions, state.currentUser?.subscriptions || []]);
     // Check if we can do a partial update (same view, same user)
     const canPartialUpdate = _lastRenderedView === currentView &&
                              _lastRenderedUserId === currentUserId &&
-                             _lastFrameTab === frameTab &&
+                             _lastFrameTab === frameTab && (_lastFrameAccess ?? access) === access &&
                              isLoggedIn;
 
     // Preflight a same-view update before any layout lock or DOM work: identical HTML (the usual
@@ -16257,6 +16094,7 @@ function render() {
 
       _lastRenderedView = currentView;
       _lastFrameTab = frameTab;
+      _lastFrameAccess = access;
       _lastRenderedUserId = currentUserId;
     }
 
@@ -17213,7 +17051,10 @@ function getWorkspaceViewTitle(view = state.currentView) {
   const custom = {
     more: state.language === 'ar' ? 'المزيد' : 'More',
     collect: state.language === 'ar' ? 'تحصيل دين' : 'Collect a debt',
-    reminders: state.language === 'ar' ? 'التذكيرات' : 'Reminders'
+    reminders: state.language === 'ar' ? 'التذكيرات' : 'Reminders',
+    today: state.language === 'ar' ? 'ملخص اليوم' : 'Daily summary',
+    alerts: state.language === 'ar' ? 'التنبيهات' : 'Alerts',
+    statement: state.language === 'ar' ? 'كشف حساب' : 'Statement'
   }[view] || platformViewName(view);
   if (custom) return custom;
   const key = keyByView[view];
@@ -17447,7 +17288,7 @@ function renderSidebar() {
   const group = (label, lines) => lines ? `<section class="workspace-nav-group"><h2>${label}</h2>${lines}</section>` : '';
   const manager =
     group(isAr ? 'مساحة العمل' : 'Workspace', line('analytics', 'layout-dashboard', t('analytics')) + line('customers', 'smile', t('customers')) + line('receipts', 'receipt', t('receipts')) + line('pages', 'file-text', t('pages')) + line('ads', 'megaphone', t('ads'))) +
-    group(isAr ? 'العمليات' : 'Operations', line('delivery-dashboard', 'layout-dashboard', t('dashboard'), isDeliveryRole(user.role)) + line('deliveries', 'truck', t('deliveries')) + line('reconciliation', 'clipboard-check', t('jobReconciliation')) + line('collect', 'hand-coins', isAr ? 'تحصيل دين' : 'Collect a debt', collect) + line('reminders', 'bell-ring', isAr ? 'التذكيرات' : 'Reminders', collect && can('customers', 'viewContacts'))) +
+    group(isAr ? 'العمليات' : 'Operations', line('delivery-dashboard', 'layout-dashboard', t('dashboard'), isDeliveryRole(user.role)) + line('today', 'calendar-check', isAr ? 'ملخص اليوم' : 'Daily summary') + line('deliveries', 'truck', t('deliveries')) + line('reconciliation', 'clipboard-check', t('jobReconciliation')) + line('collect', 'hand-coins', isAr ? 'تحصيل دين' : 'Collect a debt', collect) + line('reminders', 'bell-ring', isAr ? 'التذكيرات' : 'Reminders', collect && can('customers', 'viewContacts')) + line('alerts', 'bell', isAr ? 'التنبيهات' : 'Alerts')) +
     group(isAr ? 'الإدارة' : 'Administration', line('users', 'users', t('users')) + line('audit', 'file-clock', t('auditLogs')) + line('settings', 'settings', t('settings')));
   // [first screen, icon, name]; an area is listed only for an account that may open it.
   const areas = [
@@ -17534,6 +17375,10 @@ function renderView() {
     case 'more': return renderMoreView();
     case 'collect': return renderCollectView();
     case 'reminders': return renderRemindersView();
+    case 'today': case 'alerts': case 'statement':
+      if (typeof renderTrackingView === 'function') return renderTrackingView(state.currentView);
+      ensureAdminToolsLoaded();
+      return renderAdminToolsLoadingState();
     case 'plans': return renderPlansView();
     case 'charge-wallet': return renderChargeWalletView();
     case 'analytics': return renderAnalyticsView();
@@ -17763,7 +17608,7 @@ function renderAnalyticsView() {
   // usage and outgoing transfers, and the transfer-in receipt carries the
   // moved money on the target side — summing remaining keeps transfers
   // availability-neutral (source −X, target +X).
-  const allPaidInclTransfers = receipts.filter(r => (r.status || '').toLowerCase() === 'paid');
+  const allPaidInclTransfers = receipts.filter(r => getReceiptPaymentState(r) === 'paid');
   let totalUsedFromReceipts = 0;
   const _usageIndex = buildReceiptUsageAdIndex(state.ads);  // one ads pass instead of one per paid receipt
   const availableReceiptBalance = Math.max(allPaidInclTransfers.reduce((sum, r) => {
@@ -18389,11 +18234,11 @@ function renderCustomersGrid(customers, statsIndex, duplicateCustomerIds, totalC
                            6411 balance while 6411.10 was actually owed. -->
                       <div class="text-center p-1.5 bg-slate-50 dark:bg-slate-800/50 rounded-lg">
                         <div class="text-[10px] text-slate-400">${isAr ? 'المصروف' : 'Spent'}</div>
-                        <div class="customer-money-cell font-bold text-slate-700 dark:text-slate-300">${fmt2(stats.totalSpentLYD)}</div>
+                        <div class="customer-money-cell font-bold text-slate-700 dark:text-slate-300">${fmt2(Math.round(stats.totalSpentLYD * 100) / 100)}</div>
                       </div>
                       <div class="text-center p-1.5 bg-emerald-50 dark:bg-emerald-900/20 rounded-lg">
                         <div class="text-[10px] text-emerald-600">${isAr ? 'المدفوع' : 'Paid'}</div>
-                        <div class="customer-money-cell font-bold text-emerald-600">${fmt2(stats.totalPaidLYD)}</div>
+                        <div class="customer-money-cell font-bold text-emerald-600">${fmt2(Math.round(stats.totalPaidLYD * 100) / 100)}</div>
                       </div>
                       <div class="text-center p-1.5 ${stats.balanceLYD >= 0 ? 'bg-blue-50 dark:bg-blue-900/20' : 'bg-rose-50 dark:bg-rose-900/20'} rounded-lg">
                         <div class="text-[10px] ${stats.balanceLYD >= 0 ? 'text-blue-600' : 'text-rose-600'}">${isAr ? 'الرصيد' : 'Balance'}</div>
@@ -18695,7 +18540,7 @@ function renderReceiptsView() {
       const tempNo = foldSearchText(receipt.tempReceiptNo || '');
       const phoneNumber = canSearchReceiptContacts ? foldSearchText(receipt.phoneNumber || '') : '';
       const numTerm = receiptSearchTerm.replace(/^#/, '') || receiptSearchTerm;          // cards show "#1234"
-      const digitsTerm = receiptSearchTerm.replace(/\D/g, '').replace(/^0+/, '');
+      const digitsTerm = _phoneLikeSearchDigits(receiptSearchTerm).replace(/^0+/, '');
       const phoneKeyHit = canSearchReceiptContacts && digitsTerm.length >= 4 && String(normalizeCustomerPhoneKey(receipt.phoneNumber || '') || '').includes(digitsTerm);
       if (!customerName.includes(receiptSearchTerm) && !finalNo.includes(numTerm) && !tempNo.includes(numTerm) && !phoneNumber.includes(receiptSearchTerm) && !phoneKeyHit) {
         return false;
@@ -18705,10 +18550,12 @@ function renderReceiptsView() {
   });
   // Each quick filter's count is the length of the list it opens (applyReceiptQuickFilter).
   const receiptTabCounts = [filteredReceipts.length, 0, 0, 0];
+  // A Canceled, Lost or Destroyed receipt that never held money has nothing to collect.
+  const toCollect = r => _receiptCollectedFraction(r) < 1 && (r.isPaid === true || !['canceled', 'lost'].includes(getReceiptPaymentState(r)));
   filteredReceipts.forEach(receipt => {
     if (getReceiptPaymentState(receipt) === 'not_paid') receiptTabCounts[1]++;
     if (getReceiptDebtType(receipt) !== 'none') receiptTabCounts[2]++;
-    if (_receiptCollectedFraction(receipt) < 1) receiptTabCounts[3]++;
+    if (toCollect(receipt)) receiptTabCounts[3]++;
   });
   filteredReceipts = filteredReceipts.filter(receipt => {
     // Status filter
@@ -18757,7 +18604,7 @@ function renderReceiptsView() {
     // Collected filter
     if (state.receiptCollectedFilter !== 'all') {
       // Partly collected = not collected yet.
-      if ((_receiptCollectedFraction(receipt) >= 1) !== (state.receiptCollectedFilter === 'collected')) return false;
+      if (state.receiptCollectedFilter === 'collected' ? _receiptCollectedFraction(receipt) < 1 : !toCollect(receipt)) return false;
     }
     
     return true;
@@ -18995,9 +18842,10 @@ function renderReceiptsView() {
           const displayedUsedUSD = hasCustomerDebt
             ? (Math.max(Number(usage.usedUSD || 0) - companyRowsUSD, 0) || debtFallbackUSD)
             : Number(usage.usedUSD || 0);
+          // A Canceled/Lost receipt or a released delivery funds no ad: no credit is left on it.
           const displayedRemainingUSD = hasCustomerDebt
             ? Math.max(Number(collectionTarget.amountUSD || 0) - displayedUsedUSD, 0)
-            : Number(usage.remainingUSD || 0);
+            : (receiptDebtType !== 'none' || getReceiptPaymentState(receipt) === 'paid' ? Number(usage.remainingUSD || 0) : 0);
           const remainingLYD = displayedRemainingUSD * fxRate;
 
           // Live user name → deleted-user tombstone → the record's own
@@ -19761,7 +19609,7 @@ function renderAdsView() {
                 const customer = customersById.get(ad.customerId);
                 // Gate Edit/Delete to match editAd/deleteAd (canActOnRecord on
                 // ad.creatorId) so view-only roles don't see dead buttons.
-                const canEditThisAd = canActOnRecord('ads', 'edit', ad.creatorId);
+                const canEditThisAd = canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId);
                 const canDeleteThisAd = canActOnRecord('ads', 'delete', ad.creatorId);
                 const adPhotoCount = getAdPhotoCount(ad);
                 const paymentState = getAdPaymentState(ad);
@@ -20112,7 +19960,7 @@ function renderDeliveriesView(logOnly) {
       const rawPhone = d.phoneNumber || customer?.phones?.[0] || '';
       const phoneText = (rawPhone && typeof rawPhone === 'object') ? String(rawPhone.number || rawPhone.phone || rawPhone.phoneNumber || rawPhone.value || '') : String(rawPhone);
       const phone = foldSearchText(phoneText);
-      const digitsTerm = term.replace(/\D/g, '').replace(/^0+/, '');
+      const digitsTerm = _phoneLikeSearchDigits(term).replace(/^0+/, '');  // 'D1891' is no phone
       const phoneKeyHit = digitsTerm.length >= 4 && String(normalizeCustomerPhoneKey(phoneText) || '').includes(digitsTerm);
       // A delivered job is found by its paper number too, not only the temporary D-number ('#4521' as well).
       const numberHit = [d.tempReceiptNo, d.finalReceiptNo, d.serialNumber].some(n => n && foldSearchText(n).includes(numTerm));
@@ -20210,7 +20058,7 @@ function renderDeliveriesView(logOnly) {
             : `<label class="ops-status-editor"><span class="sr-only">${isAr ? 'الحالة' : 'Status'}</span><select onchange="updateDeliveryStatus('${safeId}', this.value)" class="ops-select">${statusChoices.map(s => `<option value="${esc(s)}" ${ad.deliveryStatus === s ? 'selected' : ''}>${trStatus(s)}</option>`).join('')}</select></label>`}
           <button type="button" onclick="showDeliveryDetails('${safeId}')" class="ops-button ops-button--quiet"><i data-lucide="arrow-up-right" class="w-4 h-4"></i><span>${isAr ? 'التفاصيل' : 'Details'}</span></button>
           ${canShareDeliveryReceiptToWhatsApp(ad) ? `<button type="button" data-receipt-id="${safeId}" onclick="showDeliveryWhatsAppPrompt(this.dataset.receiptId, this)" class="ops-button ops-button--whatsapp" title="${isAr ? 'مشاركة على واتساب' : 'Share to WhatsApp'}" aria-label="${isAr ? 'مشاركة معلومات التوصيل على WhatsApp' : 'Share delivery information to WhatsApp'}"><i data-lucide="message-circle" class="w-4 h-4"></i><span>WhatsApp</span></button>` : ''}
-          ${active ? `<button type="button" onclick="openDeliveryCancelModal('${safeId}')" class="ops-button ops-button--quiet ops-button--danger"><i data-lucide="x-circle" class="w-4 h-4"></i><span>${t('cancel')}</span></button>` : ''}
+          ${active && (statusChoices.includes('Canceled') || canDoDeliveryAction('assign', ad.id)) ? `<button type="button" onclick="openDeliveryCancelModal('${safeId}')" class="ops-button ops-button--quiet ops-button--danger"><i data-lucide="x-circle" class="w-4 h-4"></i><span>${t('cancel')}</span></button>` : ''}
           ${canAssign && String(ad.deliveryStatus || '') !== 'Delivered' && statusChoices.includes('Office') ? `<button type="button" onclick="removeDeliveryMission('${safeId}')" class="ops-button ops-button--icon ops-button--danger" title="${isAr ? 'حذف المهمة' : 'Delete Mission'}" aria-label="${isAr ? 'حذف المهمة' : 'Delete Mission'}"><i data-lucide="trash-2" class="w-4 h-4"></i></button>` : ''}
         </footer>
       </article>`;
@@ -20425,17 +20273,19 @@ async function checkStuckDeliveries() {
   const hoursInput = await appPrompt(isAr ? 'البحث عن توصيلات عالقة لأكثر من كم ساعة؟ (الافتراضي: 72 = 3 أيام)' : 'Find deliveries stuck for more than how many hours? (default: 72 = 3 days)', '72');
   if (!hoursInput) return;
 
-  const hours = parseInt(normalizeDigitsAscii(String(hoursInput || '')), 10);
+  let hours = parseInt(normalizeDigitsAscii(String(hoursInput || '')), 10);
   if (isNaN(hours) || hours < 1) {
     showNotification(isAr ? 'خطأ في التحقق' : 'Validation Error', isAr ? 'الحد الأدنى ساعة واحدة' : 'Minimum 1 hour required', 'error');
     return;
   }
-  
+  const identity = getServerSessionIdentity();
   try {
     // apiJson sends the session cookie and handles timeouts/errors. Local mode checks this device's receipts.
     const result = isServerModeEnabled()
       ? await apiJson('/api/deliveries/check-stuck', { method: 'POST', body: { hours_threshold: hours } }, { timeoutMs: 30000 })
       : _localStuckDeliveries(hours);
+    if (!state.currentUser || serverSessionIdentityChanged(identity)) return;  // an answer after sign-out
+    hours = Number(result.hours_threshold) || hours;  // the check caps them at 720
 
     if (result.stuck_count === 0) {
       showNotification(isAr ? 'كل شيء جيد!' : 'All Good!', isAr ? `لا توجد توصيلات عالقة لأكثر من ${hours} ساعة` : `No deliveries stuck for more than ${hours} hours`, 'success');
@@ -21132,6 +20982,8 @@ function openDeliveryCancelModal(itemId) {
   } else if (!roleLower) {
     showNotification(isAr ? 'رفض الوصول' : 'Access Denied', isAr ? 'يرجى تسجيل الدخول' : 'Please login', 'error');
     return;
+  } else if (!can('deliveries', 'assign') && !canActOnRecord(receipt ? 'receipts' : 'ads', 'edit', item.createdBy || item.creatorId)) {
+    return denyDeliveryAction();  // as updateDeliveryStatus
   }
 
   if (String(item.deliveryStatus || '') === 'Delivered') {
@@ -21488,8 +21340,8 @@ function renderReconciliationView() {
                       label: isAr ? 'انتهى' : 'Ended'
                     };
               const informedBy = state.users.find(u => String(u.id) === String(ad.remainingCustomerInformedBy || ''));
-              const reconCustomer = Security.escapeHtml(customer?.name || (isAr ? 'العميل' : 'the customer'));
-              const reconWords = reconciliationWords(remainingUSD, customer?.name || (isAr ? 'العميل' : 'the customer'), hasSavedSpend);
+              const reconCustomer = Security.escapeHtml(customer?.name || ad.customerName || (isAr ? 'العميل' : 'the customer'));
+              const reconWords = reconciliationWords(remainingUSD, customer?.name || ad.customerName || (isAr ? 'العميل' : 'the customer'), hasSavedSpend);
               const informedDetails = informed
                 ? [
                     informedBy?.name || '',
@@ -21501,7 +21353,7 @@ function renderReconciliationView() {
                   <span class="ops-record-icon" aria-hidden="true"><i data-lucide="megaphone" class="w-5 h-5"></i></span>
                   <div class="ops-record-identity">
                     <p class="ops-eyebrow">${isAr ? 'إعلان' : 'Ad'} <bdi>#${Security.escapeHtml(String(ad.displayNumber || adNumbers.get(id) || id))}</bdi></p>
-                    <h2>${Security.escapeHtml(customer?.name || (isAr ? 'عميل غير معروف' : 'Unknown customer'))}</h2>
+                    <h2>${Security.escapeHtml(customer?.name || ad.customerName || (isAr ? 'عميل غير معروف' : 'Unknown customer'))}</h2>
                     <p>${Security.escapeHtml(page?.name || (isAr ? 'بدون صفحة' : 'No page'))}</p>
                     ${ad.metaAdName ? `<p class="ops-ad-name">${Security.escapeHtml(String(ad.metaAdName))}</p>` : ''}
                   </div>
@@ -23426,18 +23278,19 @@ function chargeWalletInstructions(created) {
   const template = entry && entry.instructions ? String(isAr ? entry.instructions.ar : entry.instructions.en) : '';
   const lyd = d.amountMinorLYD ? fmt2(d.amountMinorLYD / 100) : '';
   const usd = String(d.currency || 'USD') === 'USD' ? fmt2(Number(d.amountMinor || 0) / 100) : '';
+  const once = d.maybePaid ? ' ' + hubText(`If you already paid ${d.reference}, do not pay it again.`, `إن كنت دفعت ${d.reference} بالفعل فلا تدفعه مرة أخرى.`) : '';
   // A figure this request does not carry used to read "Pay — LYD": the plain sentence instead (the amount is on the card).
   if (!template || (!lyd && template.includes('{amountLYD}')) || (!usd && template.includes('{amountUSD}'))) {
     return hubText(
       `Pay with reference ${d.reference || ''} — the wallet fills up as soon as the payment is confirmed.`,
       `ادفع بذكر الرمز ${d.reference || ''} — تتعبأ المحفظة فور تأكيد الدفع.`
-    );
+    ) + once;
   }
   return template
     .split('{reference}').join(String(d.reference || ''))
     .split('{amountLYD}').join(lyd)
     .split('{amountUSD}').join(usd)
-    .split('{rate}').join(String(d.lydRate || ''));
+    .split('{rate}').join(String(d.lydRate || '')) + once;
 }
 
 async function chargeWalletCreateRequest() {
@@ -23456,8 +23309,11 @@ async function chargeWalletCreateRequest() {
   render();
   try {
     const method = _chargeWallet.method;  // this press's method (the picker stays live while it is sent)
+    const kept = _chargeWalletIdem.key;
     const idem = chargeWalletIdemKey(amountMinor, currency, _chargeWallet.method);
     let created = await apiWalletPaymentRequestCreate(amountMinor, _chargeWallet.method, idem, currency);
+    // A resent key's waiting request may be the lost one, seen and paid on an Ads Studio wallet: pay it only once.
+    const maybePaid = idem === kept && created?.data?.status === 'pending';
     if (['canceled', 'confirmed'].includes(created?.data?.status)) {
       // The kept key replayed the request of a lost answer, since cancelled or confirmed: never "created"
       // again. The key is spent; a new key makes the new request (once: it finds no older request).
@@ -23466,6 +23322,7 @@ async function chargeWalletCreateRequest() {
     }
     _chargeWalletIdem = { fingerprint: '', key: '' };
     _chargeWallet.created = created && created.data ? created.data : created;
+    if (maybePaid) _chargeWallet.created.maybePaid = true;
     showNotification(hubText('Request created', 'تم إنشاء الطلب'), chargeWalletInstructions(_chargeWallet.created), 'success');
   } catch (e) {
     // A 422's detail is a list (String() gave "[object Object]"): apiJson already made it readable in e.message.
@@ -23930,7 +23787,8 @@ function adminToolsBundleReady() {
 // u1#3: the one way startup code reaches the old-debt dialog. 'price' | 'release' once the ad changed, else false.
 async function resolveAdOldLydDebt(adId, options = {}) {
   const ad = (state.ads || []).find(row => row && !row._deleted && String(row.id) === String(adId));
-  if (!ad || (!options.force && !getAdUnpricedLydDebtReceiptId(ad)) || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) return false;
+  if (!ad || (!options.force && !getAdUnpricedLydDebtReceiptId(ad)) || !canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) return false;
+  if (_adminToolsBundleState === 'failed') { _adminToolsBundleState = 'unloaded'; _adminToolsLastFailureAt = 0; }  // a press retries at once
   try { await ensureAdminToolsLoaded(); } catch (_) {}
   if (typeof resolveAdOldLydDebtNow === 'function') return resolveAdOldLydDebtNow(adId, options);
   const isAr = state.language === 'ar';
@@ -23939,7 +23797,9 @@ async function resolveAdOldLydDebt(adId, options = {}) {
 }
 
 // Views whose HTML changes once the bundle exists (merge buttons, Control Center).
-const _ADMIN_TOOLS_VIEWS = new Set(['control-center', 'ads', 'pages', 'customers', 'analytics']);
+const _ADMIN_TOOLS_VIEWS = new Set(['control-center', 'ads', 'pages', 'customers', 'analytics', 'today', 'alerts', 'statement']);
+// Views that are nothing but this bundle: they show the loading / retry card meanwhile.
+const _ADMIN_TOOLS_CARD_VIEWS = new Set(['control-center', 'today', 'alerts', 'statement']);
 
 function ensureAdminToolsLoaded() {
   if (adminToolsBundleReady()) {
@@ -23962,7 +23822,7 @@ function ensureAdminToolsLoaded() {
       _adminToolsBundleState = 'failed';
       _adminToolsBundlePromise = null;
       _adminToolsLastFailureAt = Date.now();
-      try { if (window.__albayanInitSettled === true && state.currentView === 'control-center') render(); } catch (_) {}
+      try { if (window.__albayanInitSettled === true && _ADMIN_TOOLS_CARD_VIEWS.has(String(state.currentView || ''))) render(); } catch (_) {}
       resolve();
     };
     tag.onload = () => {
@@ -23999,11 +23859,12 @@ function preloadAdminToolsForCurrentUser() {
 
 function renderAdminToolsLoadingState() {
   const isAr = state.language === 'ar';
+  const cc = state.currentView === 'control-center';  // the tracking screens share this card
   if (_adminToolsBundleState === 'failed') {
     return `
       <div class="max-w-md mx-auto mt-16 glass-panel rounded-2xl p-8 text-center" dir="${isAr ? 'rtl' : 'ltr'}">
         <i data-lucide="cloud-off" class="w-10 h-10 mx-auto text-slate-400 mb-3"></i>
-        <p class="font-bold text-slate-800 dark:text-white">${isAr ? 'تعذر تحميل مركز التحكم' : "Couldn't load the Control Center"}</p>
+        <p class="font-bold text-slate-800 dark:text-white">${cc ? (isAr ? 'تعذر تحميل مركز التحكم' : "Couldn't load the Control Center") : (isAr ? 'تعذر تحميل هذه الشاشة' : "Couldn't load this screen")}</p>
         <p class="text-sm text-slate-500 mt-1">${isAr ? 'تحقق من الاتصال ثم أعد المحاولة.' : 'Check your connection and try again.'}</p>
         <button onclick="retryAdminToolsLoad()" class="touch-target mt-4 min-h-11 px-5 py-2.5 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700">${isAr ? 'إعادة المحاولة' : 'Retry'}</button>
       </div>`;
@@ -24011,8 +23872,43 @@ function renderAdminToolsLoadingState() {
   return `
     <div class="max-w-md mx-auto mt-16 glass-panel rounded-2xl p-8 text-center" dir="${isAr ? 'rtl' : 'ltr'}">
       <div class="w-8 h-8 mx-auto mb-3 border-4 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
-      <p class="text-sm text-slate-500">${isAr ? 'جاري تحميل مركز التحكم…' : 'Loading the Control Center…'}</p>
+      <p class="text-sm text-slate-500">${cc ? (isAr ? 'جاري تحميل مركز التحكم…' : 'Loading the Control Center…') : (isAr ? 'جاري التحميل…' : 'Loading…')}</p>
     </div>`;
+}
+
+// TRACKING SCREENS (Daily summary, Alerts, Customer statement) ship in admin-tools.js too
+// (src/12e-tracking-core.js and after). Startup keeps only what must exist before the bundle does.
+let _statementCustomerId = '';   // the customer the Statement screen shows; '' = it asks which one
+function openCustomerStatement(id) {
+  _statementCustomerId = String(id || '');
+  navigateTo('statement');
+}
+
+// Office alerts: the server's count of open alerts (_officeAlerts, src/12d-manager-shell.js), for the
+// More tile and the "Needs you" lists. Read with the users refresh of live sync (about once a minute),
+// never on a timer of its own.
+async function officeAlertsPulse() {
+  if (_officeAlerts.busy || IS_STUDIO_SHELL || !isServerModeEnabled() || !state.currentUser || !shellCanOpen('alerts')) return;  // the Studio has no Alerts screen
+  _officeAlerts.busy = true;
+  const userId = state.currentUser.id;
+  try {
+    const pulse = await apiJson('/api/office-alerts/pulse', { method: 'GET' }, { timeoutMs: 15000 });
+    if (!state.currentUser || state.currentUser.id !== userId) return;   // signed out or switched meanwhile
+    const open = Math.max(0, Math.trunc(Number(pulse?.openCount) || 0));
+    const before = _officeAlerts.open;
+    const grew = _officeAlerts.read && open > before;
+    _officeAlerts.open = open;
+    _officeAlerts.read = true;
+    if (open === before) return;
+    if (typeof officeAlertsOnPulse === 'function') officeAlertsOnPulse(open);
+    const isAr = state.language === 'ar';
+    if (grew && state.currentView !== 'alerts') showNotification(isAr ? 'تنبيه جديد' : 'New Alert', isAr ? `${open} تنبيهات مفتوحة.` : `${open} alerts are open.`, 'warning', { label: isAr ? 'فتح' : 'Open', run: () => navigateTo('alerts') });
+    if (window.__albayanInitSettled === true && ['more', 'analytics', 'alerts', 'control-center'].includes(String(state.currentView || ''))) render();
+  } catch (_) {
+    // A failed read keeps the last count; the next refresh asks again.
+  } finally {
+    _officeAlerts.busy = false;
+  }
 }
 
 // Boot kick: a Control Center deep link downloads the bundle in parallel with
@@ -24102,8 +23998,11 @@ function shellPill(label, tone = 'slate') {
 const SHELL_VIEW_MODULES = Object.freeze({
   'control-center': 'analytics', analytics: 'analytics', customers: 'customers', receipts: 'receipts',
   pages: 'pages', ads: 'ads', deliveries: 'deliveries', reconciliation: 'analytics', users: 'users',
-  audit: 'auditLogs', settings: 'settings', 'clothes-system': 'clothesProducts'
+  audit: 'auditLogs', settings: 'settings', 'clothes-system': 'clothesProducts', today: 'receipts', alerts: 'receipts'
 });
+
+// The open office alerts as the server last counted them (officeAlertsPulse, src/12b0-admin-tools-loader.js).
+let _officeAlerts = { open: 0, read: false, busy: false };
 
 function shellCanOpen(viewId) {
   if (isAdminRole(state.currentUser?.role)) return true;
@@ -24168,6 +24067,8 @@ function shellMoreTiles() {
     { id: 'pages', icon: 'file-text', color: 'from-sky-500 to-blue-500', name: isAr ? 'الصفحات' : 'Pages', sub: isAr ? `${pagesCount} مُدارة` : `${pagesCount} managed` },
     { id: 'ads', icon: 'megaphone', color: 'from-indigo-500 to-violet-500', name: isAr ? 'الحملات الإعلانية' : 'Ad campaigns', sub: isAr ? `${activeAds} نشطة` : `${activeAds} active` },
     { id: 'deliveries', icon: 'truck', color: 'from-emerald-500 to-teal-500', name: isAr ? 'التوصيل' : 'Deliveries', sub: isAr ? `${pendingDeliveries} معلّقة` : `${pendingDeliveries} pending` },
+    { id: 'today', icon: 'calendar-check', color: 'from-blue-500 to-indigo-500', name: isAr ? 'ملخص اليوم' : 'Daily summary', sub: isAr ? 'النقد والوصولات والتوصيل' : 'Cash, receipts, deliveries' },
+    { id: 'alerts', icon: 'bell', color: 'from-amber-500 to-rose-500', name: isAr ? 'التنبيهات' : 'Alerts', sub: isAr ? `${_officeAlerts.open} مفتوحة` : `${_officeAlerts.open} open` },
     { id: 'reconciliation', icon: 'clipboard-check', color: 'from-amber-500 to-orange-500', name: isAr ? 'التسوية' : 'Reconciliation', sub: isAr ? 'النقد اليومي' : 'Daily cash' },
     { id: 'collect', icon: 'hand-coins', color: 'from-rose-500 to-pink-500', name: isAr ? 'تحصيل دين' : 'Collect a debt', sub: isAr ? 'المستحقات والتذكيرات' : 'Debts & reminders', allowed: shellCanCollect() },
     { id: 'users', icon: 'users', color: 'from-blue-500 to-cyan-500', name: isAr ? 'الفريق' : 'Team', sub: isAr ? `${usersCount} أعضاء` : `${usersCount} members` },
@@ -24221,19 +24122,21 @@ function shellMonthCollected(receipts) {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
   const prevStart = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
-  const inWindow = (value, from, to) => { const ts = new Date(value || 0).getTime(); return Number.isFinite(ts) && ts >= from && ts < to; };
+  const nextStart = new Date(now.getFullYear(), now.getMonth() + 1, 1).getTime();
+  // A stored day (YYYY-MM-DD, or with T00:00:00.000Z) is that local day, as trackingDayKey reads it.
+  const inWindow = (value, from, to) => { const day = /^(\d{4}-\d\d-\d\d)(T00:00:00(\.000)?Z)?$/.exec(value), ts = new Date(day ? `${day[1]}T00:00:00` : value || 0).getTime(); return Number.isFinite(ts) && ts >= from && ts < to; };
   const revenueReceipts = (Array.isArray(receipts) ? receipts : []).filter(r => r && !isTransferInReceipt(r) && r.receiptType !== 'CARRIED_BALANCE');
   // "Collected this month" is about when the money came in, not when the
   // receipt was written (a debt collected on the 3rd counts on the 3rd).
   const paidOn = r => (typeof getReceiptPaidDate === 'function' ? getReceiptPaidDate(r) : null) || r.createdAt || r.startDate;
   const cashIn = r => getReceiptPaymentState(r) === 'paid' || (!!r.deliveredAt && String(r.paymentResult || '') === 'UNDERPAID');  // driver-collected cash counts (liquidity rule L8)
-  const paidThisMonth = revenueReceipts.filter(r => cashIn(r) && inWindow(paidOn(r), monthStart, Infinity));
+  const paidThisMonth = revenueReceipts.filter(r => cashIn(r) && inWindow(paidOn(r), monthStart, nextStart));
   const paidLastMonth = revenueReceipts.filter(r => cashIn(r) && inWindow(paidOn(r), prevStart, monthStart));
   const collectedLyd = paidThisMonth.reduce((sum, r) => sum + shellReceiptLyd(r), 0);
   const collectedUsd = paidThisMonth.reduce((sum, r) => sum + (Number(r.amountUSD) || 0), 0);
   const prevLyd = paidLastMonth.reduce((sum, r) => sum + shellReceiptLyd(r), 0);
   const pct = prevLyd > 0 ? Math.round(((collectedLyd - prevLyd) / prevLyd) * 100) : null;
-  return { now, monthStart, inWindow, revenueReceipts, collectedLyd, collectedUsd, pct };
+  return { now, monthStart, nextStart, inWindow, revenueReceipts, collectedLyd, collectedUsd, pct };
 }
 
 // The staff Home starts with "Needs you" (DESIGN.md 7.4): a count, what it is and one button, only
@@ -24261,6 +24164,9 @@ function shellHomeNeeds(statsIndex) {
   if (shellCanOpen('ads')) add('ads-setup', getAdsVisibleToCurrentUser().filter(isMetaAdSetupPending).length, 'warning',
     shellText('ad needs setup', 'إعلان يحتاج استكمال البيانات'), shellText('ads need setup', 'إعلانات تحتاج استكمال البيانات'), shellText('Open ads', 'فتح الإعلانات'),
     "state.adSearch='';state.adReceiptFilter='';state.adFilters={status:'all',payment:'pending_setup',page:'all'};navigateTo('ads')");
+  // Alerts: the open ones (the server's count, read with the users refresh).
+  if (shellCanOpen('alerts')) add('alerts', _officeAlerts.open, 'warning',
+    shellText('alert is open', 'تنبيه مفتوح'), shellText('alerts are open', 'تنبيهات مفتوحة'), shellText('Open alerts', 'فتح التنبيهات'), "navigateTo('alerts')");
   // Reconciliation: "Ads ready for review".
   if (shellCanOpen('reconciliation')) add('reconciliation', getVisibleRecords(state.ads).filter(ad => isAdReadyForReconciliation(ad) && !isAdReconciliationDone(ad)).length, 'info',
     shellText('finished ad is waiting for reconciliation', 'إعلان منتهٍ بانتظار التسوية'), shellText('finished ads are waiting for reconciliation', 'إعلانات منتهية بانتظار التسوية'), shellText('Open', 'فتح'),
@@ -24270,13 +24176,13 @@ function shellHomeNeeds(statsIndex) {
 
 function renderManagerHomeHero(receipts, ads, canViewFinancials) {
   const isAr = state.language === 'ar';
-  const { now, monthStart, inWindow, revenueReceipts, collectedLyd, collectedUsd, pct } = shellMonthCollected(receipts);
+  const { now, monthStart, nextStart, inWindow, revenueReceipts, collectedLyd, collectedUsd, pct } = shellMonthCollected(receipts);
   // Live receipts only, like the analytics Receipts card.
-  const receiptsThisMonth = revenueReceipts.filter(r => !['canceled', 'lost'].includes(getReceiptPaymentState(r)) && inWindow(r.createdAt || r.startDate, monthStart, Infinity)).length;
+  const receiptsThisMonth = revenueReceipts.filter(r => !['canceled', 'lost'].includes(getReceiptPaymentState(r)) && inWindow(r.createdAt || r.startDate, monthStart, nextStart)).length;
   // Same month rule as the analytics breakdown (start date first) and the
   // same "actual spend" as the profit panel when that bundle is loaded.
   const adActual = a => (typeof getAdActualSpendUSDLite === 'function' ? getAdActualSpendUSDLite(a) : getAdSpendUSD(a));
-  const adSpendUsd = (Array.isArray(ads) ? ads : []).filter(a => a && inWindow(a.startDate || a.createdAt, monthStart, Infinity)).reduce((sum, a) => sum + adActual(a), 0);
+  const adSpendUsd = (Array.isArray(ads) ? ads : []).filter(a => a && inWindow(a.startDate || a.createdAt, monthStart, nextStart)).reduce((sum, a) => sum + adActual(a), 0);
   let owedLyd = 0;
   let owedCount = 0;
   // One pass over the customers' money for "Owed" and for the overdue line of "Needs you".
@@ -24367,6 +24273,11 @@ function collectSetFilter(mode) {
   render();
 }
 
+// Still owed (statementUnpaidCount, the overdue alert): a canceled delivery or a receipt the company covered in full owes nothing.
+function shellReceiptOwed(r) {
+  return getReceiptDebtType(r) !== 'none' && !((r.companyCoveredUSD != null || r.customerOutstandingUSD != null) && _receiptCustomerOutstandingUSD(r) <= 0.005);
+}
+
 function shellDebtorRows(index) {
   const statsIndex = index || buildCustomerStatsIndex();
   const now = Date.now();
@@ -24375,7 +24286,7 @@ function shellDebtorRows(index) {
     const stats = getCustomerStats(c.id, statsIndex);
     const view = customerBalanceView(stats);
     if (view.sign >= 0) return;  // the USD balance is the canonical one-pot value (printed below)
-    const unpaid = (statsIndex.receiptsByCustomer.get(String(c.id)) || []).filter(r => r && !r._deleted && getReceiptPaymentState(r) === 'not_paid');
+    const unpaid = (statsIndex.receiptsByCustomer.get(String(c.id)) || []).filter(shellReceiptOwed);
     let oldest = null;
     unpaid.forEach(r => { const ts = new Date(r.createdAt || r.startDate || 0).getTime(); if (Number.isFinite(ts) && ts > 0 && (oldest === null || ts < oldest)) oldest = ts; });
     const ageDays = oldest === null ? null : Math.max(0, Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(oldest).setHours(0, 0, 0, 0)) / TIME_CONSTANTS.MILLISECONDS_PER_DAY));
@@ -24443,7 +24354,7 @@ function renderCollectView() {
 async function openDebtorCollection(customerId) {
   const cid = String(customerId || '');
   const statsIndex = buildCustomerStatsIndex();
-  const unpaid = (statsIndex.receiptsByCustomer.get(cid) || []).filter(r => r && !r._deleted && getReceiptPaymentState(r) === 'not_paid');
+  const unpaid = (statsIndex.receiptsByCustomer.get(cid) || []).filter(shellReceiptOwed);
   const one = unpaid.length === 1 ? unpaid[0] : null;
   if (one && isUnpaidShopReceipt(one) && canActOnRecord('receipts', 'edit', one.createdBy)) {
     await editReceipt(one.id);
@@ -24496,7 +24407,8 @@ function remindDebtor(customerId) {
   if (!can('customers', 'viewContacts')) return;
   const row = shellDebtorRows().find(r => String(r.customer.id) === String(customerId));
   if (!row) return;
-  const phone = (getCustomerPhoneEntries(row.customer).map(entry => entry.value).find(Boolean)) || '';
+  const phones = getCustomerPhoneEntries(row.customer).map(entry => entry.value);
+  const phone = phones.find(value => buildWhatsAppLink(value)) || phones[0] || '';  // the first number WhatsApp can open
   if (!phone) {
     showNotification(shellText('No phone number', 'لا يوجد رقم هاتف'), shellText('Add a phone number to this customer first.', 'أضف رقم هاتف لهذا العميل أولاً.'), 'warning');
     return;
@@ -24523,7 +24435,7 @@ function remindAllOverdue() {
   const log = shellReminderLog();
   const dayAgo = Date.now() - TIME_CONSTANTS.MILLISECONDS_PER_DAY;
   const due = shellDebtorRows().filter(r => r.overdue && !(Number(log[String(r.customer.id)]) > dayAgo));
-  const next = due.filter(r => buildWhatsAppLink(getCustomerPhoneEntries(r.customer).map(entry => entry.value).find(Boolean) || ''));
+  const next = due.filter(r => getCustomerPhoneEntries(r.customer).some(entry => buildWhatsAppLink(entry.value)));
   const skipped = due.length - next.length;
   if (next.length) remindDebtor(next[0].customer.id);
   if (skipped) showNotification(shellText('No usable phone', 'لا يوجد رقم صالح'), shellText(`Skipped ${skipped} overdue customer(s) with no usable phone number.`, `تم تخطي ${skipped} من المتأخرين بلا رقم هاتف صالح.`), 'warning');
@@ -24723,6 +24635,7 @@ function shellDirectoryFact(label, value, tone = '') {
 function shellRecordAction(action, id, label, icon = 'arrow-up-right') {
   const handlers = {
     editCustomer: 'editCustomer(this.dataset.recordId)',
+    customerStatement: 'openCustomerStatement(this.dataset.recordId)',
     receiptAds: 'openReceiptAds(this.dataset.recordId)',
     receiptPhotos: 'openReceiptPhotoViewer(this.dataset.recordId, 0)',
     editReceipt: 'editReceipt(this.dataset.recordId)',
@@ -24888,6 +24801,7 @@ function shellCustomerRow(customer, stats, card, meta = {}) {
   // The card offers the likely next steps. "Pay debt from company funds" (Admin only) is in the details:
   // it was the widest button on every card and is rarely the next step.
   let actions = (meta.linkedReceiptsButton || '') + (meta.linkedPagesButton || '');
+  if (meta.canSeeBalance && shellCanOpen('receipts')) actions += shellRecordAction('customerStatement', id, isAr ? 'كشف حساب' : 'Statement', 'scroll-text');
   if (meta.canEditThisCustomer) actions += shellRecordAction('editCustomer', id, isAr ? 'تعديل' : 'Edit', 'pencil');
   return shellListRow({
     kind: 'customers', id, card,
@@ -26187,9 +26101,10 @@ function getCustomerStats(customerId, statsIndex = null) {
     if (creditableUSD > 0) {
       // Only old, paid, rowless ads use the historical pooled-rate fallback.
       // Unallocated debt is always valued at the ad/debt receipt's own rate.
+      // _legacyRowless: stored without the arrays that load normalization adds.
       const legacyPaid = getAdPaymentState(ad) === 'paid'
-        && !Array.isArray(ad.receiptAllocations) && !Array.isArray(ad.dueAllocations);
-      const fallbackRate = legacyPaid && !linkedReceipt && totalPaidUSD > 0
+        && (ad._legacyRowless || !Array.isArray(ad.receiptAllocations) && !Array.isArray(ad.dueAllocations));
+      const fallbackRate = legacyPaid && !linkedReceipt && totalPaidUSD > 0.005 && totalPaidLYD > 0
         ? totalPaidLYD / totalPaidUSD : adRate;
       totalSpentLYD += creditableUSD * (receiptRateById.get(linkedReceiptId) || fallbackRate);
     }
@@ -26839,7 +26754,7 @@ let _editTapSeq = 0;
 async function editAd(id) {
   // Permission check for editing ads
   let ad = state.ads.find(a => a.id === id);
-  if (!canActOnRecord('ads', 'edit', ad?.creatorId)) {
+  if (!canActOnRecord('ads', 'edit', ad?.createdBy || ad?.creatorId)) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لتعديل الإعلانات' : 'You do not have permission to edit this ad', 'error');
     return;
   }
@@ -28181,7 +28096,7 @@ async function openAdPrimaryPhotoPicker(adId, triggerButton = null) {
     return;
   }
   let ad = (state.ads || []).find(item => item && !item._deleted && String(item.id) === String(adId));
-  if (!ad || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) {
+  if (!ad || !canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) {
     showNotification(
       state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied',
       state.language === 'ar' ? 'لا يمكنك تغيير الصورة الرئيسية لهذا الإعلان.' : 'You cannot change this ad\'s main photo.',
@@ -28263,7 +28178,9 @@ async function openAdPrimaryPhotoPicker(adId, triggerButton = null) {
 async function setAdPrimaryPhoto(adId, index, button = null) {
   const ad = (state.ads || []).find(item => item && !item._deleted && String(item.id) === String(adId));
   const photos = getAdPhotoSources(ad);
-  if (!ad || !can('ads', 'viewPhotos') || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) return;
+  if (!ad || !can('ads', 'viewPhotos') || !canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) return;
+  // A synced newer row has no photos loaded: redraw from it, never pick blind.
+  if (!photos.length) { closeAdPrimaryPhotoPicker(false); return openAdPrimaryPhotoPicker(adId, _adPrimaryPhotoPickerReturnFocus); }
   if (!Number.isSafeInteger(index) || index < 0 || index >= photos.length) return;
   const picker = document.getElementById('ad-primary-photo-picker');
   picker?.querySelectorAll('button').forEach(item => { item.disabled = true; });
@@ -28552,7 +28469,7 @@ function updateReceiptDeliveryCompletionComputed() {
   const receipt = _findReceiptForDeliveryModal(rid);
   if (!receipt) return;
 
-  const debt = getReceiptCollectionTarget(receipt).amountLocal;
+  const debt = _deliveryDebtLocal(receipt);
   const quoted = Number(receipt.quotedDeliveryFee ?? 0) || 0;
 
   // Normalize Arabic-Indic digits at the READ site too (not only oninput) so
@@ -28564,14 +28481,15 @@ function updateReceiptDeliveryCompletionComputed() {
   const collected = collectedTotals.totalR1;   // LYD — compared against the debt
   const actualFee = _readDeliveryFeeLyd();     // LYD — compared against the quoted fee
   const totalEl = document.getElementById('delivery-collected-total');
-  if (totalEl) totalEl.textContent = `${fmtLyd(collected)}` + (collectedTotals.totalR2 ? ` (${fmtUsd(collectedTotals.totalR2)})` : '');
+  const truth = {}, lyd = _deliveryEffectiveCollectedLyd(receipt, _readDeliveryPaymentRows('delivery-collected-payments'), collected, truth), usd = truth.usd ?? collectedTotals.totalR2;
+  if (totalEl) totalEl.textContent = `${fmtLyd(lyd)}` + (usd ? ` (${fmtUsd(usd)})` : '');
   const notes = String(document.getElementById('delivery-driver-notes')?.value || '').trim();
 
   const imgData = String(document.getElementById('delivery-receipt-image-data')?.dataset?.imageData || '').trim();
 
   // Compute comparisons
   const feeCmp = compareFees(quoted, actualFee);
-  const debtCmp = compareDebt(debt, collected);
+  const debtCmp = compareDebt(debt, _deliveryEffectiveCollectedLyd(receipt, _readDeliveryPaymentRows('delivery-collected-payments'), collected));
 
   const isArC = state.language === 'ar';
   const feeEl = document.getElementById('delivery-fee-compare');
@@ -28649,12 +28567,38 @@ function _deliveryDefaultRate1(method) {
   return _deliveryReceiptRate() || 1;
 }
 
-// The open receipt's own rate (the server credits at it), else today's.
+// Receipt's own rate (a stored 1 too: the server re-prices rows at it), never 0.001; else today's.
 function _deliveryReceiptRate() {
   const openId = String(_deliveryCompletionOpen?.id || '');
   const open = openId ? (state.receipts || []).find(r => r && String(r.id) === openId) : null;
   const receiptRate = Number(open?.exchangeRate);
-  return Number.isFinite(receiptRate) && receiptRate > 0 ? receiptRate : (Number(state.defaultExchangeRate) || 0);
+  return Number.isFinite(receiptRate) && receiptRate > 0.001 ? receiptRate : (Number(state.defaultExchangeRate) || 0);
+}
+
+// Paid in the office before the run (server receipt_paid_before_completion): nothing to collect.
+function _paidBeforeRun(r) { return String(r?.status || '') === 'Paid' || r?.isPaid === true; }
+function _deliveryDebtLocal(r) { return _paidBeforeRun(r) ? 0 : getReceiptCollectionTarget(r).amountLocal; }
+
+// The server's effective_local (settlement_truth): dollar rows the form priced at a stored rate that is not LYD
+// per USD (a junk 1, a one-row Libyana/Madar plan's Rate 2) count at the debt's ratio; `out` gets what it stores.
+function _deliveryEffectiveCollectedLyd(r, rows, collected, out = {}) {
+  const pp = r?.plannedPayments, plan = (Array.isArray(pp) ? pp.length : pp) ? pp : r?.payments;
+  const one = Array.isArray(plan) ? plan.filter(p => Number(p?.amount) > 0) : [];
+  const rate1 = Number(one[0]?.rate), stored = Number(r?.exchangeRate), usd = m => _DELIVERY_USD_METHODS.includes(m);
+  const units = one.length === 1 && !usd(one[0].method) && Number.isFinite(rate1) && rate1 > 0.001 && rate1 !== 1;
+  const g = getReceiptGrossCollectionTarget(r), ratio = g.amountUSD > 0 && g.amountLocal > 0 ? g.amountLocal / g.amountUSD : 0;
+  const real = v => Number.isFinite(v) && v > 0.001 && v <= 1000, c = Math.round(collected * 100) / 100;
+  if (!real(stored) || !(stored === 1 || units) || !real(ratio)) return c;
+  const at = p => usd(p.method) && p.amount > 0 && Math.abs(Number(p.rate) - stored) <= 0.005;
+  const sum = (rows || []).reduce((t, p) => t + (at(p) ? p.amount * p.rate : 0), 0);
+  const priced = Math.min(c, Math.round(sum * 100) / 100);
+  const lyd = priced > 0 ? Math.round((c - priced + Math.round(priced / stored * 100) / 100 * ratio) * 100) / 100 : c;
+  out.usd = Math.round(((c - priced) / ratio + priced / stored) * 100) / 100;
+  out.rows = (rows || []).map(p => {
+    const r1 = at(p) && Math.round(p.rate * ratio / stored * 1e4) / 1e4, r2 = r1 ? r1 * stored / p.rate : usd(p.method) ? ratio : p.rate > 0.001 ? ratio / p.rate : 0;
+    return { ...p, rate: r1 || p.rate, rate2: real(r2) ? r2 : 0 };
+  });
+  return lyd;
 }
 
 function _deliveryPaymentRowHtml(payment, opts = {}) {
@@ -28807,7 +28751,7 @@ async function openReceiptDeliveryCompletionModal(receiptId) {
 
   const customer = state.customers.find(c => c && !c._deleted && String(c.id) === String(receipt.customerId));
   const phone = String(receipt.phoneNumber || customer?.phones?.[0] || '').trim();
-  const debt = getReceiptCollectionTarget(receipt).amountLocal;
+  const debt = _deliveryDebtLocal(receipt);
   const quoted = Number(receipt.quotedDeliveryFee ?? 0) || 0;
   const tempNo = String(receipt.tempReceiptNo || '').trim();
   let finalNo = String(receipt.finalReceiptNo || receipt.serialNumber || '').trim();
@@ -28819,7 +28763,7 @@ async function openReceiptDeliveryCompletionModal(receiptId) {
   // Cash (LYD) => Rate1 1, Rate2 the receipt's own rate.
   const _dRate = _deliveryReceiptRate();
   const _cashLyd = PAYMENT_METHODS.includes('Cash (LYD)') ? 'Cash (LYD)' : PAYMENT_METHODS[0];
-  let _storedCollected = Array.isArray(receipt.payments) && receipt.payments.length
+  let _storedCollected = !_paidBeforeRun(receipt) && Array.isArray(receipt.payments) && receipt.payments.length
     ? receipt.payments.map(p => ({ method: p.method, amount: p.amount, rate1: p.rate, rate2: p.rate2 }))
     : [{ method: _cashLyd, amount: (receipt.amountCollectedFromCustomer ?? ''), rate1: 1, rate2: _dRate }];
   // Fee prefill: stored rows first (old rate-based rows normalize to LYD via
@@ -29129,21 +29073,24 @@ async function submitReceiptDeliveryCompletion(receiptId) {
     return;
   }
 
-  // NET of company coverage: the driver compares what they collected against
-  // the customer's remaining share only (mirrors the server's completion truth).
-  const collectionTarget = getReceiptCollectionTarget(receipt);
+  const paidBefore = _paidBeforeRun(receipt);
   // The frozen debt history keeps the GROSS pre-coverage debt.
   const grossCollectionTarget = getReceiptGrossCollectionTarget(receipt);
-  const debtLocal = collectionTarget.amountLocal;
+  // NET of company coverage: the driver compares what they collected against
+  // the customer's remaining share only (mirrors the server's completion truth).
+  const debtLocal = _deliveryDebtLocal(receipt);
   const quoted = Number(receipt.quotedDeliveryFee ?? 0) || 0;
-  const debtCmp = compareDebt(debtLocal, collected);
+  const effective = _deliveryEffectiveCollectedLyd(receipt, collectedPayments, collected);  // real LYD, as the server stores it
+  const debtCmp = compareDebt(debtLocal, effective);
   const feeCmp = compareFees(quoted, actualFee);
 
   const rate = Number(receipt.exchangeRate || state.defaultExchangeRate || 1) || 1;
-  // USD from the rows (each method's Rate2); the single-rate conversion only when they give none.
-  const collectedUSD = collectedUSDFromRows > 0
+  // USD as the server credits it, else from the rows (each method's Rate2), else at the single rate.
+  const truth = {};
+  _deliveryEffectiveCollectedLyd(receipt, collectedPayments, collected, truth);
+  const collectedUSD = truth.usd ?? (collectedUSDFromRows > 0
     ? collectedUSDFromRows
-    : (rate > 0 ? (collected / rate) : 0);
+    : (rate > 0 ? (collected / rate) : 0));
 
   const nextHistory = Array.isArray(receipt.deliveryHistory) ? [...receipt.deliveryHistory] : [];
   nextHistory.push({
@@ -29184,7 +29131,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
     ownerCoveredExtraFee: receipt.ownerCoveredExtraFee ?? 0,
     status: newStatus,
     isPaid: newIsPaid,
-    amountLocal: collected,
+    amountLocal: effective,
     amountUSD: collectedUSD,
     // The collected money as receipt-shaped payment rows (HOW it was paid; the fee keeps its own
     // row). The server's debt check still reads amountCollectedFromCustomer (one LYD total), so a
@@ -29196,6 +29143,10 @@ async function submitReceiptDeliveryCompletion(receiptId) {
       : (collectedPayments[0]?.method || 'Cash (LYD)'),
     deliveryHistory: nextHistory
   };
+  if (paidBefore) {
+    'paymentResult overpaidAmount remainingDue amountLocal amountUSD status isPaid payments paymentMethod'.split(' ').forEach(k => delete updates[k]);
+    updates.amountCollectedFromCustomer = 0;
+  }
 
   // Server-confirmed save for Delivery users: only show success when backend confirms.
   if (isServerModeEnabled()) {
@@ -29350,7 +29301,7 @@ async function submitReceiptDeliveryCompletion(receiptId) {
             try {
               const debtEl = document.getElementById('delivery-complete-debt');
               const quotedEl = document.getElementById('delivery-complete-quoted');
-              if (debtEl) debtEl.textContent = `${fmtLyd(getReceiptCollectionTarget(latestData).amountLocal)}`;
+              if (debtEl) debtEl.textContent = `${fmtLyd(_deliveryDebtLocal(latestData))}`;
               if (quotedEl) quotedEl.textContent = `${fmtLyd((Number(latestData.quotedDeliveryFee ?? 0) || 0))}`;
             } catch (_) {}
             updateReceiptDeliveryCompletionComputed();
@@ -29443,6 +29394,9 @@ async function submitReceiptDeliveryCompletion(receiptId) {
       return;
     }
   } else {
+    // The server writes these itself (it reads the typed rows and refuses customerOutstandingUSD).
+    if (!paidBefore) Object.assign(updates, truth.rows && { payments: truth.rows, amountCollectedFromCustomer: effective },
+      { customerOutstandingUSD: debtLocal > 0 ? Math.round(debtCmp.remainingDue / debtLocal * getReceiptCollectionTarget(receipt).amountUSD * 100) / 100 : 0 });
     const saved = await updateRecord(state.receipts, receipt.id, updates);
     if (!saved) return;
     _clearDeliveryCompletionDraft(receipt.id);
@@ -31151,7 +31105,7 @@ function manageTopUps(adId) {
   if (!ad) return;
   // A top-up raises the ad's budget/end date (server enforces ads.edit), so it
   // must be gated by edit permission — not by ad STATE alone. Mirrors editAd.
-  if (!canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) {
+  if (!canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لتعديل الإعلانات' : 'You do not have permission to edit this ad', 'error');
     return;
   }
@@ -31193,7 +31147,7 @@ function manageRefund(adId) {
   if (!ad) return;
   // Refund mutates the ad's money exactly like editAd (server enforces ads.edit),
   // so gate it identically — mirrors editAd/stopAd/deleteAd's canActOnRecord guard.
-  if (!canActOnRecord('ads', 'edit', ad.creatorId)) {
+  if (!canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لاسترجاع الإعلانات' : 'You do not have permission to refund this ad', 'error');
     return;
   }
@@ -32090,14 +32044,17 @@ async function saveSplitPayments() {
   const _existing = state.receipts.find(r => r.id === receiptId);
   const _curSerial = String(_existing?.serialNumber || '').trim().toUpperCase();
   const _methods = payments.map(p => p.method).filter(Boolean);
+  // Renumber only for a changed method mix (or no number); bare digits stay only on a stored S-group receipt.
+  const _stored = (Array.isArray(_existing?.payments) && _existing.payments.length ? _existing.payments.map(p => p?.method) : [_existing?.paymentMethod]).filter(m => m && m !== 'Split Payment');
+  const _changed = String([...new Set(_methods)].sort()) !== String([...new Set(_stored)].sort());
   const _anyManual = _methods.some(m => !getAutoSerialPrefix(m));
   const _autoMethod = _anyManual ? null : _methods.find(m => getAutoSerialPrefix(m));
   const _serialUpdate = {};
   if (_autoMethod) {
     const _prefix = getAutoSerialPrefix(_autoMethod);
     const _inThisGroup = isAutoSerialNumber(_curSerial) && _curSerial.startsWith(_prefix);
-    const _legacyS = _prefix === 'S' && /^\d+$/.test(_curSerial);
-    if (!_inThisGroup && !_legacyS) {
+    const _legacyS = _prefix === 'S' && /^\d+$/.test(_curSerial) && _stored.some(m => getAutoSerialPrefix(m) === 'S') && _stored.every(getAutoSerialPrefix);
+    if ((_changed || !_curSerial) && !_inThisGroup && !_legacyS) {
       const _next = getNextAutoSerialNumber(_autoMethod);
       if (_next) { _serialUpdate.serialNumber = _next; _serialUpdate.finalReceiptNo = _next; }
     }
@@ -32411,7 +32368,7 @@ async function saveTopUps() {
   if (!ad) return;
   // Defense-in-depth: a view-only role never saves a top-up via a restored modal / direct call (silent
   // close; manageTopUps already shows Access Denied).
-  if (!canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) { closeModal(); return; }
+  if (!canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) { closeModal(); return; }
   // Defense-in-depth: never charge/extend a terminal or refunded ad (manageTopUps blocks opening it).
   if (!_isAdToppable(ad)) { closeModal(); return; }
   const isArTU = state.language === 'ar';
@@ -32591,7 +32548,7 @@ async function saveRefund() {
   const adId = state.modalData.id;
   const ad = state.ads.find(a => a.id === adId) || state.modalData;
   // Defense-in-depth: a view-only role never saves a refund via a restored modal / direct call (as editAd).
-  if (!canActOnRecord('ads', 'edit', ad?.creatorId)) {
+  if (!canActOnRecord('ads', 'edit', ad?.createdBy || ad?.creatorId)) {
     showNotification(state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied', state.language === 'ar' ? 'لا يوجد صلاحية لاسترجاع الإعلانات' : 'You do not have permission to refund this ad', 'error');
     return;
   }
@@ -33224,39 +33181,9 @@ function _receiptCustomerRiskMoneyCents(value) {
   return Math.max(Math.round((amount + Number.EPSILON) * 100), 0);
 }
 
+// What the customer still owes, as the receipt card shows it (net of company money and cash already collected).
 function _receiptCustomerRiskDebtUSD(receipt) {
-  // Mirror the server's single-source debt rule (financial_core._financial_due_total). Historical
-  // records can retain several debt fields that disagree, so taking the largest value would
-  // invent money and overstate the warning.
-  if (getReceiptPaymentState(receipt) === 'paid') {
-    return Math.max(Number(receipt?.amountUSD) || 0, 0);
-  }
-
-  let own = 0;
-  const collection = String(receipt?.statusDetail?.notPaidCollection || '').trim().toLowerCase();
-  // A legacy Delivered receipt can still carry an office marker: its amountUSD is collected cash.
-  const delivered = String(receipt?.deliveryStatus || '').trim().toLowerCase() === 'delivered';
-  if (['office', 'in_shop', 'shop'].includes(collection) && !delivered) {
-    own = Math.max(Number(receipt?.amountUSD) || 0, 0);
-  } else {
-    // USD first, as the server since 2026-08: LYD / rate first warned $10 for a $14.30 Libyana debt
-    // (its LYD is amount x Rate 1) and $500,000 for 500 LYD on the 0.001 sentinel. LYD converts only
-    // when no USD figure exists, and only at a trusted rate (not that sentinel, not an unset 1).
-    const usd = Math.max(Number(receipt?.debtAmountUSD ?? receipt?.amountUSD) || 0, 0);
-    const local = Number(receipt?.debtAmountLocal ?? receipt?.amountLocal) || 0;
-    const rate = Number(receipt?.exchangeRate);
-    if (usd > 0) own = usd;
-    else if (local > 0 && rate > 0.001 && rate !== 1) own = local / rate;
-  }
-  if (own > 0) return own;
-
-  // A zero-value driver (D#) receipt keeps the customer's debt on its linked ads (its own fields read 0
-  // and the warning was dropped): getReceiptCollectionTarget reads it there, last, as the receipt card does.
-  if (typeof getReceiptCollectionTarget === 'function') {
-    const target = getReceiptCollectionTarget(receipt);
-    return Math.max(Number(target?.debtUSD) || 0, 0);
-  }
-  return own;
+  return Math.max(Number(getReceiptCollectionTarget(receipt).amountUSD) || 0, 0);
 }
 
 // Pure, permission-scoped classifier used by both selection-time and save-time
@@ -33275,7 +33202,7 @@ function getReceiptCustomerRiskNotices(customerId) {
       const amountUSD = _receiptCustomerRiskDebtUSD(receipt);
       const cents = _receiptCustomerRiskMoneyCents(amountUSD);
       if (cents < 1) continue;
-      notices.push({ receipt, kind: 'debt', debtType, amountUSD: cents / 100, cents });
+      notices.push({ receipt, kind: 'debt', debtType, amountUSD: cents / 100, amountLocal: getReceiptCollectionTarget(receipt).amountLocal, cents });
       continue;
     }
 
@@ -33407,7 +33334,8 @@ function _receiptCustomerRiskSectionHtml(kind, notices, isAr) {
             : `${isAr ? 'وصل' : 'Receipt'} ${index + 1}`;
           const rate = Number(receipt.exchangeRate || state.defaultExchangeRate || 0) || 0;
           const amountUSD = notice.cents / 100;
-          const amountLocal = amountUSD * rate;
+          // A debt shows the receipt's own LYD: USD x its rate read 0.07 for 500 LYD on the 0.001 placeholder.
+          const amountLocal = isDebt ? notice.amountLocal : amountUSD * rate;
           const detail = isDebt
             ? (isAr
               ? `${notice.debtType === 'delivery' ? 'دين توصيل' : 'دين داخل المحل'} • لم يُدفع بعد`
@@ -33418,7 +33346,7 @@ function _receiptCustomerRiskSectionHtml(kind, notices, isAr) {
               <div class="min-w-0">
                 <div class="font-extrabold text-slate-800 dark:text-white">${numberLabel}</div>
                 <div class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">${detail}</div>
-                <div class="mt-1 text-sm font-bold ${headingClasses}">${fmtUsd(amountUSD)}${rate > 0 ? ` • ${fmtLyd(amountLocal)}` : ''}</div>
+                <div class="mt-1 text-sm font-bold ${headingClasses}">${fmtUsd(amountUSD)}${amountLocal > 0 ? ` • ${fmtLyd(amountLocal)}` : ''}</div>
               </div>
               <button type="button" data-receipt-id="${Security.escapeHtml(String(receipt.id || ''))}" onclick="viewReceiptFromCustomerRiskWarning(this.dataset.receiptId)" class="min-h-11 shrink-0 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm font-bold text-indigo-700 hover:bg-indigo-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 dark:border-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-200" aria-label="${Security.escapeHtml(isAr ? `عرض الوصل ${number || index + 1}` : `View receipt ${number || index + 1}`)}">
                 ${isAr ? 'عرض الوصل' : 'View receipt'}
@@ -33479,13 +33407,6 @@ function showReceiptCustomerRiskWarning(customerId, snapshot = null) {
     </div>`;
 
   warning.addEventListener('keydown', event => {
-    const isShortcut = (event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k';
-    if (event.key === 'Escape' || isShortcut) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (event.key === 'Escape') cancelReceiptCustomerRiskWarning();
-      return;
-    }
     if (event.key !== 'Tab') return;
     const focusable = Array.from(warning.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'))
       .filter(element => !element.hidden && element.getAttribute('aria-hidden') !== 'true');
@@ -33519,6 +33440,15 @@ function showReceiptCustomerRiskWarning(customerId, snapshot = null) {
   setTimeout(() => warning.querySelector('#receipt-customer-risk-title')?.focus(), 0);
   return true;
 }
+
+// Wherever the focus is (a click on the backdrop leaves it on the page, where Escape closed the form under the warning).
+document.addEventListener('keydown', event => {
+  const isShortcut = (event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k';
+  if ((event.key !== 'Escape' && !isShortcut) || !document.getElementById('receipt-customer-risk-warning') || document.getElementById('app-ask')) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (!isShortcut) cancelReceiptCustomerRiskWarning();
+}, true);
 
 // Returns true when the caller must pause. A signature includes exact receipt
 // ids, status type, and cents, so live-sync changes invalidate an old OK.
@@ -33957,7 +33887,8 @@ function getNextAutoSerialNumber(paymentMethod) {
     const serial = String(receipt.serialNumber).trim().toUpperCase();
 
     // A receipt with a MANUAL method (Cash) has a typed PAPER number: its bare digits are no legacy S
-    // serial and never advance the S counter (one 5-digit paper number would hijack the series).
+    // serial and never advance the S counter (one 5-digit paper number would hijack the series). So
+    // does a delivered (D#) receipt, whose driver types the paper number, whatever the method.
     const methodsUsed = payments.length
       ? payments.map(p => p && p.method).filter(Boolean)
       : (receiptPaymentMethod && receiptPaymentMethod !== 'Split Payment' ? [receiptPaymentMethod] : []);
@@ -33966,7 +33897,7 @@ function getNextAutoSerialNumber(paymentMethod) {
     let serialNum = 0;
     if (serial.startsWith(prefix)) {
       serialNum = parseInt(serial.substring(prefix.length), 10);
-    } else if (prefix === 'S' && /^\d+$/.test(serial) && !hasManualMethod && !isDestroyedRow) {
+    } else if (prefix === 'S' && /^\d+$/.test(serial) && !hasManualMethod && !isDestroyedRow && !receipt.tempReceiptNo && receipt.deliveryStatus !== 'Delivered') {
       // Legacy: the S group used bare numbers before the prefix existed.
       serialNum = parseInt(serial, 10);
     } else {
@@ -34156,7 +34087,12 @@ function _shownRows(rows, inForm) {
 // What the open receipt form's rows were filled with: live sync may move the default rate before the save.
 let _receiptFormRows = null;
 function _fillReceiptFormRows(receiptData) {
-  const rows = getReceiptFormPayments(receiptData);
+  let rows = getReceiptFormPayments(receiptData), A = +receiptData?.amountUSD;
+  // The server grows/releases an unpaid In-Shop debt, never its plan: one off by more than rounding opens resized to it.
+  if (rows === receiptData?.plannedPayments && isUnpaidShopReceipt(receiptData) && A > 0 && rows.every(p => p.rate2 > 0)) {
+    const usd = rows.reduce((s, p) => s + (_DELIVERY_USD_METHODS.includes(p.method) ? p.amount * paymentRate1Value(p) : p.amount) / p.rate2, 0);
+    if (usd > 0 && (A < usd - 0.01 || A > usd + rows.length / 100 + 0.011)) rows = rows.map(p => ({ ...p, amount: ceilingRound(p.amount * A / usd) }));
+  }
   _receiptFormRows = { id: String(receiptData?.id), rows: _shownRows(rows, true) };
   return rows;
 }
@@ -34166,13 +34102,13 @@ function _rowsAsStored(r, payments, inForm) {
   return payments.map(p => [p.method, p.amount, p.rate, p.rate2]) + '' === filled;
 }
 // The pre-July-2026 split editor saved rows with no Rate 2 and never touched the totals, so such rows
-// cannot reproduce the receipt's money either: in the split editor, unedited ones keep it too.
+// cannot reproduce the receipt's money either: in both editors, unedited ones keep it too.
 function _rowLacksRate2(p) {
   return !!p && p.amount > 0 && splitRowRate2Value(p) === '';
 }
 function _keepsStoredMoney(r, payments, inForm) {
   const delivered = r?.status === 'Paid' && r.deliveryStatus === 'Delivered';
-  const legacyRows = !inForm && (r?.status === 'Paid' || r?.isPaid === true)
+  const legacyRows = (r?.status === 'Paid' || r?.isPaid === true)
     && Array.isArray(r.payments) && r.payments.some(_rowLacksRate2);
   return (delivered || legacyRows) && r.exchangeRate > 0 && _rowsAsStored(r, payments, inForm);
 }
@@ -34639,7 +34575,9 @@ async function _saveReceiptFromModalInner(sure) {
   // A single payment keeps the exchange rate exactly as typed (LYD/USD showed 9.69 for
   // 9.70: the credit rounds in the customer's favour); a split keeps the average.
   const status = document.getElementById('receipt-status').value || 'Paid';
-  const _keepMoney = status === 'Paid' && _keepsStoredMoney(editTarget, payments, true);
+  // An untouched Not Paid plan keeps the stored debt too: the server grows and releases it with ads, never the plan.
+  const _keepMoney = status === 'Paid' ? _keepsStoredMoney(editTarget, payments, true) : status === 'Not Paid' && editTarget?.status === 'Not Paid'
+    && !_isDeliveredUnpaid(editTarget) && editTarget.exchangeRate > 0 && _rowsAsStored(editTarget, payments, true);
   const totalLYD = _keepMoney ? +editTarget.amountLocal || 0 : totalR1;
   const totalUSD = _keepMoney ? +editTarget.amountUSD || 0 : totalR2;
   // Not Paid rows are a collection plan for customer debt, not money already
@@ -34836,6 +34774,9 @@ async function _saveReceiptFromModalInner(sure) {
     const lostPaid = status === 'Lost' && String(statusDetail.lostResolution || '') === 'paid';
     receiptIsPaid = status === 'Destroyed' ? false : (heldMoneyBefore || lostPaid);
     receiptIsReceivedInOffice = receiptIsPaid;
+  } else if (editTarget && status !== 'Paid' && status !== 'Not Paid') {
+    // An echoed old spelling (Cancelled, unpaid, pending) keeps its stored paid flag, never the default true.
+    receiptIsPaid = receiptIsReceivedInOffice = editTarget.isPaid === true || getReceiptPaymentState(editTarget) === 'paid';
   }
 
   if (status === 'Not Paid') {
@@ -34990,7 +34931,8 @@ async function _saveReceiptFromModalInner(sure) {
       ? ''
       : (((editTarget?.isPaid === true || editTarget?.status === 'Paid') ? editTarget.collectionDate : '') || (receiptIsPaid ? new Date().toISOString() : '')),
     plannedPayments: plannedPayments,
-    payments: persistedPayments,
+    // Kept money goes back with its rows exactly as stored: a Rate 2 the form filled in re-priced the next edit.
+    payments: _keepMoney && status === 'Paid' ? editTarget.payments : persistedPayments,
     photos
   };
   let _keptStoredDebt = false;
@@ -35045,7 +34987,17 @@ async function _saveReceiptFromModalInner(sure) {
     // other customers set the floor for the new total. Below it, those
     // records would hold money the receipt no longer contains.
     const committedStats = getReceiptUsageStats(editTarget);
-    const committedUSD = Math.round(((committedStats.usedUSD || 0) + (committedStats.transferredUSD || 0)) * 100) / 100;
+    // Into Canceled/Lost this receipt's due rows (or old due mirror) are released: by the server first, locally after the save.
+    const rid = String(editTarget.id), closed = s => s === 'Canceled' || s === 'Lost', closes = closed(status) && !closed(editTarget.status);
+    const on = rows => (Array.isArray(rows) ? rows : []).reduce((s, a) => s + (String(a?.receiptId) === rid && parseFloat(a.amountUSD) || 0), 0);
+    let dueUSD = 0, companyUSD = 0;
+    if (closed(status)) committedStats.fundedAds.forEach(ad => {
+      const due = Array.isArray(ad.dueAllocations) ? ad.dueAllocations : [];
+      dueUSD = dueUSD + on(due) + (due.some(a => parseFloat(a?.amountUSD) > 0) ? 0 : getAdLegacyDueMirrorUSD(ad, rid, editTarget.exchangeRate));
+      companyUSD += on(ad.companyFundingAllocations);
+    });
+    const releasedUSD = closes ? dueUSD : 0;
+    const committedUSD = Math.round(((committedStats.usedUSD || 0) - releasedUSD + (committedStats.transferredUSD || 0)) * 100) / 100;
     // The new total is the receipt's pot as getReceiptUsageStats and the server's
     // _financial_due_total read it: a PAID receipt's amountUSD is the customer's cash only, and
     // its company-covered share is pot money too (the usage above counts the ads' company rows).
@@ -35054,7 +35006,8 @@ async function _saveReceiptFromModalInner(sure) {
     // rows on a covered receipt (the settle prefill) are netted by the server, whose own
     // capacity check stays the final guard.
     const coveredUSD = (receiptIsPaid || status === 'Paid') ? Math.max(parseFloat(editTarget.companyCoveredUSD) || 0, 0) : 0;
-    const potUSD = totalUSD + coveredUSD;
+    // A delivered receipt left unpaid holds the debt it keeps (its rows are the collected cash); locally only while Not Paid or closed here.
+    const potUSD = ((isServerModeEnabled() || closes ? !receiptIsPaid : status === 'Not Paid') && _isDeliveredUnpaid(editTarget) ? +(receipt.debtAmountUSD ?? receipt.amountUSD) || 0 : totalUSD) + coveredUSD;
     if (potUSD < committedUSD - 0.01) {
       const coveredNote = coveredUSD > 0.005
         ? (state.language === 'ar' ? ` (منها ${fmtUsd(coveredUSD)} غطّتها الشركة)` : ` (including ${fmtUsd(coveredUSD)} the company covered)`)
@@ -35066,6 +35019,11 @@ async function _saveReceiptFromModalInner(sure) {
           : `${fmtUsd(committedUSD)} of this receipt is already used (ads + transfers) — the total cannot go down to ${fmtUsd(potUSD)}${coveredNote}. Free the money first (edit/stop the ads or delete the transfer).`,
         'error'
       );
+      return;
+    }
+    // The server's 409: a receipt paying ads from its paid pool, or with transfers out, cannot be closed (one closed earlier still re-saves).
+    if (!isServerModeEnabled() && closes && ((committedStats.usedUSD || 0) - dueUSD - companyUSD > 0.005 || (committedStats.transferredUSD || 0) > 0.005)) {
+      showNotification(isArV ? 'غير ممكن' : 'Not possible', describe409({ message: 'A funded or transferred receipt must remain paid' }), 'error');
       return;
     }
     // Update existing - Track changes for edit history
@@ -35139,6 +35097,8 @@ async function _saveReceiptFromModalInner(sure) {
     if (!savedOk) return; // keep the modal open; updateRecord already explained the failure
     showNotification(state.language === 'ar' ? 'تم التحديث' : 'Updated', state.language === 'ar' ? 'تم تحديث الوصل بنجاح!' : 'Receipt updated successfully!', 'success');
     addLog('update', 'receipt', receipt.id, `Updated receipt${serialNumber ? ' #' + serialNumber : ''}`);
+    // Local mode releases them now (the server's PATCH did); a failure tells the user itself.
+    if (closes && !isServerModeEnabled()) await releaseCanceledDeliveryDueFunding(rid).catch(() => {});
   } else {
     // Create new
     if (_editEl) _editEl.dataset.draftId = receipt.id;
@@ -35741,9 +35701,10 @@ function clearAdMergeFunding() {
   try { if (typeof reflectMergeFundingUI === 'function') reflectMergeFundingUI(); } catch (_) {}
 }
 
+// Rows with a receipt only, as Save keeps them: an amount left on "Select..." showed as paid, then was dropped.
 function getTempMergeFundingTotalUSD() {
   const total = (state.tempMergeFunding?.allocations || []).reduce(
-    (sum, row) => sum + (parseFloat(row?.amountUSD) || 0),
+    (sum, row) => sum + (row?.receiptId ? Math.max(parseFloat(row.amountUSD) || 0, 0) : 0),
     0
   );
   return Math.round(total * 100) / 100;
@@ -36629,9 +36590,8 @@ function onAdTempReceiptChange(receiptId) {
           // Relinking changes the SOURCE only: keep the old due share; a smaller receipt is caught by
           // the save-time capacity check instead of silently shrinking the ad.
           dueInput.value = originalDueAmount.toFixed(2);
-          if (isShop) {
-            state.tempMixedReceiptTargetUSD = normalizeAdDriverBudgetUSD(state.modalData?.amountUSD);
-          }
+          // The budget the customer funds, as Save compares it: never a stopped ad's old budget or company money.
+          if (isShop) state.tempMixedReceiptTargetUSD = getOriginalUnpaidAdBudgetUSD();
         } else if (!belongsToThisReceipt) {
           // Picking an office receipt uses its full remaining amount, or only the exact shortfall when
           // coming from the Paid form's "unpaid receipt for the difference"; delivery receipts start blank.
@@ -36659,7 +36619,7 @@ function onAdTempReceiptChange(receiptId) {
         dueInput.dataset.receiptId = rid;
       }
       if (mergeToggle) mergeToggle.classList.toggle('hidden', isShop);
-      if (!isShop) {
+      if (!isShop || rid === getAdShopCoverageLink(state.modalData)) {  // a covered ad's own receipt: load its paid rows, so Save keeps them
         initMergeFunding();
         reflectMergeFundingUI();
       }
@@ -36874,10 +36834,9 @@ function useAllDueAmount() {
   // or a value typed before a switch) stopped the button at $50 of a receipt's $100.
   const budget = document.getElementById('ad-collection-method')?.value === 'driver'
     ? normalizeAdDriverBudgetUSD(document.getElementById('ad-driver-budget-usd')?.value) : 0;
-  const mergedTotal = state.tempMergeFunding?.enabled
-    ? (state.tempMergeFunding.allocations || []).reduce((sum, row) => sum + (parseFloat(row?.amountUSD) || 0), 0)
-    : 0;
-  const budgetRemaining = budget > 0 ? Math.max(budget - mergedTotal, 0) : maxDue;
+  const mergedTotal = state.tempMergeFunding?.enabled ? getTempMergeFundingTotalUSD() : 0;
+  // Company money already on an edited ad funds its budget too, as Save counts it.
+  const budgetRemaining = budget > 0 ? Math.max(budget - mergedTotal - getAdCompanyCoveredUSD(state.modalData), 0) : maxDue;
   dueInput.value = Math.min(maxDue, budgetRemaining).toFixed(2);
   if (document.getElementById('ad-collection-method')?.value === 'in_shop'
       && normalizeAdDriverBudgetUSD(state.tempMixedReceiptTargetUSD) > 0) {
@@ -37137,7 +37096,7 @@ function refreshAdMergedFundingSummary() {
     return;
   }
   
-  const totalUSD = allocations.reduce((sum, a) => sum + (parseFloat(a.amountUSD) || 0), 0);
+  const totalUSD = getTempMergeFundingTotalUSD();
   summary.innerHTML = `<div class="flex items-center justify-between py-1">
     <span class="text-xs text-blue-600">${state.language === 'ar' ? 'الإجمالي من الوصولات المدفوعة' : 'Total from Paid Receipts'}</span>
     <span class="text-sm font-semibold text-blue-700">${fmtUsd(totalUSD)}</span>
@@ -37747,6 +37706,7 @@ function uploadAdPhotos(fileList) {
         else unsupported = true;
         return;
       }
+      if (state.tempAdPhotos.includes(dataUrl)) return;  // readers de-duplicate: a repeat would shift the main-photo index
       if (!_preparedPhotoFits(state.tempAdPhotos, dataUrl)) {
         tooLarge = true;
         return;
@@ -37872,6 +37832,7 @@ function uploadReceiptPhotos(fileList) {
         else unsupported = true;
         return;
       }
+      if (state.tempReceiptPhotos.includes(dataUrl)) return;  // readers de-duplicate: a repeat would shift the main-photo index
       if (!_preparedPhotoFits(state.tempReceiptPhotos, dataUrl)) {
         tooLarge = true;
         return;
@@ -38014,15 +37975,18 @@ function sanitizeMoneyInput(input, maxDecimals = 2) {
   val = normalizeDigitsAscii(val).replace(/،/g, ',').replace(/٫/g, '.');  // U+066B is the decimal point: fold it first
   // Commas next to a dot or in groups of three ("1,250") are thousands
   // separators; only "12,5" is a decimal. "1,250" used to save as 1.25.
+  // _commaDot: the box's text since a typed comma became its decimal point, while keys add or delete at its end.
+  const prev = input._commaDot;
+  input._commaDot = 0;
   if (val.includes(',')) {
     const grouped = /^\s*\d{1,3}(,\d{3})+(\.\d*)?\s*$/.test(val);
     if (val.includes('.') || grouped) val = val.split(',').join('');
     else { val = val.replace(',', '.'); input._commaDot = 1; }
-  } else if (input._commaDot && maxDecimals < 3 && /^[1-9]\d*\.\d{3}$/.test(val)) {
-    // "1,000" typed key by key saved as 1.00 (pasted: 1000).
-    val = val.replace('.', '');
-    input._commaDot = 0;
-  } else if (!val.includes('.')) input._commaDot = 0;
+  } else if (prev && val.includes('.') && (prev.startsWith(val) || (val.length === prev.length + 1 && val.startsWith(prev)))) {
+    // "1,000" typed key by key saved as 1.00 (pasted: 1000). A value pasted over it is no key: "3.250" became 3250.
+    if (maxDecimals < 3 && /^[1-9]\d*\.\d{3}$/.test(val)) val = val.replace('.', '');
+    else input._commaDot = 1;
+  }
 
   // Preserve cursor position
   const cursorPos = input.selectionStart || 0;
@@ -38048,7 +38012,8 @@ function sanitizeMoneyInput(input, maxDecimals = 2) {
     }
     clean = parts.join('.');
   }
-  
+  if (input._commaDot) input._commaDot = clean;
+
   // Only update if value changed
   if (input.value !== clean) {
     input.value = clean;
@@ -39176,7 +39141,7 @@ function renderModal() {
       state.tempAdPhotosDirty = false;
       state.tempAdPrimaryPhotoIndex = getAdPrimaryPhotoIndex(adData, state.tempAdPhotos.length);
       state.tempAdPrimaryPhotoDirty = false;
-      const durationDaysDefault = (adData.days !== undefined ? adData.days : (adData.startDate && adData.endDate ? Math.max(0, Math.round((new Date(adData.endDate) - new Date(adData.startDate)) / (1000 * 60 * 60 * 24))) : ''));
+      const durationDaysDefault = (adData.days != null ? adData.days : (adData.startDate && adData.endDate ? Math.max(0, Math.round((new Date(adData.endDate) - new Date(adData.startDate)) / (1000 * 60 * 60 * 24))) : ''));
       // createdBy first, like the server and the Ads table; a creatorless legacy ad stays unknown.
       const adCreatorUid = String(adData.createdBy || adData.creatorId || '').trim();
       const adCreator = !isEdit ? state.currentUser : (adCreatorUid ? state.users.find(u => String(u.id) === adCreatorUid) : null);
@@ -39334,7 +39299,7 @@ function renderModal() {
                     ? `على هذا الإعلان ${oldDebtLyd}${oldDebtLabel ? ` على الوصل <bdi>${oldDebtLabel}</bdi>` : ''}، سُجّلت قبل أن يحفظ التطبيق المبالغ بالدولار. حتى يُحدَّد سعرها يحسبها التطبيق ${fmtUsd(0)}، فلا يمكن إيقاف الإعلان أو تعديله أو نقله إلى وصل آخر.`
                     : `This ad still owes ${oldDebtLyd}${oldDebtLabel ? ` on receipt <bdi>${oldDebtLabel}</bdi>` : ''}, recorded before the app kept dollars. Until its rate is set the app counts it as ${fmtUsd(0)}, so the ad cannot be stopped, edited or moved to another receipt.`}</p>
                 </div>
-                ${canActOnRecord('ads', 'edit', adData.creatorId || adData.createdBy) ? `<button type="button" data-action="set-old-lyd-debt-rate" data-ad-id="${Security.escapeHtml(String(adData.id || ''))}" onclick="setOldLydDebtRateFromForm(this.dataset.adId)" class="min-h-11 shrink-0 rounded-xl bg-amber-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-500">${isArAd ? 'تحديد سعر الدين القديم' : 'Set old debt rate'}</button>` : ''}
+                ${canActOnRecord('ads', 'edit', adData.createdBy || adData.creatorId) ? `<button type="button" data-action="set-old-lyd-debt-rate" data-ad-id="${Security.escapeHtml(String(adData.id || ''))}" onclick="setOldLydDebtRateFromForm(this.dataset.adId)" class="min-h-11 shrink-0 rounded-xl bg-amber-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-500">${isArAd ? 'تحديد سعر الدين القديم' : 'Set old debt rate'}</button>` : ''}
               </div>
             ` : ''}
 
@@ -39653,7 +39618,7 @@ function renderModal() {
                 </div>
                 <div>
                   <label class="block text-xs text-slate-500 mb-1">${isArAd ? 'الأيام' : 'Days'}</label>
-                  <input type="number" id="ad-days" min="0" class="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 px-2 py-2 rounded-lg text-sm" value="${Security.escapeHtml(String(durationDaysDefault || ''))}" oninput="updateAdEndDateFromDays()" />
+                  <input type="number" id="ad-days" min="0" class="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 px-2 py-2 rounded-lg text-sm" value="${Security.escapeHtml(String(durationDaysDefault ?? ''))}" oninput="updateAdEndDateFromDays()" />
                 </div>
               </div>
             </div>
@@ -39989,6 +39954,8 @@ function renderModal() {
     case 'receipt':
       const receiptCustomers = getCustomersVisibleToCurrentUser();
       const receiptData = state.modalData || {};
+      // An old job with no notPaidCollection still awaiting delivery opens as Delivery, not In Shop.
+      const npCollection = receiptData.statusDetail?.notPaidCollection || (receiptData.status === 'Not Paid' && isDeliveryReceiptRecord(receiptData) && !['Office', 'Delivered', 'In Progress', 'Canceled'].includes(receiptData.deliveryStatus) ? 'delivery' : 'office');
       const isAdminReceipt = isCurrentUserAdmin();
       const existingPayments = _fillReceiptFormRows(receiptData);
       const receiptDeliveryUsers = getVisibleRecords(state.users).filter(u => isDeliveryRole(u.role));
@@ -40170,34 +40137,34 @@ function renderModal() {
                     <i data-lucide="map-pin" class="w-3 h-3"></i>
                     <span>${isArR ? 'كيف سيدفع العميل؟' : 'How will customer pay?'}</span>
                   </div>
-                  <input type="hidden" id="notpaid-collection-value" value="${Security.escapeHtml(String(receiptData.statusDetail?.notPaidCollection || 'office'))}" />
+                  <input type="hidden" id="notpaid-collection-value" value="${Security.escapeHtml(npCollection)}" />
                         <div class="grid grid-cols-2 gap-3">
-                    <button type="button" onclick="selectNotPaidCollection('office')" class="notpaid-collection-btn group relative overflow-hidden p-4 rounded-xl text-center transition-all duration-300 ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-xl shadow-blue-500/30 scale-[1.02]' : 'bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-lg'}" data-value="office">
+                    <button type="button" onclick="selectNotPaidCollection('office')" class="notpaid-collection-btn group relative overflow-hidden p-4 rounded-xl text-center transition-all duration-300 ${npCollection === 'office' ? 'bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-xl shadow-blue-500/30 scale-[1.02]' : 'bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-lg'}" data-value="office">
                       <div class="flex flex-col items-center space-y-2">
-                        <span class="w-12 h-12 rounded-2xl ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'bg-white/20' : 'bg-gradient-to-br from-blue-100 to-indigo-200 dark:from-blue-900/50 dark:to-indigo-900/50'} flex items-center justify-center shadow-inner">
-                          <i data-lucide="store" class="w-6 h-6 ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'text-white' : 'text-blue-600 dark:text-blue-400'}"></i>
+                        <span class="w-12 h-12 rounded-2xl ${npCollection === 'office' ? 'bg-white/20' : 'bg-gradient-to-br from-blue-100 to-indigo-200 dark:from-blue-900/50 dark:to-indigo-900/50'} flex items-center justify-center shadow-inner">
+                          <i data-lucide="store" class="w-6 h-6 ${npCollection === 'office' ? 'text-white' : 'text-blue-600 dark:text-blue-400'}"></i>
                         </span>
                           <div>
-                          <div class="font-bold text-sm ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'text-white' : 'text-slate-800 dark:text-slate-200'}">${isArR ? 'في المحل' : 'In Shop'}</div>
-                          <div class="text-[10px] ${!receiptData.statusDetail?.notPaidCollection || receiptData.statusDetail?.notPaidCollection === 'office' ? 'text-white/70' : 'text-slate-500 dark:text-slate-400'}">${isArR ? 'العميل يزور المكتب' : 'Customer visits office'}</div>
+                          <div class="font-bold text-sm ${npCollection === 'office' ? 'text-white' : 'text-slate-800 dark:text-slate-200'}">${isArR ? 'في المحل' : 'In Shop'}</div>
+                          <div class="text-[10px] ${npCollection === 'office' ? 'text-white/70' : 'text-slate-500 dark:text-slate-400'}">${isArR ? 'العميل يزور المكتب' : 'Customer visits office'}</div>
                           </div>
                       </div>
                     </button>
-                    <button type="button" onclick="selectNotPaidCollection('delivery')" class="notpaid-collection-btn group relative overflow-hidden p-4 rounded-xl text-center transition-all duration-300 ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-xl shadow-emerald-500/30 scale-[1.02]' : 'bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:border-emerald-400 dark:hover:border-emerald-600 hover:shadow-lg'}" data-value="delivery">
+                    <button type="button" onclick="selectNotPaidCollection('delivery')" class="notpaid-collection-btn group relative overflow-hidden p-4 rounded-xl text-center transition-all duration-300 ${npCollection === 'delivery' ? 'bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-xl shadow-emerald-500/30 scale-[1.02]' : 'bg-white/80 dark:bg-slate-800/60 hover:bg-white dark:hover:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 hover:border-emerald-400 dark:hover:border-emerald-600 hover:shadow-lg'}" data-value="delivery">
                       <div class="flex flex-col items-center space-y-2">
-                        <span class="w-12 h-12 rounded-2xl ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'bg-white/20' : 'bg-gradient-to-br from-emerald-100 to-teal-200 dark:from-emerald-900/50 dark:to-teal-900/50'} flex items-center justify-center shadow-inner">
-                          <i data-lucide="truck" class="w-6 h-6 ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'text-white' : 'text-emerald-600 dark:text-emerald-400'}"></i>
+                        <span class="w-12 h-12 rounded-2xl ${npCollection === 'delivery' ? 'bg-white/20' : 'bg-gradient-to-br from-emerald-100 to-teal-200 dark:from-emerald-900/50 dark:to-teal-900/50'} flex items-center justify-center shadow-inner">
+                          <i data-lucide="truck" class="w-6 h-6 ${npCollection === 'delivery' ? 'text-white' : 'text-emerald-600 dark:text-emerald-400'}"></i>
                         </span>
                           <div>
-                          <div class="font-bold text-sm ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'text-white' : 'text-slate-800 dark:text-slate-200'}">${isArR ? 'توصيل' : 'Delivery'}</div>
-                          <div class="text-[10px] ${receiptData.statusDetail?.notPaidCollection === 'delivery' ? 'text-white/70' : 'text-slate-500 dark:text-slate-400'}">${isArR ? 'السائق يحصّل الدفع' : 'Driver collects payment'}</div>
+                          <div class="font-bold text-sm ${npCollection === 'delivery' ? 'text-white' : 'text-slate-800 dark:text-slate-200'}">${isArR ? 'توصيل' : 'Delivery'}</div>
+                          <div class="text-[10px] ${npCollection === 'delivery' ? 'text-white/70' : 'text-slate-500 dark:text-slate-400'}">${isArR ? 'السائق يحصّل الدفع' : 'Driver collects payment'}</div>
                         </div>
                       </div>
                     </button>
                   </div>
                   
                   <!-- Delivery Person Selection (shown when Delivery is selected) -->
-                  <div id="notpaid-delivery-person-section" class="${receiptData.statusDetail?.notPaidCollection === 'delivery' ? '' : 'hidden'} mt-3 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-700">
+                  <div id="notpaid-delivery-person-section" class="${npCollection === 'delivery' ? '' : 'hidden'} mt-3 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-700">
                     <label class="block text-xs font-bold text-emerald-700 dark:text-emerald-300 mb-2 flex items-center space-x-2">
                       <i data-lucide="user-check" class="w-4 h-4"></i>
                       <span>${isArR ? 'تعيين موظف التوصيل' : 'Assign Delivery Person'}</span>
@@ -41326,8 +41293,9 @@ function getAdMutationFingerprint(action, adId, expectedLastModified, data) {
   if (Array.isArray(stable.editHistory)) {
     stable.editHistory = stable.editHistory.map(row => ({ ...row, editedAt: '' }));
   }
+  // A top-up's typed day stays (a changed day is a new Save); only an empty box's press time goes.
   if (Array.isArray(stable.topUps)) {
-    stable.topUps = stable.topUps.map(row => ({ ...row, date: '' }));
+    stable.topUps = stable.topUps.map(row => ({ ...row, date: /T00:00:00\.000Z$/.test(row.date) ? row.date : '' }));
   }
   // A budget-growing Save stamps its growth row with the moment of the press: the delta stays, the date
   // goes, or the retry got a new key and a false "changed on another device" 409.
@@ -41486,6 +41454,13 @@ async function adoptAlreadySavedAd(form, stillOpen) {
     ? 'هذا الإعلان محفوظ مسبقاً، فقد نجح الحفظ الأول. افتحه من الإعلانات لمراجعته.'
     : 'This ad was already saved: the first Save went through. Open it from Ads to check it.', 'warning');
   return true;
+}
+
+// The server's _financial_shop_coverage_link (company rows on receiptId, no due row), else ''.
+function getAdShopCoverageLink(ad) {
+  const rid = String(ad?.receiptId || '');
+  return rid && getAdPaymentState(ad) === 'not_paid' && ad.collectionMethod === 'in_shop' && !_relinkNormalizePool(ad.dueAllocations).length
+    && _relinkNormalizePool(ad.companyFundingAllocations).some(row => row.receiptId === rid) ? rid : '';
 }
 
 function resolveAdPrimaryReceiptId({ paymentStatus, collectionMethod, linkedDeliveryReceiptId, allocations, dueAllocations } = {}) {
@@ -41684,7 +41659,8 @@ function terminalSettleOnlyChangesFundingAndPayment(liveAd, adUpdates, photosDir
 }
 
 // Point stop/refund baselines naming the VACATED receipt at the one new receipt (as
-// _financial_apply_relink), or the delete guard never frees it. No-op unless exactly one is new.
+// _financial_apply_relink), or the delete guard never frees it. No-op unless exactly one is new
+// or, none new, exactly one is left (funding moved onto a receipt already funding the ad).
 function _relinkBaselineUpdates(liveAd, pools) {
   const oldIds = new Set();
   ['receiptAllocations', 'dueAllocations', 'mergedPaidAllocations'].forEach(field => {
@@ -41695,8 +41671,9 @@ function _relinkBaselineUpdates(liveAd, pools) {
   const newIds = new Set([...pools.paid, ...pools.due].map(row => String(row.receiptId)));
   const vacated = new Set([...oldIds].filter(id => id && !newIds.has(id)));
   const introduced = [...newIds].filter(id => id && !oldIds.has(id));
-  if (!vacated.size || introduced.length !== 1) return {};
-  const replacement = introduced[0];
+  const targets = introduced.length ? introduced : [...newIds].filter(Boolean);
+  if (!vacated.size || targets.length !== 1) return {};
+  const replacement = targets[0];
   const retargetRows = rows => (Array.isArray(rows)
     ? rows.map(row => (row && vacated.has(String(row.receiptId || '')) ? { ...row, receiptId: replacement } : row))
     : rows);
@@ -41782,7 +41759,8 @@ async function applyLocalReceiptRelink(liveAd, pools) {
     updates.mergedPaidAllocations = [];
     updates.hasMergedPaidFunds = false;
     updates.linkedDeliveryReceiptId = '';
-    updates.receiptId = linkedId || (paidIds[0] || '');
+    // As the server: a paid-row link for a Paid ad only.
+    updates.receiptId = linkedId || (paymentState === 'paid' ? paidIds[0] || '' : getAdShopCoverageLink(liveAd));
   }
   Object.assign(updates, _relinkBaselineUpdates(liveAd, pools));
   Object.assign(updates, _relinkHistoryUpdates(liveAd, pools, false));
@@ -42193,6 +42171,11 @@ async function handleModalSubmit() {
         collectionPayments = getReceiptPaymentData();
         const totals = getPaymentTotalsFromDom();
         amountUSD = totals.totalR2;
+        // Rows worth a kept In Shop debt to the cent (its round-trip row) keep it, as the server's kept-debt branch and rows_echo_budget.
+        const kept = state.modalData, rid = String(kept?.receiptId || ''), on = rows => _relinkNormalizePool(rows).some(r => r.receiptId === rid);
+        const keptUSD = isEdit && isUnpaidShop && getAdPaymentState(kept) === 'not_paid' && kept.collectionMethod === 'in_shop' && !_relinkNormalizePool(kept.dueAllocations).length
+          && (!rid || on(kept.companyFundingAllocations) || on(kept.receiptAllocations) && !getAdLegacyDueMirrorUSD(kept, rid)) && +kept.amountUSD;
+        if (keptUSD > 0 && keptUSD <= amountUSD && Math.floor(collectionPayments.reduce((s, p) => s + (p.rate2 > 0 && p.amount * (_DELIVERY_USD_METHODS.includes(p.method) ? p.rate : 1) / p.rate2), 0) * 100 + 1e-6) / 100 <= keptUSD) amountUSD = keptUSD;
       }
       
       // A Driver debt uses the linked receipt's rate. Other flows preserve the
@@ -42219,7 +42202,9 @@ async function handleModalSubmit() {
       const extraTime = state.modalData?.extraTimeMinutes;
       const startDate = document.getElementById('ad-start-date')?.value;
       const endDate = document.getElementById('ad-end-date')?.value;
-      const days = parseInt(document.getElementById('ad-days')?.value) || undefined;
+      // Days 0 is real and an empty box is null: an omitted days kept the old one on the server.
+      const daysRaw = parseInt(document.getElementById('ad-days')?.value, 10);
+      const days = Number.isFinite(daysRaw) ? Math.max(0, daysRaw) : null;
       
       const pageId = document.getElementById('ad-page')?.value || '';
       if (!pageId) {
@@ -42261,7 +42246,9 @@ async function handleModalSubmit() {
         );
         return;
       }
-      if (isUnpaidShop && selectedUnpaidReceiptId && amountUSD <= 0) {
+      // A company-covered link stays, as on the server, once the paid rows are loaded (else dropped).
+      const keptCoverLink = isUnpaidShop && amountUSD <= 0 && state.tempMergeFunding && selectedUnpaidReceiptId === getAdShopCoverageLink(state.modalData) ? selectedUnpaidReceiptId : '';
+      if (isUnpaidShop && selectedUnpaidReceiptId && amountUSD <= 0 && !keptCoverLink) {
         showNotification(
           isArSubAd ? 'تنبيه' : 'Validation',
           isArSubAd ? 'أدخل ميزانية الإعلان من الوصل غير المدفوع.' : 'Enter the ad budget from the unpaid receipt.',
@@ -42624,6 +42611,8 @@ async function handleModalSubmit() {
           );
           return;
         }
+        // + company money, as the server; a kept covered link never drops below the stored budget.
+        amountUSD = Math.max(Math.round((amountUSD + getAdCompanyCoveredUSD(state.modalData)) * 100) / 100, keptCoverLink && +state.modalData.amountUSD || 0);
       }
       
       // Receipt funding can cover some/all of the budget, but can never redefine
@@ -42652,7 +42641,8 @@ async function handleModalSubmit() {
         exchangeRate,
         amountLocal: adAmountLocalForSave(amountUSD, exchangeRate),
         paymentMethod: (isPaid ? '' : (collectionPayments[0]?.method || '')) || '',
-        status: state.modalData?.status || 'Active',
+        // An edit echoes the stored status only: a guessed 'Active' got 405 for an old status-less ad.
+        status: isEdit ? state.modalData?.status : 'Active',
         // Not Paid + Driver on a temp delivery receipt: the receipt carries the delivery, so the ad
         // stays off the Delivery dashboard (no duplicates).
         deliveryStatus: (paymentStatus === 'not_paid' && collectionMethod === 'driver') ? 'Office' : (state.modalData?.deliveryStatus || 'Office'),
@@ -42663,7 +42653,7 @@ async function handleModalSubmit() {
           linkedDeliveryReceiptId,
           allocations: finalAllocations,
           dueAllocations
-        }),
+        }) || keptCoverLink,
         paymentStatus,
         collectionMethod,
         adLinks: adLinkInputs,
@@ -43467,34 +43457,45 @@ async function cleanupAdFundingLinks(receiptId) {
   return touched;
 }
 
-// A CANCELED delivery's debt is never collected: release the ads' due-funding rows on it (the ads
-// stay), or uncollectible money backs their budgets forever. Returns how many ads changed.
+// _financial_ad_holds_due_promise: live due on rid, or a frozen stop/refund baseline's.
+function _holdsDue(ad, rid) {
+  const legacy = _legacyDueReceiptIdForAd(ad), base = ad.stopAllocationBaseline, on = rows => (_oldLydRowsMap(rows).get(rid) || 0) > 0;
+  try {
+    return on(ad.dueAllocations) || (legacy === rid && !_oldLydRowsMap(ad.dueAllocations).size && _localLegacyDueMinor(ad) > 0) || getAdUnpricedLydDebtReceiptId(ad) === rid
+      || (legacy === rid && ['Full', 'Partial'].includes(ad.refundType) && +ad.refundDueLegacyLYD > 0) || on(ad.refundDueBaseline) || (!!base && typeof base == 'object'
+      && !Array.isArray(base) && (on(base.due) || (String(base.dueLegacyReceiptId || legacy) === rid && _localFundingMinor(base.dueLegacy) > 0)));
+  } catch (_) {
+    return isAdLinkedToReceipt(ad, rid);  // junk money never keeps the link
+  }
+}
+
+// A canceled delivery or a receipt closed in local mode owes nothing: _financial_release_canceled_due, locally.
 async function releaseCanceledDeliveryDueFunding(receiptId) {
-  const rid = String(receiptId || '');
+  const rid = String(receiptId || ''), keep = rows => (Array.isArray(rows) ? rows : []).filter(r => r && typeof r == 'object' && String(r.receiptId || '') !== rid);
+  const ads = rid ? state.ads.filter(a => a && !a._deleted && a.recordType !== 'receipt' && _holdsDue(a, rid)) : [];
   let touched = 0;
-  // An old LYD-only debt no rate prices (u1#3) is cleared too: a canceled delivery owes nothing at any rate.
-  const oldDebt = a => !!rid && getAdUnpricedLydDebtReceiptId(a) === rid;
-  const affectedAds = state.ads.filter(a => a && !a._deleted && a.recordType !== 'receipt' && (
-    (Array.isArray(a.dueAllocations) && a.dueAllocations.some(al => String(al?.receiptId || '') === rid)) ||
-    (isAdLegacyDueMirrorForReceipt(a, rid) && getAdLegacyDueMirrorUSD(a, rid) > 0) || oldDebt(a)
-  ));
-  for (const ad of affectedAds) {
-    const updates = {};
-    if (Array.isArray(ad.dueAllocations)) {
-      const kept = ad.dueAllocations.filter(al => String(al?.receiptId || '') !== rid);
-      if (kept.length !== ad.dueAllocations.length) updates.dueAllocations = kept;
-    }
-    // Legacy single-field shape predating dueAllocations: the shared reader names the mirror, so this
-    // clears exactly what the balance readers counted (USD and LYD), like the server.
-    if ((isAdLegacyDueMirrorForReceipt(ad, rid) && getAdLegacyDueMirrorUSD(ad, rid) > 0) || oldDebt(ad)) {
-      updates.dueAmountToUseUSD = 0;
-      updates.dueAmountToUseLYD = 0;
-    }
-    if (Object.keys(updates).length) {
-      const saved = await updateRecord(state.ads, ad.id, updates);
-      if (!saved) throw new Error('Failed to release canceled-delivery funding');
+  try {
+    for (const ad of ads) {
+      const legacy = _legacyDueReceiptIdForAd(ad), base = ad.stopAllocationBaseline, updates = { dueAllocations: keep(ad.dueAllocations) };
+      let lyd = 0;
+      if (legacy === rid) {
+        Object.assign(updates, { dueAmountToUseUSD: 0, dueAmountToUseLYD: 0, refundDueLegacyLYD: undefined }, getAdPaymentState(ad) === 'not_paid' && ad.collectionMethod === 'in_shop' && { receiptId: '' });
+        try { lyd = _localFundingMinor(_oldLydFigureReceiptId(ad) ? ad.dueAmountToUseLYD : ['Full', 'Partial'].includes(ad.refundType) ? ad.refundDueLegacyLYD : 0); } catch (_) {}
+        if (lyd) Object.assign(updates, buildAdEditHistoryUpdates(ad, [{ field: 'Old LYD Debt', from: `${Math.floor(lyd / 100)}.${String(lyd % 100).padStart(2, '0')} LYD`, to: '0.00 LYD' },
+          { field: 'Old LYD Debt Release Reason', from: '—', to: 'Receipt canceled or lost' }]));  // record_receipt_cancel_trail
+      }
+      if (base && typeof base == 'object' && !Array.isArray(base)) updates.stopAllocationBaseline = { ...base, due: keep(base.due), ...(String(base.dueLegacyReceiptId || legacy) === rid && { dueLegacy: 0, dueLegacyReceiptId: '' }) };
+      if (Array.isArray(ad.refundDueBaseline)) updates.refundDueBaseline = keep(ad.refundDueBaseline);
+      if (!await updateRecord(state.ads, ad.id, updates)) throw new Error('Release failed');
       touched += 1;
+      if (lyd) addLog('update', 'ad', ad.id, 'Old LYD debt released', { trigger: 'receiptCancel', releaseReason: 'receipt_closed', lydMinor: lyd, receiptId: rid });
     }
+  } catch (error) {
+    const ar = state.language === 'ar', n = ads.length - touched;  // no device transaction: name what is left
+    showNotification(ar ? 'تعذر تحرير التمويل' : 'Funding not released', ar
+      ? `حُفظ، لكن ${n} إعلان(ات) ما زالت تستخدم تمويل هذا الوصل. افتح كلاً منها واستبدل الوصل.`
+      : `Saved, but ${n} ad(s) still use this receipt's funding. Open each one and replace the receipt.`, 'error');
+    throw error;
   }
   return touched;
 }
@@ -43612,10 +43613,10 @@ async function deleteCustomer(id, seen) {
     if (!await flushBatchDeletes(batchDeleteOps.collectServerOps)) return;
     // Unlink the customer from pages (a ghost id showed a deleted owner), only after the delete
     // stuck: a refused delete leaves the pages linked.
-    for (const page of getVisibleRecords(state.pages)) {
-      if (Array.isArray(page.customerIds) && page.customerIds.includes(id)) {
-        await updateRecord(state.pages, page.id, { customerIds: page.customerIds.filter(cid => cid !== id) });
-      }
+    // An old scalar customerId counts too (a merge reply installs it raw); the written array replaces it.
+    for (const page of getLinkedPagesForCustomer(id)) {
+      const linked = Array.isArray(page.customerIds) ? page.customerIds : [page.customerId];
+      await updateRecord(state.pages, page.id, { customerIds: linked.filter(cid => String(cid ?? '').trim() !== String(id)) });
     }
     const deletedCount = linkedReceipts.length + linkedAds.length;
     showNotification(
@@ -44313,21 +44314,19 @@ function metaAdsActiveRemainingSummary() {
   // Remaining budget of ads whose Meta ad is ACTIVE, per ad account (local only). Open-ended
   // ads (daily budget, no end) have no total: listed apart, never counted as 0.
   const byAccount = new Map();
+  const owners = new Map();
   let totalMinor = 0;
   let count = 0;
-  let openEnded = 0;
-  let currency = 'USD';
-  let currencySet = false;
-  (state.ads || []).forEach(ad => {
-    if (!ad || ad._deleted || ad.recordType === 'receipt' || !ad.metaAdId) return;
-    if (String(ad.metaEffectiveStatus || '').toUpperCase() !== 'ACTIVE') return;
-    if (!currencySet && ad.metaCurrency) { currency = String(ad.metaCurrency); currencySet = true; }
-    if (metaAdsPlannedTotalMinor(ad) <= 0) {
-      openEnded += 1;
-      return;
-    }
-    const remaining = metaAdsTotalRemainingMinor(ad);
-    totalMinor += remaining;
+  const code = ad => String(ad.metaCurrency || '').trim().toUpperCase();
+  // A shared budget (ad set, or campaign for CBO) counts once, minus the spend of each of its Meta ads once.
+  const owner = ad => ad.metaBudgetSource === 'campaign' && ad.metaCampaignId ? `c${ad.metaCampaignId}` : ad.metaAdSetId ? `s${ad.metaAdSetId}` : `a${ad.metaAdId}`;
+  const linked = (state.ads || []).filter(ad => ad && !ad._deleted && ad.recordType !== 'receipt' && ad.metaAdId);
+  const active = linked.filter(ad => String(ad.metaEffectiveStatus || '').toUpperCase() === 'ACTIVE');
+  const funded = active.filter(ad => metaAdsPlannedTotalMinor(ad) > 0);
+  // One currency (USD if any): EUR is never added as $; other or unknown ones are counted apart.
+  const currency = funded.some(metaAdCurrencyIsKnownUSD) ? 'USD' : (funded.map(code).find(Boolean) || 'USD');
+  funded.forEach(ad => {
+    if (code(ad) !== currency) return;
     count += 1;
     const key = String(ad.metaAdAccountId || ad.metaAdAccountName || 'unknown');
     const row = byAccount.get(key) || {
@@ -44335,14 +44334,23 @@ function metaAdsActiveRemainingSummary() {
       totalMinor: 0,
       count: 0
     };
-    row.totalMinor += remaining;
     row.count += 1;
     byAccount.set(key, row);
+    if (!owners.has(owner(ad))) owners.set(owner(ad), { ad, row, left: metaAdsTotalRemainingMinor(ad) });
+  });
+  new Map(linked.map(ad => [ad.metaAdId, ad])).forEach(ad => {
+    const o = owners.get(owner(ad));
+    if (o && o.ad.metaAdId !== ad.metaAdId) o.left -= Math.max(0, Number(ad.metaSpendMinor) || 0);
+  });
+  owners.forEach(o => {
+    totalMinor += Math.max(o.left, 0);
+    o.row.totalMinor += Math.max(o.left, 0);
   });
   return {
     totalMinor,
     count,
-    openEnded,
+    openEnded: active.length - funded.length,
+    otherCurrency: funded.length - count,
     currency,
     byAccount: [...byAccount.values()].sort((a, b) => b.totalMinor - a.totalMinor)
   };
@@ -45127,26 +45135,24 @@ function updateReconciliationPreview(id) {
 function captureReconciliationEdits(container) {
   const prefix = 'reconciliation-spent-';
   const edits = [];
+  const left = id => document.getElementById(`reconciliation-remaining-${id}`)?.textContent;
   Array.prototype.forEach.call(container?.querySelectorAll?.(`input[id^="${prefix}"]`) || [], el => {
-    if (el.value === el.defaultValue) return;
     const id = String(el.id).slice(prefix.length);
     const box = document.getElementById(`reconciliation-informed-${id}`);
-    edits.push({
-      id, value: el.value,
-      ticked: !!box && box.checked === true && box.disabled !== true,
-      remaining: document.getElementById(`reconciliation-remaining-${id}`)?.textContent
-    });
+    const ticked = !!box && box.checked === true && box.disabled !== true;
+    if (el.value === el.defaultValue && !ticked) return;
+    edits.push({ id, value: el.value, ticked, remaining: left(id) });
   });
   return () => edits.forEach(edit => {
     const el = document.getElementById(prefix + edit.id);
-    // The redraw emitted another spend (it wins) or the card is gone: nothing typed is left to preview.
-    if (!el || el.value !== edit.value || el.value === el.defaultValue) return;
-    updateReconciliationPreview(edit.id);
     const box = document.getElementById(`reconciliation-informed-${edit.id}`);
-    if (edit.ticked && box && box.disabled !== true
-      && document.getElementById(`reconciliation-remaining-${edit.id}`)?.textContent === edit.remaining) {
-      box.checked = true;
+    // No typed spend left to preview: a tick render() put back stays only on the remainder the user saw.
+    if (!el || el.value !== edit.value || el.value === el.defaultValue) {
+      if (box && box.checked && !box.disabled && left(edit.id) !== edit.remaining) box.checked = false;
+      return;
     }
+    updateReconciliationPreview(edit.id);
+    if (edit.ticked && box && box.disabled !== true && left(edit.id) === edit.remaining) box.checked = true;
   });
 }
 
@@ -45350,9 +45356,13 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   // it is NOT added to the denominator again.
   const _sumAlloc = (arr) => Array.isArray(arr) ? arr.reduce((s, a) => s + (parseFloat(a.amountUSD) || 0), 0) : 0;
   const _poolPaid = _sumAlloc(ad.receiptAllocations);
+  const _legacyDueRid = String(ad.linkedDeliveryReceiptId || ad.receiptId || '');
+  // A rowless legacy debt: its dollars, else its dinars at the ad's trusted rate (the readers, the server's stop).
+  let _legacyDueUSD = parseFloat(ad.dueAmountToUseUSD) || 0;
+  try { if (!_legacyDueUSD && isAdLegacyDueMirrorForReceipt(ad, _legacyDueRid)) _legacyDueUSD = _localLegacyDueMinor(ad) / 100; } catch (_) {}
   const _poolDue = (Array.isArray(ad.dueAllocations) && ad.dueAllocations.length)
     ? _sumAlloc(ad.dueAllocations)
-    : (parseFloat(ad.dueAmountToUseUSD) || 0);
+    : _legacyDueUSD;
   const _poolTotal = _poolPaid + _poolDue;
   // Single fraction every block uses: share of each allocation to return on a
   // first stop, or to adjust on a re-stop edit.
@@ -45380,7 +45390,7 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
       receipt: snap(ad.receiptAllocations),
       due: snap(ad.dueAllocations),
       merged: snap(ad.mergedPaidAllocations),
-      dueLegacy: (Array.isArray(ad.dueAllocations) && ad.dueAllocations.length) ? 0 : (parseFloat(ad.dueAmountToUseUSD) || 0),
+      dueLegacy: (Array.isArray(ad.dueAllocations) && ad.dueAllocations.length) ? 0 : _legacyDueUSD,
     };
   }
 
@@ -45430,11 +45440,9 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
   const _planDue = _planFor(ad.dueAllocations, _baseline ? _baseline.due : []);
   const _planMerged = _planFor(ad.mergedPaidAllocations, _baseline ? _baseline.merged : []);
 
-  // A rowless legacy debt lives only in the dueAmountToUseUSD mirror (migrateOldDataFormats makes a row for
+  // A rowless legacy debt lives only in the dueAmountToUse* mirror (migrateOldDataFormats makes a row for
   // a linked delivery only): a stop-edit rescales it like a row, as the server re-plans dueLegacy. Only while
   // its receipt can still carry debt: a canceled one zeroed the mirror but not this baseline.
-  const _legacyDueUSD = parseFloat(ad.dueAmountToUseUSD) || 0;
-  const _legacyDueRid = String(ad.linkedDeliveryReceiptId || ad.receiptId || '');
   const _legacyDueReceipt = isAdLegacyDueMirrorForReceipt(ad, _legacyDueRid)
     ? state.receipts.find(r => String(r.id) === _legacyDueRid && !r._deleted
       && !['Canceled', 'Lost', 'Destroyed'].includes(String(r.status || '')))
@@ -45567,11 +45575,11 @@ async function confirmStopAd(id, source = 'modal', oldDebtRetry = false) {
     // Keep the legacy dueAmountToUseUSD field in sync with dueAllocations
     ad.dueAmountToUseUSD = Math.round(ad.dueAllocations.reduce((sum, alloc) => sum + (parseFloat(alloc.amountUSD) || 0), 0) * 100) / 100;
     ad.dueAmountToUseLYD = 0;
-  } else if (ad.dueAmountToUseUSD > 0 && !isEditing && newRemainingUSD > 0) {
+  } else if (_legacyDueUSD > 0 && !isEditing && newRemainingUSD > 0) {
     // Legacy: Handle ads with dueAmountToUseUSD but no dueAllocations array.
     // Return only this pool's share of the remainder (global apportionment).
-    const reductionAmount = Math.min(ad.dueAmountToUseUSD * returnFraction, ad.dueAmountToUseUSD);
-    ad.dueAmountToUseUSD = Math.round(Math.max(ad.dueAmountToUseUSD - reductionAmount, 0) * 100) / 100;
+    const reductionAmount = Math.min(_legacyDueUSD * returnFraction, _legacyDueUSD);
+    ad.dueAmountToUseUSD = Math.round(Math.max(_legacyDueUSD - reductionAmount, 0) * 100) / 100;
     ad.dueAmountToUseLYD = 0;
 
     if (ad.linkedDeliveryReceiptId) {
@@ -45870,194 +45878,21 @@ function printCurrentPage() {
   window.print();
 }
 
-async function exportData() {
+// Tools that ship in admin-tools.js for the startup budget (the admin backup tools in src/16c-admin-backup.js,
+// passkey setup in src/04b-passkey-setup.js): load the bundle, then run. A press is a person asking, so it
+// retries a failed download at once instead of waiting out the cooldown.
+async function _runLazyTool(pick) {
+  if (_adminToolsBundleState === 'failed') { _adminToolsBundleState = 'unloaded'; _adminToolsLastFailureAt = 0; }
+  try { await ensureAdminToolsLoaded(); } catch (_) {}
+  const run = pick();
+  if (run) return run();
   const isAr = state.language === 'ar';
-  // Local mode exports its whole workspace. Server mode exports only the loaded records (maybe stale or
-  // permission-scoped); the online restore cannot write users, wallet ledger, subscriptions or audit history.
-  if (!isCurrentUserAdmin()) {
-    showNotification(
-      state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied',
-      state.language === 'ar' ? 'تصدير النسخة الاحتياطية الكاملة للمدير فقط' : 'Full backup export is Admin only',
-      'error'
-    );
-    return;
-  }
-  const serverPartialSnapshot = isServerModeEnabled();
-  if (serverPartialSnapshot) {
-    const proceed = await appConfirm(
-      state.language === 'ar'
-        ? 'هذا تقرير جزئي من البيانات المحمّلة حالياً، وليس نسخة خادم قابلة للاستعادة. قد يكون قديماً أو ناقصاً، وتم حذف بيانات نظام الملابس للحفاظ على سلامة المخزون. استيراد ملفات الخادم معطّل ويتطلب صيانة خارج التطبيق. هل تريد المتابعة؟'
-        : 'This is a PARTIAL report of data currently loaded on this device, not a restorable full-server backup. It may be stale or incomplete. The clothes domain is omitted to protect inventory integrity. Server-file import is disabled and requires an offline maintenance workflow. Continue?'
-    );
-    if (!proceed) return;
-  }
-  // Create secure export (no plaintext secrets)
-  const exportState = JSON.parse(JSON.stringify(state));
-
-  // Remove sensitive data from export
-  if (exportState.users) {
-    exportState.users = exportState.users.map(u => {
-      const copy = { ...u };
-      // Never export plaintext passwords (hashed credentials are OK for restore)
-      delete copy.password;
-      return copy;
-    });
-  }
-  // Wallet/subscriptions are safe to export (no secrets), but keep the structure explicit
-  if (!Array.isArray(exportState.walletTransactions)) exportState.walletTransactions = [];
-  if (!Array.isArray(exportState.serviceSubscriptions)) exportState.serviceSubscriptions = [];
-  if (exportState.cloudConfig) {
-    exportState.cloudConfig = {
-      ...exportState.cloudConfig,
-      apiKey: undefined // Don't export API keys
-    };
-  }
-
-  // Safety: export VISIBLE records only (do not export deleted/archived items).
-  // This prevents "ghost" records from reappearing after restore.
-  const countVisible = (arr) => (Array.isArray(arr) ? arr.filter(r => r && typeof r === 'object' && !r._deleted).length : 0);
-  const countDeleted = (arr) => (Array.isArray(arr) ? arr.filter(r => r && typeof r === 'object' && !!r._deleted).length : 0);
-  const filterVisible = (arr) => (Array.isArray(arr) ? arr.filter(r => r && typeof r === 'object' && !r._deleted) : []);
-
-  const counts = {
-    ads: { visible: countVisible(exportState.ads), deleted: countDeleted(exportState.ads) },
-    receipts: { visible: countVisible(exportState.receipts), deleted: countDeleted(exportState.receipts) },
-    customers: { visible: countVisible(exportState.customers), deleted: countDeleted(exportState.customers) },
-    pages: { visible: countVisible(exportState.pages), deleted: countDeleted(exportState.pages) },
-    users: { visible: countVisible(exportState.users), deleted: countDeleted(exportState.users) },
-    exchangeRateHistory: { visible: countVisible(exportState.exchangeRateHistory), deleted: countDeleted(exportState.exchangeRateHistory) },
-    logs: { visible: countVisible(exportState.logs), deleted: countDeleted(exportState.logs) },
-    walletTransactions: { visible: countVisible(exportState.walletTransactions), deleted: countDeleted(exportState.walletTransactions) },
-    serviceSubscriptions: { visible: countVisible(exportState.serviceSubscriptions), deleted: countDeleted(exportState.serviceSubscriptions) },
-    clothesProducts: { visible: countVisible(exportState.clothesProducts), deleted: countDeleted(exportState.clothesProducts) },
-    clothesShipments: { visible: countVisible(exportState.clothesShipments), deleted: countDeleted(exportState.clothesShipments) },
-    clothesOrders: { visible: countVisible(exportState.clothesOrders), deleted: countDeleted(exportState.clothesOrders) },
-    clothesSettings: { visible: countVisible(exportState.clothesSettings), deleted: countDeleted(exportState.clothesSettings) },
-    adCampaignRequests: { visible: countVisible(exportState.adCampaignRequests), deleted: countDeleted(exportState.adCampaignRequests) }
-  };
-
-  exportState.ads = filterVisible(exportState.ads);
-  exportState.receipts = filterVisible(exportState.receipts);
-  exportState.customers = filterVisible(exportState.customers);
-  exportState.pages = filterVisible(exportState.pages);
-  exportState.users = filterVisible(exportState.users);
-  exportState.exchangeRateHistory = filterVisible(exportState.exchangeRateHistory);
-  exportState.logs = filterVisible(exportState.logs);
-  if (Array.isArray(exportState.dollarPurchases)) exportState.dollarPurchases = filterVisible(exportState.dollarPurchases);
-  exportState.walletTransactions = filterVisible(exportState.walletTransactions);
-  exportState.serviceSubscriptions = filterVisible(exportState.serviceSubscriptions);
-  exportState.clothesProducts = filterVisible(exportState.clothesProducts);
-  exportState.clothesShipments = filterVisible(exportState.clothesShipments);
-  exportState.clothesOrders = filterVisible(exportState.clothesOrders);
-  exportState.clothesSettings = filterVisible(exportState.clothesSettings);
-  exportState.adCampaignRequests = filterVisible(exportState.adCampaignRequests);
-  if (serverPartialSnapshot) {
-    // Orders, shipments and products are one inventory domain (clothesOrders is server-transaction controlled):
-    // a partial export invites an unsafe restore, so server reports omit it all; local backups are unchanged.
-    delete exportState.clothesProducts;
-    delete exportState.clothesShipments;
-    delete exportState.clothesOrders;
-    delete exportState.clothesSettings;
-    // Campaign review state is also server-controlled. A browser only has the
-    // permission-scoped rows loaded for the signed-in user, so including it in
-    // a server report could be mistaken for a complete, restorable snapshot.
-    delete exportState.adCampaignRequests;
-  }
-  
-  // Add export metadata
-  const checksum = DataIntegrity.calculateChecksum(exportState);
-  exportState._exportMetadata = {
-    exportedAt: new Date().toISOString(),
-    version: '3.0.1',
-    source: isServerModeEnabled() ? 'server' : 'local',
-    backupScope: serverPartialSnapshot ? 'client-cache-partial' : 'full-local',
-    authoritative: !serverPartialSnapshot,
-    restorableCollections: serverPartialSnapshot
-      ? []
-      : ['customers', 'pages', 'ads', 'receipts', 'exchangeRateHistory', 'clothesProducts', 'clothesShipments', 'clothesOrders', 'clothesSettings', 'adCampaignRequests'],
-    nonRestorableCollections: serverPartialSnapshot
-      ? ['customers', 'pages', 'ads', 'receipts', 'exchangeRateHistory', 'users', 'walletTransactions', 'serviceSubscriptions', 'logs', 'clothesProducts', 'clothesShipments', 'clothesOrders', 'clothesSettings', 'adCampaignRequests']
-      : [],
-    visibleOnly: true,
-    counts,
-    checksum
-  };
-  
-  const dataStr = JSON.stringify(exportState);  // compact: photos are inline, a pretty-printed file can outgrow the import cap
-  // Still handed over, never called a backup: the import refuses a file this large.
-  const backupTooLargeToRestore = (typeof Blob === 'function' ? new Blob([dataStr]).size : dataStr.length) > LOCAL_BACKUP_MAX_BYTES;
-  if (backupTooLargeToRestore) {
-    showNotification(isAr ? 'النسخة كبيرة جداً' : 'Backup too large', isAr ? 'الملف أكبر من الحد الذي يقبله الاستيراد. قلّل الصور أو استخدم نسخة الخادم.' : 'This file is bigger than the import limit. Reduce photos or use the server backup.', 'warning');
-  }
-
-  // In-app browsers and the packaged app cannot download blobs AT ALL: warn BEFORE trying, keep the
-  // local auto-backup, offer the clipboard, and never claim success or silence the reminder here.
-  if (cannotPrintOrDownload()) {
-    createAutoBackup(STORAGE_CONFIG.AUTO_BACKUP_INTERVAL);
-    const isAr = state.language === 'ar';
-    const wantsCopy = typeof copyTextToClipboard === 'function' && await appConfirm(
-      `${inAppLimitationText('download')}\n\n${isAr ? 'هل تريد نسخ النسخة الاحتياطية إلى الحافظة بدلاً من ذلك؟' : 'Copy the backup to the clipboard instead?'}`
-    );
-    if (wantsCopy) {
-      copyTextToClipboard(dataStr).then((ok) => {
-        showNotification(
-          ok ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'فشل النسخ' : 'Copy failed'),
-          ok
-            ? (isAr ? 'تم نسخ النسخة الاحتياطية إلى الحافظة — الصقها في ملف واحفظها في مكان آمن.' : 'Backup copied to the clipboard — paste it into a file and keep it somewhere safe.')
-            : (isAr ? 'تعذّر النسخ إلى الحافظة. افتح الصفحة في متصفحك الحقيقي لتنزيل الملف.' : 'Could not copy to the clipboard. Open this page in your real browser to download the file.'),
-          ok ? 'success' : 'error'
-        );
-      });
-    } else {
-      notifyInAppBrowserLimitation('download');
-    }
-    addAuditLog('Export', 'system', 'Backup export not attempted: in-app browser cannot download files (clipboard offered)');
-    return;
-  }
-
-  const dataBlob = new Blob([dataStr], { type: 'application/json' });
-  const url = URL.createObjectURL(dataBlob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `${serverPartialSnapshot ? 'albayan-server-partial-snapshot' : 'albayan-backup'}-${getTodayDateString()}.json`;
-  // Append before click: Firefox for Android ignores clicks on detached anchors.
-  document.body.appendChild(link);
-  link.click();
-  // iOS Safari fetches a blob: URL for an <a download> asynchronously, AFTER
-  // the click task returns; revoking in the same tick silently cancels the
-  // download. Keep the click synchronous (user gesture) but defer the cleanup.
-  setTimeout(() => {
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  }, 2000);
-  
-  // Refresh the rolling auto-backup only once it is a day old (not a full copy per export)
-  createAutoBackup(STORAGE_CONFIG.AUTO_BACKUP_INTERVAL);
-
-  // Silences the local-mode "export a backup" durability reminder for 5 days
-  // (see maybeShowLocalDataDurabilityReminder in 17-init.js).
-  if (!serverPartialSnapshot && !backupTooLargeToRestore && typeof albayanNoteBackupExported === 'function') {
-    albayanNoteBackupExported();
-  }
-
-  if (backupTooLargeToRestore && !serverPartialSnapshot) {
-    addAuditLog('Export', 'system', 'Local data exported, but the file is above the import limit and cannot be restored');
-    showNotification(
-      state.language === 'ar' ? 'تم التصدير، لكنه ليس نسخة احتياطية' : 'Exported, but not a usable backup',
-      state.language === 'ar' ? 'الملف أكبر من 200 ميغابايت ولن يقبله الاستيراد. قلّل الصور ثم صدّر مرة أخرى.' : 'The file is over 200MB and the import will refuse it. Reduce photos, then export again.',
-      'warning'
-    );
-    return;
-  }
-  addAuditLog('Export', 'system', serverPartialSnapshot ? 'Partial client snapshot exported' : 'Local backup exported successfully');
-  showNotification(
-    state.language === 'ar' ? 'تم التصدير' : 'Exported',
-    serverPartialSnapshot
-      ? (state.language === 'ar' ? 'تم تصدير تقرير جزئي غير قابل للاستعادة. تم حذف بيانات الملابس، واستيراد الخادم يتطلب صيانة خارج التطبيق.' : 'Non-restorable partial report exported. Clothes data is omitted; server restore requires an offline maintenance workflow.')
-      : (state.language === 'ar' ? 'تم تصدير النسخة المحلية بنجاح' : 'Local backup exported successfully'),
-    serverPartialSnapshot ? 'warning' : 'success'
-  );
+  showNotification(isAr ? 'تعذر التحميل' : "Couldn't Load", isAr ? 'تعذر تحميل هذه الأداة. تحقق من الاتصال ثم أعد المحاولة.' : "Couldn't load this tool. Check your connection and try again.", 'error');
 }
+function exportData() { return _runLazyTool(() => typeof exportDataNow === 'function' && exportDataNow); }
+function downloadFullServerBackup(button = null) { return _runLazyTool(() => typeof downloadFullServerBackupNow === 'function' && (() => downloadFullServerBackupNow(button))); }
+function runDataIntegrityAudit() { return _runLazyTool(() => typeof runDataIntegrityAuditNow === 'function' && runDataIntegrityAuditNow); }
+
 
 let _localDataImportGeneration = 0;
 const LOCAL_BACKUP_MAX_BYTES = 200 * 1024 * 1024;  // one limit for export and import
@@ -46261,90 +46096,6 @@ async function clearAllData() {
     saveState();
     showNotification(state.language === 'ar' ? 'تم المسح' : 'Cleared', state.language === 'ar' ? 'تم مسح جميع البيانات' : 'All data cleared', 'success');
     render();
-  }
-}
-let _dataIntegrityAuditInFlight = false;
-
-// The owner's own complete copy: every server row, media included, streamed
-// straight to disk. Deliberately a plain navigation, not an apiFetch: the
-// request timeout would abort a several-hundred-MB download.
-async function downloadFullServerBackup(button = null) {
-  const isAr = state.language === 'ar';
-  if (!isCurrentUserAdmin()) {
-    showNotification(isAr ? 'غير مسموح' : 'Not Allowed', isAr ? 'النسخة الكاملة للمدير فقط.' : 'Only an administrator can download the full backup.', 'error');
-    return;
-  }
-  if (!isServerModeEnabled()) {
-    showNotification(isAr ? 'يتطلب الخادم' : 'Server required', isAr ? 'النسخة الكاملة تأتي من الخادم.' : 'The full backup comes from the server.', 'error');
-    return;
-  }
-  // Packaged app buffers whole responses in memory, and FB/IG webviews cannot
-  // download at all — both would fail confusingly on a huge file.
-  if (cannotPrintOrDownload()) {
-    if (typeof notifyInAppBrowserLimitation === 'function') notifyInAppBrowserLimitation('download');
-    else showNotification(isAr ? 'افتح في المتصفح' : 'Open in a browser', isAr ? 'نزّل النسخة الكاملة من متصفح على الكمبيوتر.' : 'Download the full backup from a browser on a computer.', 'warning');
-    return;
-  }
-  if (button) { button.disabled = true; button.setAttribute('aria-busy', 'true'); }
-  try {
-    const estimate = await apiFullBackupEstimate();
-    const mb = Math.max(1, Math.round(Number(estimate?.approxDownloadBytes || 0) / (1024 * 1024)));
-    const records = Number(estimate?.records || 0);
-    const ok = await appConfirm(isAr
-      ? `تنزيل نسخة كاملة؟\n\n${records} سجل، بحجم تقريبي ${mb} ميجابايت.\n\nالملف يحتوي أسماء العملاء وأرقامهم وصور الوصولات بدون تشفير — احفظه في مكان آمن ولا ترسله في محادثة.`
-      : `Download the full backup?\n\n${records} records, roughly ${mb} MB.\n\nThe file contains customer names, phone numbers and receipt photos in the clear — keep it somewhere safe and do not send it in a chat.`);
-    if (!ok) return;
-    const link = document.createElement('a');
-    link.href = `${getServerBaseUrl()}/api/admin/backup/full`;
-    // Both attributes matter: an ERROR reply (rate limit, another backup
-    // already running) is JSON with no attachment header, and without these
-    // the browser would navigate the running app away and lose its state.
-    link.download = 'albayan-full-backup.ndjson.gz';
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.style.display = 'none';
-    document.body.appendChild(link);
-    link.click();
-    setTimeout(() => { try { link.remove(); } catch (_) {} }, 60000);
-    showNotification(
-      isAr ? 'بدأ التنزيل' : 'Download started',
-      isAr ? `قد يستغرق عدة دقائق (~${mb} ميجابايت). بدء التنزيل لا يعني اكتمال النسخة. احتفظ بالنسخة السابقة حتى يتم التحقق من الملف الجديد؛ إذا انقطع التنزيل فتجاهله وأعد المحاولة.` : `This can take several minutes (~${mb} MB). Starting is not proof of a complete backup. Keep your previous backup until the new file is checked; discard interrupted downloads and retry.`,
-      'info'
-    );
-    addAuditLog('backup', 'full-backup', 'Requested a full server backup download', { resourceType: 'backup' });
-  } catch (error) {
-    const detail = (error?.payload && error.payload.detail) ? error.payload.detail : (error?.message || '');
-    showNotification(isAr ? 'تعذر بدء النسخة' : 'Could not start the backup', String(detail) || (isAr ? 'حاول مرة أخرى.' : 'Please try again.'), 'error');
-  } finally {
-    if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
-  }
-}
-
-async function runDataIntegrityAudit() {
-  const isAr = state.language === 'ar';
-  if (!isCurrentUserAdmin()) {
-    showNotification(isAr ? 'غير مسموح' : 'Not Allowed', isAr ? 'هذا الفحص للمدير فقط.' : 'Only an administrator can run this check.', 'error');
-    return;
-  }
-  if (!isServerModeEnabled()) {
-    showNotification(isAr ? 'وضع محلي' : 'Local Mode', isAr ? 'فحص الخادم متاح عند الاتصال بالخادم.' : 'The server audit is available in server mode.', 'info');
-    return;
-  }
-  if (_dataIntegrityAuditInFlight) return;
-  _dataIntegrityAuditInFlight = true;
-  showNotification(isAr ? 'جارٍ الفحص' : 'Checking', isAr ? 'يتم فحص الروابط والتكرار بدون تغيير البيانات.' : 'Checking links and duplicates without changing data.', 'info');
-  try {
-    const response = await apiFetch('/api/admin/data-integrity', {}, { timeoutMs: 120000 });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload?.detail || `Request failed (${response.status})`);
-    state.activeModal = 'data-integrity';
-    state.modalData = { ...payload, id: 'report' };
-    updateUrlParams({ modal: 'data-integrity', id: 'report' });
-    renderModal();
-  } catch (error) {
-    showNotification(isAr ? 'فشل الفحص' : 'Check Failed', error?.message || (isAr ? 'تعذر فحص البيانات.' : 'Could not check the data.'), 'error');
-  } finally {
-    _dataIntegrityAuditInFlight = false;
   }
 }
 

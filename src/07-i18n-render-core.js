@@ -490,9 +490,9 @@ function showNotification(title, message, type = 'info', action = null) {
   const notifKey = `${type}|${title}|${message}`.slice(0, 400);
   const existing = Array.from(container.children).find(el => el.dataset && el.dataset.notifKey === notifKey);
   const act = action && action.label && typeof action.run === 'function' ? action : null;
-  // An action belongs to the record of THIS message: an identical message still on screen (the same amount
-  // collected on another receipt a moment ago) is replaced, never reused with its earlier action.
-  if (existing && act) {
+  // An action belongs to the record of its own message: an identical message still on screen (the same amount
+  // collected on another receipt a moment ago) is replaced when either offers one, never reused with its action.
+  if (existing && (act || existing.querySelector('.notification-action'))) {
     if (existing._hideTimer) clearTimeout(existing._hideTimer);
     existing.remove();
   } else if (existing) {

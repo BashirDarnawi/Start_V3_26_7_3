@@ -33,6 +33,10 @@ on the allowlist and the campaign is claimed by THIS request.
     answered), then one a day until driftWatchUntil, then none. Delivery that starts again clears
     those times;
   - a request no longer linked, or neither Approved nor Stopped: never read (``not_allowed``).
+  An end time before 2010 is Meta's zero "no end date" time (meta_ads._real_end_time), never an end. A
+  sync before that rule (2026-11-16) ended such a row at once (``deliveryEndedAt`` 1970, its first read
+  taken as the final one, no ``nextSyncAt``): that row is due at once unless stranded, and the read
+  takes the zero time for no end and stamps the end, the final read and the drift watch again.
 * **Money numbers** are Meta's LIFETIME spend, impressions, reach, clicks and main result. When the
   insights read fails (``insightsState`` unavailable) the stored numbers stay: spend is never
   overwritten with 0. An all-zero answer after Meta confirmed delivery of this campaign (USD spend,
@@ -99,6 +103,11 @@ SYNCED_STATUSES = frozenset({"Approved", "Stopped"})  # Stopped: the drift reads
 PARKS_FIELD = "resultsParkedUntil"  # studioJobState: {ad account digits: until}
 DRIFT_ALERT = "meta_drift"
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+# meta_ads._real_end_time: Meta writes "no end date" as the zero time (1970-01-01) on some answers, and no
+# Meta ad ended before 2010. A sync before that rule (2026-11-16) stored the zero time as an end that had
+# passed: such a row was ended at once, its first read counted as the final one and its reads stopped.
+_FIRST_REAL_END = datetime(2010, 1, 1, tzinfo=timezone.utc)
+_ZERO_END_FIELDS = ("deliveryEndedAt", "adsetEndTime", "campaignStopTime")
 LINK_MEMO_FOR = timedelta(minutes=10)  # due_candidates reads an unchanged request's link again this often
 _LINK_READ_CHUNK = 200
 # due_candidates' memo of the live Approved requests: {request id: (last_modified, read at, (account
@@ -163,6 +172,18 @@ def _account_digits(value: Any) -> str:
     return raw if raw.isascii() and raw.isdigit() and len(raw) <= 40 else ""
 
 
+def _zero_end(value: Any) -> bool:
+    """A time before 2010: Meta's zero "no end date" time, which an older sync took for a passed end."""
+    moment = parse_time(value)
+    return moment is not None and moment < _FIRST_REAL_END
+
+
+def _real_end(value: Any) -> Any:
+    """An ad set end time or a campaign stop time by today's rule (meta_ads._real_end_time): None when
+    there is none or it is Meta's zero time."""
+    return None if not value or _zero_end(value) else value
+
+
 def settled_spend_minor(request: dict[str, Any]) -> int | None:
     """What Albayan settled the request at (D27): ``settledSpendMinorUSD`` once the settle step wrote
     it, else what a stop recorded as spent; None while the request is not settled."""
@@ -194,6 +215,11 @@ def fields_after_read(
     at = _iso(now)
     base = normalize_results(previous)
     fields: dict[str, Any] = {} if base["metaCampaignId"] == read["campaignId"] else dict(_FRESH)
+    if not fields and _zero_end(base["deliveryEndedAt"]):
+        # An older sync ended this row on Meta's zero "no end date" time: the end, the final read, the
+        # drift watch and the never-delivered verdict it stamped from that false end are none, and this
+        # read decides them again.
+        fields = {**_ENDED_TIMES, "neverDelivered": False}
     if fields:
         base = normalize_results({**base, **fields})
     fields.update({
@@ -201,11 +227,12 @@ def fields_after_read(
         "metaAdAccountId": f"act_{read['accountId']}",
         "metaCampaignName": read.get("name") or "",
         "campaignEffectiveStatus": read.get("effectiveStatus") or "",
-        "campaignStopTime": read.get("stopTime") or None,
+        "campaignStopTime": _real_end(read.get("stopTime")),
         "adStatusCounts": dict(read.get("adStatusCounts") or {}),
         "anyAdDelivering": read.get("anyAdDelivering") is True,
-        # None: Meta did not answer the ad sets read, so the end time known so far stays.
-        "adsetEndTime": base["adsetEndTime"] if read.get("adsetEndTime") is None else (read["adsetEndTime"] or None),
+        # None: Meta did not answer the ad sets read, so the end time known so far stays (Meta's zero
+        # time, stored by an older sync, is no end).
+        "adsetEndTime": _real_end(base["adsetEndTime"] if read.get("adsetEndTime") is None else read["adsetEndTime"]),
         "reviewFeedbackStaff": read.get("reviewFeedback") or "",
         "lastSyncedAt": at,
         "lastAttemptAt": at,
@@ -410,6 +437,10 @@ def sync_campaign(
     if row is None or row["metaCampaignId"] != meta_id:  # a first read of this campaign: start again
         # ... and stay due: a read that never lands is tried again once the claim runs out.
         claim.update({**_FRESH, "metaCampaignId": meta_id, "metaAdAccountId": f"act_{account}", "nextSyncAt": _iso(now)})
+    elif not row["nextSyncAt"]:
+        # A row with no next read stays due the same way: what made it due (an older sync's zero end time)
+        # need not outlive this write, which stores the row as normalize_results reads it.
+        claim["nextSyncAt"] = _iso(now)
     if manual:
         claim["manualCheckAt"] = _iso(now)
     claimed = _write_quietly(campaign_id, request["ownerId"], claim, version)
@@ -491,13 +522,16 @@ def due_candidates(now: datetime) -> list[dict[str, Any]]:
     _approved_links) and the results rows (small documents). A first read is due for an Approved
     linked request with no row for its Meta campaign, or whose row the sync STRANDED when it saw the
     request unlinked or closed (``syncState`` not_allowed, no ``nextSyncAt``): a relink of the same
-    campaign reads it again.
+    campaign reads it again. A row an older sync ended on Meta's zero "no end date" time (an end before
+    2010, so its reads stopped at once: no ``nextSyncAt``) is due at once too, unless stranded; that
+    read clears the zero time, so it is due once.
     """
     now = _aware(now)
     with db_conn() as conn:
         approved = _approved_links(conn, now)
         rows = conn.execute(text(json_fields_select_sql(
-            ("campaignId", "metaCampaignId", "metaAdAccountId", "nextSyncAt", "syncClaimedUntil", "syncState"), ("id",),
+            ("campaignId", "metaCampaignId", "metaAdAccountId", "nextSyncAt", "syncClaimedUntil", "syncState",
+             *_ZERO_END_FIELDS), ("id",),
             "type = :type AND deleted = false",
         )), {"type": RESULTS_TYPE}).mappings().all()
     stored: dict[str, Any] = {}
@@ -518,6 +552,9 @@ def due_candidates(now: datetime) -> list[dict[str, Any]]:
     for campaign_id, item in stored.items():
         when = parse_time(item.get("f_nextsyncat"))
         claim = parse_time(item.get("f_syncclaimeduntil"))
+        if (when is None and str(item.get("f_syncstate") or "") != "not_allowed"
+                and any(_zero_end(item.get(f"f_{field.lower()}")) for field in _ZERO_END_FIELDS)):
+            when = _EPOCH  # ended on Meta's zero time by an older sync: its reads stopped, read it again now
         if campaign_id in due or when is None or when > now or (claim is not None and claim > now):
             continue
         account = approved[campaign_id][0] if campaign_id in approved else _account_digits(item.get("f_metaadaccountid"))

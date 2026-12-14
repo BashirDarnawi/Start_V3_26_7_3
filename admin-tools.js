@@ -38,7 +38,9 @@ function analyticsEscape(value) {
 }
 
 function analyticsDateValue(value) {
-  const day = /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')) ? `${value}T00:00:00` : value;  // local midnight, like the lots
+  // A stored day (YYYY-MM-DD, or the ad form's same day at T00:00:00.000Z) is local midnight, like the lots and Home.
+  const plain = /^(\d{4}-\d{2}-\d{2})(T00:00:00(\.000)?Z)?$/.exec(String(value || ''));
+  const day = plain ? `${plain[1]}T00:00:00` : value;
   const time = new Date(day || 0).getTime();
   return Number.isFinite(time) && time > 0 ? time : 0;
 }
@@ -458,7 +460,9 @@ function openAnalyticsBreakdown(metric, granularity = 'day') {
   root.id = 'analytics-breakdown-dialog';
   root.style.position = 'fixed';
   root.style.inset = '0';
-  root.style.zIndex = '10000';
+  // Under the toasts (100) and the question box (150), so a message or a question shown over this
+  // dialog is seen (at 10000 they were drawn behind it). The dollar ledger (99) stays above it.
+  root.style.zIndex = '98';
   document.body.appendChild(root);
   document.body.classList.add('overflow-hidden');
   renderAnalyticsBreakdownDialog();
@@ -563,7 +567,9 @@ function openDollarPurchaseManager() {
   root.id = 'dollar-purchase-dialog';
   root.style.position = 'fixed';
   root.style.inset = '0';
-  root.style.zIndex = '10001';
+  // Above the breakdown (98), under the toasts (100) and the Delete question (150): at 10001 the
+  // question opened behind this ledger, so Delete looked dead and every message was hidden.
+  root.style.zIndex = '99';
   document.body.appendChild(root);
   document.body.classList.add('overflow-hidden');
   renderDollarPurchaseDialog();
@@ -731,6 +737,7 @@ function controlCenterKeepSession() {
   const userId = String(state.currentUser?.id || '');
   if (_controlCenter.userId === userId) return;
   Object.assign(_controlCenter, { userId, loadedAt: 0, operations: null, meta: null, error: '', studio: null, studioFailed: false, check: null, checking: false, tab: 'today' });
+  resetPlanManagerSession();
   closeControlCenterDialog(true);
 }
 
@@ -862,6 +869,7 @@ function getControlCenterAttention(today, studio) {
   const group = (id, title, lines) => { const shown = lines.filter(Boolean); if (shown.length) groups.push({ id, title, lines: shown }); };
   const line = (id, count, tone, title, detail, label, open, icon = '') => (count > 0 ? { id, count, tone, title, detail, label, open, icon } : null);
   const unpriced = Number(facts.snapshot?.unpricedSpendUSD) || 0;
+  const openAlerts = typeof _officeAlerts === 'object' && _officeAlerts ? Math.max(0, Math.trunc(Number(_officeAlerts.open) || 0)) : 0;
 
   group('office', ccText('Office', 'المكتب'), [
     line('ads-setup', facts.setupAds.length, 'amber',
@@ -887,7 +895,12 @@ function getControlCenterAttention(today, studio) {
     line('reconciliation', today.reconciliation, 'blue',
       ccText(one(today.reconciliation, 'finished ad is waiting for reconciliation', 'finished ads are waiting for reconciliation'), one(today.reconciliation, 'إعلان منتهٍ بانتظار التسوية', 'إعلانات منتهية بانتظار التسوية')),
       ccText('Enter the real spend and return the rest.', 'أدخل الإنفاق الفعلي وأعد الباقي.'),
-      ccText('Open', 'فتح'), "navigateTo('reconciliation')")
+      ccText('Open', 'فتح'), "navigateTo('reconciliation')"),
+    // Office alerts: the server's count of open ones (officeAlertsPulse), the Alerts screen's own list.
+    line('office-alerts', openAlerts, 'amber',
+      ccText(one(openAlerts, 'alert is open', 'alerts are open'), one(openAlerts, 'تنبيه مفتوح', 'تنبيهات مفتوحة')),
+      ccText('Found by the server checks and still waiting for someone.', 'رصدتها فحوصات الخادم وما زالت بانتظار المتابعة.'),
+      ccText('Open alerts', 'فتح التنبيهات'), "navigateTo('alerts')")
   ]);
 
   group('deliveries', ccText('Deliveries', 'التوصيل'), [
@@ -1244,7 +1257,15 @@ async function runControlCenterBackup() {
 }
 
 // ---- Subscription plans manager (owner pricing without redeploys) ----
-let _planManager = { loading: false, loadedAt: 0, failedAt: 0, version: 0, plans: [], error: '', dirty: false, saving: false, addOpen: false };
+let _planManager = { loading: false, loadedAt: 0, failedAt: 0, version: 0, plans: [], error: '', dirty: false, saving: false, addOpen: false, session: 0 };
+
+// Unsaved prices and the copy of the catalog belong to the admin who typed and loaded them: another sign-in
+// (controlCenterKeepSession) and sign-out (resetAuthenticatedServerCaches, 10) empty the editor, and the next
+// draw loads the catalog again. Before, the next admin on this tab got the unsaved prices, and Save put them live.
+// `session` changes, so a load or save still on its way for the emptied editor never lands in the new one.
+function resetPlanManagerSession() {
+  Object.assign(_planManager, { loading: false, loadedAt: 0, failedAt: 0, version: 0, plans: [], error: '', dirty: false, saving: false, addOpen: false, session: (Number(_planManager.session) || 0) + 1 });
+}
 // Mirrors the server's KNOWN_SERVICE_IDS; the server re-validates anyway.
 const PLAN_MANAGER_SERVICE_IDS = ['international_shipping', 'local_shipping', 'warehouse', 'smart_systems', 'clothes_system', 'ad_maker'];
 
@@ -1265,10 +1286,13 @@ async function loadPlanManager(force = false) {
   if (!force && _planManager.failedAt && Date.now() - _planManager.failedAt < 30000) return;
   _planManager.loading = true;
   _planManager.error = '';
+  // The editor this answer is for: emptied for another sign-in meanwhile, the answer (or failure) is dropped.
+  const session = _planManager.session;
   // The rows as they stood when the request left, to spot what is typed or added while it is on its way.
   const before = new Map(_planManager.plans.map(p => [String(p.id), JSON.stringify(p)]));
   try {
     const payload = await apiJson('/api/admin/subscription-plans', { method: 'GET' });
+    if (session !== _planManager.session) return;
     const serverPlans = Array.isArray(payload?.plans) ? payload.plans : [];
     // Typed or added during the request (after a save, or on first load): before, the answer replaced
     // it and cleared "unsaved changes" without a word. Those rows stay, marked unsaved; the rest is the server's.
@@ -1285,11 +1309,14 @@ async function loadPlanManager(force = false) {
     _planManager.dirty = kept.length > 0;
     if (clash.length) showNotification(ccText('Duplicate id', 'معرّف مكرر'), ccText(`A plan with the id ${clash.map(p => p.id).join(', ')} already exists, so the new bundle was not added.`, `توجد خطة بالمعرّف ${clash.map(p => p.id).join('، ')} بالفعل، لذلك لم تتم إضافة الباقة الجديدة.`), 'warning');
   } catch (error) {
+    if (session !== _planManager.session) return;
     _planManager.failedAt = Date.now();
     _planManager.error = ccErrorText(error, 'Could not load the plan catalog', 'تعذّر تحميل كتالوج الخطط');
   } finally {
-    _planManager.loading = false;
-    if (state.currentView === 'control-center') render();
+    if (session === _planManager.session) {
+      _planManager.loading = false;
+      if (state.currentView === 'control-center') render();
+    }
   }
 }
 
@@ -1374,6 +1401,7 @@ async function savePlanManager() {
     return;
   }
   _planManager.saving = true;
+  const session = _planManager.session;
   const sentPlans = JSON.stringify(_planManager.plans);
   if (state.currentView === 'control-center') render();
   try {
@@ -1390,6 +1418,11 @@ async function savePlanManager() {
       active: p.active !== false,
       sortOrder: Math.trunc(Number(p.sortOrder) || 0)
     })), _planManager.version);
+    // The catalog changed on the server for everyone: the shop's copy is refreshed whoever is signed in now.
+    if (typeof refreshSubscriptionPlans === 'function') refreshSubscriptionPlans(true).catch(() => {});
+    // Saved from an editor emptied since for another sign-in: its version, "unsaved" mark and "Plans saved" note
+    // are not the new admin's (the old copy marked unsaved under the new version would undo this save on their Save).
+    if (session !== _planManager.session) return;
     _planManager.version = Number(payload?.version || _planManager.version + 1);
     // Typed while this save was on its way: before, the reload below replaced it with the server's
     // copy and the "unsaved" hint went away without a word. It stays, marked unsaved, for the next save.
@@ -1397,13 +1430,15 @@ async function savePlanManager() {
     _planManager.dirty = editedMeanwhile;
     _planManager.loadedAt = editedMeanwhile ? Date.now() : 0;
     showNotification(ccText('Plans saved', 'تم حفظ الخطط'), ccText(`Catalog version ${_planManager.version} is live — new purchases use it immediately.`, `الإصدار ${_planManager.version} من الكتالوج أصبح فعالاً — المشتريات الجديدة تستخدمه فوراً.`), 'success');
-    if (typeof refreshSubscriptionPlans === 'function') refreshSubscriptionPlans(true).catch(() => {});
     if (!editedMeanwhile) loadPlanManager(true);
   } catch (error) {
+    if (session !== _planManager.session) return;
     showNotification(ccText('Could not save plans', 'تعذر حفظ الخطط'), ccErrorText(error, 'Save failed', 'لم تُحفظ الخطط. أعد التحميل ثم حاول مرة أخرى.'), 'error');
   } finally {
-    _planManager.saving = false;
-    if (state.currentView === 'control-center') render();
+    if (session === _planManager.session) {
+      _planManager.saving = false;
+      if (state.currentView === 'control-center') render();
+    }
   }
 }
 
@@ -1877,6 +1912,2117 @@ const PERMISSION_TEXT_AR = {
 // The startup bundle's typeof-guarded entry point (a function, like every lazy bundle's: a startup
 // check of a later script's const can stay "undefined" once that check has run hot in a vm sandbox).
 function permissionTextAr() { return PERMISSION_TEXT_AR; }
+// TRACKING SCREENS, shared part (lazy, admin-tools.js): the Daily summary (12f), the Customer
+// statement (12g) and the Office alerts (12h). The startup bundle holds only their routes, menu lines,
+// the statement's customer id and the open-alerts count (src/12b0-admin-tools-loader.js).
+//
+// These screens only READ. Every money figure comes from a function another screen already uses, so a
+// number here is the number there; USD and LYD stay side by side and are never added together.
+
+// renderView() hands the three views here once the bundle is loaded.
+function renderTrackingView(view) {
+  if (view === 'today') return renderTodayView();
+  if (view === 'statement') return renderStatementView();
+  return renderOfficeAlertsView();
+}
+
+// Sign-out: nothing one account read may be shown to the next (called from the live-sync reset).
+function trackingReset() {
+  if (typeof todayReset === 'function') todayReset();
+  if (typeof statementReset === 'function') statementReset();
+  if (typeof officeAlertsReset === 'function') officeAlertsReset();
+}
+
+// A stored date as a calendar day on this device, "YYYY-MM-DD", or '' when it cannot be read.
+// A plain day ("2026-11-19", or the same day written as midnight UTC) is that calendar day; a real
+// timestamp falls on the day it shows on this device. The same reading as fmtDay and the
+// Reconciliation screen (getAdReconciliationCalendarDay), so the three never disagree about a day.
+function trackingDayKey(value) {
+  if (value == null || value === '') return '';
+  if (typeof value === 'string') {
+    const raw = value.trim();
+    const plain = (!raw.includes('T') || /T00:00:00(\.000)?Z$/.test(raw)) ? raw.match(/^(\d{4})-(\d{2})-(\d{2})/) : null;
+    if (plain) {
+      const probe = new Date(Number(plain[1]), Number(plain[2]) - 1, Number(plain[3]));
+      return probe.getFullYear() === Number(plain[1]) && probe.getMonth() === Number(plain[2]) - 1 && probe.getDate() === Number(plain[3])
+        ? `${plain[1]}-${plain[2]}-${plain[3]}` : '';
+    }
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+// The day key `days` calendar days after (or before) a day key; DST-safe (noon arithmetic).
+function trackingShiftDay(dayKey, days) {
+  const m = String(dayKey || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return '';
+  const date = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12);
+  date.setDate(date.getDate() + Math.trunc(Number(days) || 0));
+  return trackingDayKey(date);
+}
+
+// A time for sorting rows by date: milliseconds, or 0 when the value cannot be read.
+function trackingTime(value) {
+  if (value == null || value === '') return 0;
+  const key = typeof value === 'string' ? trackingDayKey(value) : '';
+  const plain = typeof value === 'string' && (!value.includes('T') || /T00:00:00(\.000)?Z$/.test(value.trim()));
+  if (plain && key) { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d).getTime(); }
+  const ts = new Date(value).getTime();
+  return Number.isFinite(ts) ? ts : 0;
+}
+// DAILY SUMMARY (view `today`; lazy, admin-tools.js): one calendar day of the office on one screen.
+//
+// The screen only reads. Every figure is worked out by the function another screen already uses for
+// it, called on that day's records, so a number here is the number there:
+//   money in     -> the Home card's "Collected this month" rule (shellMonthCollected), for one day
+//   new debt     -> the receipt card's "Customer owes" (getReceiptCollectionTarget)
+//   ads          -> the Reconciliation screen's start and end days
+//   deliveries   -> the Deliveries screen's rows and totals (getDeliveryRows, getDeliveryStats)
+//   wallet       -> the Wallet page's rows
+// LYD and USD stay side by side and are never added together. A field an old record does not have is
+// shown as not recorded, never as zero.
+
+// '' = today, read again at every draw (an open screen moves on at its first draw after midnight). `drawn`
+// is the day the last draw showed; `keyAt` is when a key was last pressed in the date box; `typed` says a
+// day typed there waits to be applied.
+let _today = { day: '', drawn: '', keyAt: 0, typed: false };
+
+function todayReset() {
+  _today = { day: '', drawn: '', keyAt: 0, typed: false };
+}
+
+// The day on screen: a real calendar day, never after today.
+function todayShownDay() {
+  const now = getTodayDateString();
+  const day = String(_today.day || '');
+  return day && trackingDayKey(day) === day && day < now ? day : now;
+}
+
+// The day the open screen shows, for its buttons. Nothing redraws at midnight, so "today" drawn before
+// midnight is still on screen after it: the download and the day buttons start from the drawn day.
+function todayScreenDay() {
+  const drawn = String(_today.drawn || '');
+  return !_today.day && drawn && trackingDayKey(drawn) === drawn && drawn < getTodayDateString() ? drawn : todayShownDay();
+}
+
+// Desktop Chrome and Edge send a change for every digit typed into a date box, and a draw replaces the
+// box under the typing (half a year is no day yet; the first digit of "15" is the 1st). A day typed in
+// the box is applied on Enter or when the box is left; one picked from the calendar (no key just
+// before) at once.
+const TODAY_KEY_MS = 1000;
+
+function todaySetDay(value, done = false) {
+  const box = document.getElementById('today-day');
+  if (!done && box && document.activeElement === box && Date.now() - _today.keyAt < TODAY_KEY_MS) {
+    _today.typed = true;
+    return;
+  }
+  _today.typed = false;
+  const raw = String(value === null || value === undefined ? '' : value).trim();
+  // A year before 1900 is a year still being typed ("0202" on the way to "2025"), not a day.
+  const key = /^\d{4}-\d{2}-\d{2}$/.test(raw) && raw >= '1900' ? trackingDayKey(raw) : '';
+  // An emptied or unreadable box keeps the day on screen; a day after today is today.
+  if (key) _today.day = key < getTodayDateString() ? key : '';
+  render();
+  // render() leaves typed text alone where the drawn value did not change: put the shown day back.
+  const drawnBox = document.getElementById('today-day');
+  const shown = todayShownDay();
+  if (drawnBox && drawnBox.value !== shown) drawnBox.value = shown;
+}
+
+// The date box's keys: Enter applies what was typed; any other key marks the change it causes as typing.
+function todayDayKey(key, value) {
+  if (key === 'Enter') todaySetDay(value, true);
+  else _today.keyAt = Date.now();
+}
+
+// Leaving the box applies what was typed in it. Checked a moment later: the window losing focus, or a
+// redraw replacing the box, blurs it too, and then the box (or its new copy) still has the focus.
+function todayDayLeave() {
+  if (!_today.typed) return;
+  setTimeout(() => {
+    const box = document.getElementById('today-day');
+    if (!_today.typed || (box && document.activeElement === box)) return;
+    if (box) todaySetDay(box.value, true);
+    else _today.typed = false;
+  }, 0);
+}
+
+function todayShiftDay(days) {
+  const next = trackingShiftDay(todayScreenDay(), Number(days) < 0 ? -1 : 1);
+  if (next) todaySetDay(next, true);
+}
+
+function todayGoToday() {
+  _today.day = '';
+  render();
+}
+
+// Who may see which section. Money in uses the gate of the Home card's "Collected this month"
+// (renderAnalyticsView hands can('analytics', 'viewFinancials') to renderManagerHomeHero).
+function todayAccess() {
+  const receipts = shellCanOpen('receipts');
+  return {
+    money: receipts && can('analytics', 'viewFinancials'),
+    receipts,
+    ads: shellCanOpen('ads'),
+    deliveries: shellCanOpen('deliveries'),
+    wallet: isCurrentUserAdmin()
+  };
+}
+
+// ---------- the day's records ----------
+
+// When a receipt's money came in: the Home card's own reading.
+function todayMoneyDate(receipt) {
+  return getReceiptPaidDate(receipt) || receipt.createdAt || receipt.startDate;
+}
+
+// Section 1. The same receipts and the same two sums as shellMonthCollected (src/12d-manager-shell.js),
+// for one day: adding every day of a month gives the Home card's month (the test proves it).
+function todayMoneyIn(day, receipts) {
+  const list = Array.isArray(receipts) ? receipts : getReceiptsVisibleToCurrentUser();
+  const rows = !day ? [] : list
+    .filter(r => r && !isTransferInReceipt(r) && r.receiptType !== 'CARRIED_BALANCE')
+    .filter(r => getReceiptPaymentState(r) === 'paid' || (!!r.deliveredAt && String(r.paymentResult || '') === 'UNDERPAID'))
+    .filter(r => trackingDayKey(todayMoneyDate(r)) === day)
+    .sort((a, b) => trackingTime(todayMoneyDate(a)) - trackingTime(todayMoneyDate(b)));
+  return {
+    rows,
+    lyd: rows.reduce((sum, r) => sum + shellReceiptLyd(r), 0),
+    usd: rows.reduce((sum, r) => sum + (Number(r.amountUSD) || 0), 0)
+  };
+}
+
+// Section 2. Receipts written on the day (createdAt, else startDate: the Receipts screen's date
+// filter), split by their state now. "New debt" is the receipt card's own "Customer owes".
+function todayReceiptsWritten(day) {
+  const rows = !day ? [] : getReceiptsVisibleToCurrentUser()
+    .filter(r => r && trackingDayKey(r.createdAt || r.startDate) === day)
+    .sort((a, b) => trackingTime(a.createdAt || a.startDate) - trackingTime(b.createdAt || b.startDate));
+  const counts = { paid: 0, notPaid: 0, closed: 0, unknown: 0 };
+  const unpaid = [];
+  rows.forEach(r => {
+    const paymentState = getReceiptPaymentState(r);
+    if (paymentState === 'paid') counts.paid += 1;
+    else if (paymentState === 'not_paid') { counts.notPaid += 1; unpaid.push(r); }
+    else if (paymentState === 'canceled' || paymentState === 'lost') counts.closed += 1;
+    else counts.unknown += 1;
+  });
+  // As the Receipts list prices a card: one ads pass, built from every ad on this device (a
+  // receipt's money must not change with who is looking), then the unchanged target reader.
+  const usage = unpaid.length ? buildReceiptUsageAdIndex(state.ads) : null;
+  let owedLyd = 0;
+  let owedUsd = 0;
+  const debts = unpaid.map(receipt => {
+    const target = getReceiptCollectionTarget(receipt, usage.get(String(receipt.id || '')) || []);
+    const owes = getReceiptDebtType(receipt) !== 'none' && (target.amountUSD > 0 || target.amountLocal > 0);
+    if (owes) {
+      owedLyd += Number(target.amountLocal) || 0;
+      owedUsd += Number(target.amountUSD) || 0;
+    }
+    return { receipt, owes, lyd: Number(target.amountLocal) || 0, usd: Number(target.amountUSD) || 0 };
+  });
+  return { rows, counts, debts, owedCount: debts.filter(d => d.owes).length, owedLyd, owedUsd };
+}
+
+// Section 3. Start and end days as the Reconciliation screen reads them. A canceled or lost ad did
+// not end on its planned day, so it is not listed as ended (that screen leaves it out too).
+function todayAds(day, isToday) {
+  const ads = getAdsVisibleToCurrentUser();
+  const dayOf = date => (date ? trackingDayKey(date) : '');
+  const closed = ad => ['canceled', 'cancelled', 'lost'].includes(String(ad.status || '').trim().toLowerCase());
+  const started = !day ? [] : ads.filter(ad => dayOf(getAdReconciliationStartDay(ad)) === day);
+  const ended = !day ? [] : ads.filter(ad => !closed(ad) && dayOf(getAdReconciliationTriggerDay(ad)) === day);
+  // "Waiting for reconciliation" must be the length of the list its button opens. That screen lists
+  // every ad on this device; a person who sees only their own ads would get another number here, so
+  // the line is shown with the full ads view only.
+  const waiting = isToday && shellCanOpen('reconciliation') && can('ads', 'view')
+    ? ads.filter(ad => isAdReadyForReconciliation(ad) && !isAdReconciliationDone(ad)).length
+    : null;
+  return { started, ended, waiting };
+}
+
+// A stored moment as a day: an ISO string on new rows, milliseconds on older ones (a number, or
+// the same digits kept as text).
+function todayMomentDay(value) {
+  if (typeof value === 'number') return value > 0 ? trackingDayKey(value) : '';
+  if (typeof value === 'string' && /^\d{11,14}$/.test(value.trim())) return trackingDayKey(Number(value.trim()));
+  return trackingDayKey(value);
+}
+
+const TODAY_STUCK_HOURS = 72;  // the Deliveries screen's own default for "Check Stuck"
+
+// Section 4. The Deliveries screen's rows. A job counts on the day only while it is still in that
+// state: a delivery reopened later is not a delivery of that day.
+function todayDeliveries(day, isToday) {
+  let rows = getDeliveryRows();
+  // A driver's jobs are their own (the server sends only those; local mode holds every job).
+  if (isDeliveryRole(state.currentUser?.role)) {
+    const me = String(state.currentUser?.id || '');
+    rows = rows.filter(d => String(d.deliveryPersonId || '') === me);
+  }
+  const delivered = !day ? [] : rows.filter(d => d.deliveryStatus === 'Delivered' && todayMomentDay(d.deliveredAt) === day);
+  const canceled = !day ? [] : rows.filter(d => d.deliveryStatus === 'Canceled' && todayMomentDay(d.deliveryCancelledAt) === day);
+  // Money figures need the permission the Deliveries screen asks for its own money tiles.
+  const money = can('deliveries', 'viewStats');
+  return {
+    delivered, canceled, money,
+    dayStats: money && delivered.length ? getDeliveryStats(delivered) : null,
+    nowStats: isToday ? getDeliveryStats(rows) : null,
+    // "Check Stuck" is for the Admin and the person who assigns drivers: the same people here.
+    stuck: isToday && (isCurrentUserAdmin() || currentUserHasPermission('deliveries', 'assign'))
+      ? Number(_localStuckDeliveries(TODAY_STUCK_HOURS).stuck_count) || 0
+      : null
+  };
+}
+
+// Section 5. The ledger rows posted on the day. A top-up, its reversal, a hold and its release are
+// all rows of the ledger, so one "amount moved" would count the same money more than once: the
+// screen gives the number of rows of each kind and lists each row with its own amount.
+function todayWallet(day) {
+  const rows = !day ? [] : getVisibleRecords(state.walletTransactions)
+    .filter(tx => trackingDayKey(tx.createdAt) === day)
+    .sort((a, b) => trackingTime(a.createdAt) - trackingTime(b.createdAt));
+  const kinds = new Map();
+  rows.forEach(tx => { const kind = String(tx.type || ''); kinds.set(kind, (kinds.get(kind) || 0) + 1); });
+  return { rows, kinds: Array.from(kinds.entries()) };
+}
+
+// ---------- small pieces of the screen ----------
+
+function todayHasNumber(value) {
+  return value !== null && value !== undefined && value !== '' && typeof value !== 'boolean' && Number.isFinite(Number(value));
+}
+
+// A receipt's own amounts, as text for a row. The dinar amount is shellReceiptLyd (the stored
+// amount, else the dollars at the receipt's rate); dollars are shown only when the receipt has them.
+function todayReceiptAmounts(receipt) {
+  const hasLyd = todayHasNumber(receipt.amountLocal);
+  const hasUsd = todayHasNumber(receipt.amountUSD);
+  if (!hasLyd && !hasUsd) return [shellText('amount not recorded', 'المبلغ غير مسجّل')];
+  const parts = [shellEsc(shellLyd(shellReceiptLyd(receipt)))];
+  if (hasUsd) parts.push(shellEsc(shellUsd(Number(receipt.amountUSD))));
+  return parts;
+}
+
+// How a receipt was paid, as the Ads table reads it: the methods of its split payments, else the
+// receipt's own method.
+function todayReceiptMethods(receipt) {
+  const split = Array.isArray(receipt.payments) ? receipt.payments.map(p => (p && p.method ? String(p.method) : '')).filter(Boolean) : [];
+  return split.length ? Array.from(new Set(split)) : (receipt.paymentMethod ? [String(receipt.paymentMethod)] : []);
+}
+
+// The customer of a receipt or a delivery job: the visible customer, else the name the record carries.
+function todayCustomerName(record, customers) {
+  return customers.get(getReceiptCustomerReferenceId(record))?.name || record?.customerName || shellText('Unknown', 'غير معروف');
+}
+
+function todayFigure(label, value, note = '') {
+  return `<div class="management-figure"><span>${label}</span><strong><bdi>${value}</bdi></strong>${note ? `<small>${note}</small>` : ''}</div>`;
+}
+
+// One line of a list. Text and not a button, so the line is printed; only its "Open" is a button.
+function todayRow({ attr = '', tone = 'is-info', icon, title, detail = '', action = '' }) {
+  return `<li ${attr}><span class="management-attention-count ${tone}"><i data-lucide="${icon}" class="h-4 w-4" aria-hidden="true"></i></span><span class="management-attention-text"><strong>${title}</strong>${detail ? `<span>${detail}</span>` : ''}</span>${action}</li>`;
+}
+
+function todayGroup(id, title, rows) {
+  return rows.length ? `<h3 class="management-eyebrow" id="today-group-${id}">${title}</h3><ul class="management-attention-list" aria-labelledby="today-group-${id}" data-today-list="${id}">${rows.join('')}</ul>` : '';
+}
+
+function todayCard(id, icon, title, sub, trailing, body) {
+  return `
+      <section class="management-card management-priority-panel" data-today-section="${id}" aria-labelledby="today-${id}-title">
+        <div class="management-section-heading"><span class="management-section-icon"><i data-lucide="${icon}" class="h-5 w-5" aria-hidden="true"></i></span><div><h2 id="today-${id}-title">${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div>${trailing}</div>
+        ${body}
+      </section>`;
+}
+
+function todayOpenReceiptButton(receipt) {
+  return `<button type="button" class="management-button" data-record-id="${shellEsc(receipt.id)}" onclick="openReceiptRecord(this.dataset.recordId)">${shellText('Open', 'فتح')}</button>`;
+}
+
+function todayReceiptNumberHtml(receipt) {
+  const number = shellReceiptNumber(receipt);
+  return number ? `<bdi>#${shellEsc(number)}</bdi>` : '';
+}
+
+// ---------- the five sections: { count: records of the day, now: has a live line, html } ----------
+
+function todayMoneySection(day, customers) {
+  const money = todayMoneyIn(day);
+  const blank = money.rows.filter(r => !todayHasNumber(r.amountLocal) && !todayHasNumber(r.amountUSD)).length;
+  // Dinars with no dollars beside them count in the dinar total only: the dollar total is not the same money.
+  const noUsd = money.rows.filter(r => shellReceiptLyd(r) > 0 && !(Number(r.amountUSD) > 0)).length;
+  const ownOnly = !can('receipts', 'view');
+  const rows = money.rows.map(receipt => {
+    const partPaid = getReceiptPaymentState(receipt) !== 'paid';
+    const detail = [todayReceiptNumberHtml(receipt), ...todayReceiptAmounts(receipt), ...todayReceiptMethods(receipt).map(method => shellEsc(trMethod(method)))];
+    if (partPaid) detail.push(shellText('part paid, collected by the driver', 'مدفوع جزئياً، حصّله السائق'));
+    return todayRow({
+      attr: `data-today-money="${shellEsc(receipt.id)}"`, tone: partPaid ? 'is-warning' : 'is-ok', icon: 'receipt',
+      title: shellEsc(todayCustomerName(receipt, customers)), detail: detail.filter(Boolean).join(' · '), action: todayOpenReceiptButton(receipt)
+    });
+  });
+  const body = !money.rows.length
+    ? `<p class="management-note">${shellText('No money came in on this day.', 'لم يُحصَّل أي مبلغ في هذا اليوم.')}</p>`
+    : `<div class="management-figures">
+          ${todayFigure(shellText('Collected, in dinars', 'المُحصَّل بالدينار'), shellEsc(shellLyd(money.lyd)), shellText(`From ${money.rows.length} ${money.rows.length === 1 ? 'receipt' : 'receipts'}`, `عدد الوصولات: ${money.rows.length}`))}
+          ${todayFigure(shellText('Recorded in dollars', 'المسجّل بالدولار'), shellEsc(shellUsd(money.usd)))}
+        </div>
+        ${blank ? `<p class="management-note" data-today-blank-amounts>${shellText(`Receipts here with no recorded amount: ${blank}. They add nothing to the totals.`, `وصولات هنا بلا مبلغ مسجّل: ${blank}. لا تضيف شيئاً إلى المجموع.`)}</p>` : ''}
+        ${noUsd ? `<p class="management-note" data-today-no-usd>${shellText(`Receipts here with no dollar amount: ${noUsd}. They add nothing to the dollar total.`, `وصولات هنا بلا مبلغ بالدولار: ${noUsd}. لا تضيف شيئاً إلى مجموع الدولار.`)}</p>` : ''}
+        ${todayGroup('money', shellText('Receipts', 'الوصولات'), rows)}`;
+  const sub = shellText('Paid receipts, and cash a driver collected, on the day the money arrived. Transferred and carried-over balances are left out, as on the Home card.', 'الوصولات المدفوعة وما حصّله السائق، في يوم وصول المبلغ. لا تُحسب الأرصدة المحوَّلة أو المرحَّلة، كما في بطاقة الرئيسية.')
+    + (ownOnly ? ` ${shellText('Only the receipts you may see are counted.', 'تُحسب الوصولات المسموح لك برؤيتها فقط.')}` : '');
+  return { count: money.rows.length, now: false, html: todayCard('money', 'banknote', shellText('Money that came in', 'المبالغ المُحصَّلة'), sub, '', body) };
+}
+
+function todayReceiptsSection(day, customers, showTotals) {
+  const written = todayReceiptsWritten(day);
+  const { counts } = written;
+  const rows = written.debts.map(({ receipt, owes, lyd, usd }) => todayRow({
+    attr: `data-today-debt="${shellEsc(receipt.id)}"`, tone: 'is-danger', icon: 'receipt',
+    title: shellEsc(todayCustomerName(receipt, customers)),
+    detail: [todayReceiptNumberHtml(receipt), owes ? `${shellText('Customer owes', 'دين العميل')} ${shellEsc(shellLyd(lyd))}` : '', owes && usd > 0 ? shellEsc(shellUsd(usd)) : ''].filter(Boolean).join(' · '),
+    action: todayOpenReceiptButton(receipt)
+  }));
+  // The total of the cards' debts is a money total: for the people who see money totals on Home.
+  // A card with dinars and no dollars (no trusted rate) adds to the dinar total only.
+  const owedNoUsd = written.debts.filter(d => d.owes && !(d.usd > 0)).length;
+  const owed = showTotals && written.owedCount
+    ? `<div class="management-figures" data-today-new-debt>
+          ${todayFigure(shellText('Customers owe, in dinars', 'دين العملاء بالدينار'), shellEsc(shellLyd(written.owedLyd)), shellText(`As the receipt cards show, on ${written.owedCount} of ${counts.notPaid}`, `كما تعرضه بطاقات الوصولات، في ${written.owedCount} من ${counts.notPaid}`))}
+          ${todayFigure(shellText('Customers owe, in dollars', 'دين العملاء بالدولار'), shellEsc(shellUsd(written.owedUsd)))}
+        </div>
+        ${owedNoUsd ? `<p class="management-note" data-today-debt-no-usd>${shellText(`Debts here with no dollar amount: ${owedNoUsd}. They add nothing to the dollar total.`, `ديون هنا بلا مبلغ بالدولار: ${owedNoUsd}. لا تضيف شيئاً إلى مجموع الدولار.`)}</p>` : ''}`
+    : '';
+  const body = !written.rows.length
+    ? `<p class="management-note">${shellText('No receipt was written on this day.', 'لم يُكتب أي وصل في هذا اليوم.')}</p>`
+    : `<div class="management-figures" data-today-receipt-counts>
+          ${todayFigure(shellText('Written', 'المكتوبة'), written.rows.length)}
+          ${todayFigure(shellText('Paid', 'مدفوعة'), counts.paid)}
+          ${todayFigure(shellText('Not paid', 'غير مدفوعة'), counts.notPaid)}
+          ${todayFigure(shellText('Canceled or lost', 'ملغاة أو ضائعة'), counts.closed)}
+          ${counts.unknown ? todayFigure(shellText('State not recorded', 'حالة غير مسجّلة'), counts.unknown) : ''}
+        </div>
+        ${counts.notPaid ? `<h3 class="management-eyebrow" id="today-group-debt">${shellText('New debt', 'دين جديد')}</h3>
+        <p class="management-note" data-today-debt-count>${shellText(`Receipts written on this day and still not paid: ${counts.notPaid}.`, `وصولات كُتبت في هذا اليوم وما زالت غير مدفوعة: ${counts.notPaid}.`)}</p>
+        ${owed}
+        <ul class="management-attention-list" aria-labelledby="today-group-debt" data-today-list="debt">${rows.join('')}</ul>` : ''}`;
+  return {
+    count: written.rows.length, now: false,
+    html: todayCard('receipts', 'receipt', shellText('Receipts written', 'الوصولات المكتوبة'), shellText('Every receipt written on this day, by its state now.', 'كل وصل كُتب في هذا اليوم، بحالته الآن.'), '', body)
+  };
+}
+
+function todayAdsSection(day, isToday, customers) {
+  const ads = todayAds(day, isToday);
+  const pages = new Map(getPagesVisibleToCurrentUser().map(page => [String(page.id), page]));
+  const row = (ad, kind) => {
+    const customer = customers.get(String(ad.customerId || ad.customer || ''))?.name || ad.customerName || '';
+    const title = customer || ad.metaAdName || shellText('Unknown', 'غير معروف');
+    const page = pages.get(String(ad.pageId || ad.page || ''))?.name || ad.metaPageName || '';
+    const detail = [];
+    if (ad.metaAdName && ad.metaAdName !== title) detail.push(shellEsc(ad.metaAdName));
+    if (page && page !== title) detail.push(`${shellText('Page', 'الصفحة')}: ${shellEsc(page)}`);
+    detail.push(shellEsc(trStatus(String(ad.status || 'Active'))));
+    return todayRow({ attr: `data-today-ad-${kind}="${shellEsc(ad.id)}"`, tone: kind === 'started' ? 'is-ok' : 'is-info', icon: 'megaphone', title: shellEsc(title), detail: detail.join(' · ') });
+  };
+  const count = ads.started.length + ads.ended.length;
+  const waiting = ads.waiting > 0
+    ? `<h3 class="management-eyebrow" id="today-group-ads-now">${shellText('Now', 'الآن')}</h3>
+        <ul class="management-attention-list" aria-labelledby="today-group-ads-now"><li data-today-now="reconciliation"><span class="management-attention-count is-info"><bdi>${ads.waiting}</bdi></span><span class="management-attention-text"><strong>${ads.waiting === 1 ? shellText('finished ad is waiting for reconciliation', 'إعلان منتهٍ بانتظار التسوية') : shellText('finished ads are waiting for reconciliation', 'إعلانات منتهية بانتظار التسوية')}</strong></span><button type="button" onclick="navigateTo('reconciliation')" class="management-button">${shellText('Open', 'فتح')}</button></li></ul>`
+    : '';
+  const body = (count
+    ? `<div class="management-figures">
+          ${todayFigure(shellText('Started', 'بدأت'), ads.started.length)}
+          ${todayFigure(shellText('Ended', 'انتهت'), ads.ended.length)}
+        </div>
+        ${todayGroup('ads-started', shellText('Started on this day', 'بدأت في هذا اليوم'), ads.started.map(ad => row(ad, 'started')))}
+        ${todayGroup('ads-ended', shellText('Ended on this day', 'انتهت في هذا اليوم'), ads.ended.map(ad => row(ad, 'ended')))}`
+    : `<p class="management-note">${shellText('No ad started or ended on this day.', 'لم يبدأ أو ينتهِ أي إعلان في هذا اليوم.')}</p>`) + waiting;
+  const open = `<button type="button" onclick="navigateTo('ads')" class="management-button">${shellText('Open ads', 'فتح الإعلانات')}</button>`;
+  return {
+    count, now: ads.waiting > 0,
+    html: todayCard('ads', 'megaphone', shellText('Ads', 'الإعلانات'), shellText('Ads that started or ended on this day.', 'الإعلانات التي بدأت أو انتهت في هذا اليوم.'), open, body)
+  };
+}
+
+function todayDeliveriesSection(day, isToday, customers) {
+  const data = todayDeliveries(day, isToday);
+  const drivers = new Map(getVisibleRecords(state.users).map(user => [String(user.id), user]));
+  const row = (job, kind) => {
+    const detail = [todayReceiptNumberHtml(job)];
+    const driver = job.deliveryPersonId ? drivers.get(String(job.deliveryPersonId))?.name : '';
+    if (driver) detail.push(`${shellText('Driver', 'السائق')}: ${shellEsc(driver)}`);
+    // The Deliveries card's own "Collected" figure.
+    if (kind === 'delivered' && data.money) detail.push(`${shellText('Collected', 'المُحصَّل')} ${shellEsc(fmtLyd(_getCollectedCashLocal(job)))}`);
+    return todayRow({
+      attr: `data-today-delivery-${kind}="${shellEsc(job.id)}"`, tone: kind === 'delivered' ? 'is-ok' : 'is-danger', icon: kind === 'delivered' ? 'package-check' : 'x-circle',
+      title: shellEsc(todayCustomerName(job, customers)), detail: detail.filter(Boolean).join(' · ')
+    });
+  };
+  const count = data.delivered.length + data.canceled.length;
+  const dayMoney = data.dayStats
+    ? todayFigure(shellText('Delivery fees collected', 'رسوم التوصيل المُحصَّلة'), shellEsc(fmtLyd(data.dayStats.feesCollectedLYD)))
+      + todayFigure(shellText('Cash still with drivers', 'نقد ما زال مع السائقين'), shellEsc(fmtLyd(data.dayStats.driverCashLYD)), shellText(`From ${data.dayStats.heldByDrivers} of this day's deliveries`, `من توصيلات هذا اليوم: ${data.dayStats.heldByDrivers}`))
+    : '';
+  const now = data.nowStats;
+  // The words of the Deliveries screen's own counters and money tiles.
+  const nowBlock = !now ? '' : `<h3 class="management-eyebrow" id="today-group-deliveries-now">${shellText('Open jobs now', 'المهام المفتوحة الآن')}</h3>
+        <div class="management-figures" data-today-now="deliveries">
+          ${todayFigure(shellText('Pending Assignment', 'بانتظار التعيين'), now.pendingAssignment)}
+          ${todayFigure(shellText('Pending Delivery', 'بانتظار التوصيل'), now.pendingDelivery)}
+          ${todayFigure(shellText('In Progress', 'قيد التوصيل'), now.inProgress)}
+          ${data.money ? todayFigure(shellText('Uncollected Value', 'قيمة غير مُحصَّلة'), shellEsc(fmtLyd(now.uncollectedLYD)), shellText('To be collected from customers', 'للتحصيل من العملاء')) : ''}
+          ${data.money ? todayFigure(shellText('Driver Cash Value', 'قيمة نقد السائقين'), shellEsc(fmtLyd(now.driverCashLYD)), shellText('To be collected from drivers', 'للتحصيل من السائقين')) : ''}
+        </div>
+        ${data.stuck > 0 ? `<ul class="management-attention-list" aria-labelledby="today-group-deliveries-now"><li data-today-now="stuck"><span class="management-attention-count is-danger"><bdi>${data.stuck}</bdi></span><span class="management-attention-text"><strong>${data.stuck === 1 ? shellText(`delivery has been in progress for more than ${TODAY_STUCK_HOURS} hours`, `توصيلة قيد التنفيذ منذ أكثر من ${TODAY_STUCK_HOURS} ساعة`) : shellText(`deliveries have been in progress for more than ${TODAY_STUCK_HOURS} hours`, `توصيلات قيد التنفيذ منذ أكثر من ${TODAY_STUCK_HOURS} ساعة`)}</strong></span><button type="button" onclick="navigateTo('deliveries')" class="management-button">${shellText('Open deliveries', 'فتح التوصيل')}</button></li></ul>` : ''}`;
+  const hasNow = !!now && (now.pendingAssignment > 0 || now.pendingDelivery > 0 || now.inProgress > 0 || data.stuck > 0);
+  const body = (count
+    ? `<div class="management-figures">
+          ${todayFigure(shellText('Delivered', 'تم التوصيل'), data.delivered.length)}
+          ${todayFigure(shellText('Canceled', 'أُلغيت'), data.canceled.length)}
+          ${dayMoney}
+        </div>
+        ${todayGroup('deliveries-delivered', shellText('Delivered on this day', 'تم توصيلها في هذا اليوم'), data.delivered.map(job => row(job, 'delivered')))}
+        ${todayGroup('deliveries-canceled', shellText('Canceled on this day', 'أُلغيت في هذا اليوم'), data.canceled.map(job => row(job, 'canceled')))}`
+    : `<p class="management-note">${shellText('No delivery was completed or canceled on this day.', 'لم يتم توصيل أو إلغاء أي توصيلة في هذا اليوم.')}</p>`) + nowBlock;
+  const open = `<button type="button" onclick="navigateTo('deliveries')" class="management-button">${shellText('Open deliveries', 'فتح التوصيل')}</button>`;
+  return {
+    count, now: hasNow,
+    html: todayCard('deliveries', 'truck', shellText('Deliveries', 'التوصيل'), shellText('Jobs delivered or canceled on this day.', 'المهام التي تم توصيلها أو إلغاؤها في هذا اليوم.'), open, body)
+  };
+}
+
+const TODAY_WALLET_ROWS = 20;
+
+function todayWalletSection(day) {
+  const wallet = todayWallet(day);
+  const isAr = state.language === 'ar';
+  const users = new Map(getVisibleRecords(state.users).map(user => [String(user.id), user]));
+  const who = id => (!id || id === 'system' ? shellText('System', 'النظام') : (users.get(String(id))?.name || users.get(String(id))?.email || String(id)));
+  const kindName = kind => walletTxLabel(kind, isAr) || shellText('Entry', 'قيد');
+  // The Wallet page's own writer where it is loaded; the ledger's writer otherwise.
+  const amountOf = tx => {
+    if (tx.amountMinor == null && tx.amount == null) return shellText('amount not recorded', 'المبلغ غير مسجّل');
+    const minor = walletTxAmountMinor(tx);
+    const currency = walletTxCurrency(tx);
+    return typeof walletShow === 'function' ? walletShow(minor, currency) : walletFormatMinor(minor, currency);
+  };
+  const rows = wallet.rows.slice(0, TODAY_WALLET_ROWS).map(tx => todayRow({
+    attr: `data-today-wallet="${shellEsc(tx.id)}"`, tone: 'is-info', icon: 'wallet',
+    title: `${shellEsc(kindName(String(tx.type || '')))}: ${shellEsc(amountOf(tx))}`,
+    detail: [`<bdi>${shellEsc(who(tx.fromUserId))}</bdi> ${isAr ? '←' : '→'} <bdi>${shellEsc(who(tx.toUserId))}</bdi>`, tx.createdAt ? `<bdi>${shellEsc(fmtDay(tx.createdAt, true))}</bdi>` : ''].filter(Boolean).join(' · ')
+  }));
+  const more = wallet.rows.length - rows.length;
+  const body = !wallet.rows.length
+    ? `<p class="management-note">${shellText('No wallet entry was posted on this day.', 'لم يُسجَّل أي قيد في المحفظة في هذا اليوم.')}</p>`
+    : `<div class="management-figures" data-today-wallet-kinds>
+          ${todayFigure(shellText('Entries', 'القيود'), wallet.rows.length)}
+          ${wallet.kinds.map(([kind, count]) => todayFigure(shellEsc(kindName(kind)), count)).join('')}
+        </div>
+        ${todayGroup('wallet', shellText('Entries', 'القيود'), rows)}
+        ${more > 0 ? `<p class="management-note">${shellText(`${more} more ${more === 1 ? 'entry is' : 'entries are'} in the Wallet.`, `قيود أخرى في المحفظة: ${more}.`)}</p>` : ''}`;
+  const open = `<button type="button" onclick="navigateTo('wallet')" class="management-button">${shellText('Open wallet', 'فتح المحفظة')}</button>`;
+  return {
+    count: wallet.rows.length, now: false,
+    html: todayCard('wallet', 'wallet', shellText('Wallet', 'المحفظة'), shellText('Wallet entries posted on this day. Each amount is listed on its own; currencies are never added together.', 'قيود المحفظة المسجّلة في هذا اليوم. يُعرض كل مبلغ وحده، ولا تُجمع العملات معاً.'), open, body)
+  };
+}
+
+// ---------- the screen ----------
+
+function renderTodayView() {
+  const isAr = state.language === 'ar';
+  const access = todayAccess();
+  if (!access.money && !access.receipts && !access.ads && !access.deliveries && !access.wallet) {
+    return `<div class="hub-shell"><div class="hub-card p-8 text-center"><i data-lucide="lock" class="w-10 h-10 mx-auto text-slate-300 mb-3"></i><p class="font-bold text-slate-800 dark:text-white">${shellText('No access', 'لا توجد صلاحية')}</p><p class="text-sm text-slate-500 mt-1">${shellText('The daily summary needs permission to see receipts.', 'ملخص اليوم يحتاج صلاحية عرض الوصولات.')}</p></div></div>`;
+  }
+  const now = getTodayDateString();
+  const day = todayShownDay();
+  _today.drawn = day;
+  const isToday = day === now;
+  const customers = new Map(getCustomersVisibleToCurrentUser().map(customer => [String(customer.id), customer]));
+  // Money and receipts lead; ads, deliveries and the wallet sit beside them on a wide screen.
+  const main = [
+    access.money ? todayMoneySection(day, customers) : null,
+    access.receipts ? todayReceiptsSection(day, customers, access.money) : null
+  ].filter(Boolean);
+  const side = [
+    access.ads ? todayAdsSection(day, isToday, customers) : null,
+    access.deliveries ? todayDeliveriesSection(day, isToday, customers) : null,
+    access.wallet ? todayWalletSection(day) : null
+  ].filter(Boolean);
+  const recorded = [...main, ...side].reduce((sum, section) => sum + section.count, 0);
+  // A day with nothing on it says so once; a section stays only for what is open right now.
+  const shown = list => (recorded ? list : list.filter(section => section.now)).map(section => section.html).join('');
+  const mainHtml = shown(main);
+  const sideHtml = shown(side);
+  const empty = recorded ? '' : `
+      <section class="management-card" data-today-empty>
+        <div class="management-empty"><i data-lucide="calendar-check" class="h-9 w-9"></i><h3>${shellText('Nothing was recorded on this day.', 'لم يُسجَّل شيء في هذا اليوم.')}</h3><p><bdi>${shellEsc(fmtDay(day))}</bdi></p></div>
+      </section>`;
+  const sideLabel = shellText('Ads, deliveries and wallet', 'الإعلانات والتوصيل والمحفظة');
+  const columns = mainHtml && sideHtml
+    ? `<div class="management-control-layout">
+        <div class="management-protection-stack">${mainHtml}</div>
+        <aside class="management-protection-stack" aria-label="${sideLabel}">${sideHtml}</aside>
+      </div>`
+    : (mainHtml || sideHtml ? `<div class="management-protection-stack">${mainHtml || sideHtml}</div>` : '');
+  // The day buttons keep the width of their words: on a phone they move under the date box instead of being squeezed.
+  const keep = 'flex:1 0 auto';
+  const canPrint = !cannotPrintOrDownload();
+  const canExport = canPrint && access.money && can('receipts', 'export');
+  const backTo = isCurrentUserAdmin() ? 'control-center' : shellCanOpen('analytics') ? 'analytics' : 'more';
+  return `
+    <div class="management-workspace today-workspace" dir="${isAr ? 'rtl' : 'ltr'}" data-today-day="${day}">
+      ${hubPageHeader(shellText('Daily summary', 'ملخص اليوم'), { backTo })}
+      <section class="management-card" aria-labelledby="today-day-title">
+        <div class="management-section-heading"><span class="management-section-icon"><i data-lucide="calendar-check" class="h-5 w-5" aria-hidden="true"></i></span><div><h2 id="today-day-title"><bdi>${shellEsc(fmtDay(day))}</bdi></h2><p>${isToday ? shellText('Today', 'اليوم') : shellText('A day that has passed', 'يوم مضى')}</p></div></div>
+        <div class="management-button-row no-print" data-today-controls>
+          <label style="flex:3 1 14rem"><span class="sr-only">${shellText('Day to show', 'اليوم المعروض')}</span><input type="date" id="today-day" class="management-input" value="${day}" max="${now}" onchange="todaySetDay(this.value)" onkeydown="todayDayKey(event.key, this.value)" onblur="todayDayLeave()"></label>
+          <button type="button" onclick="todayShiftDay(-1)" class="management-button" style="${keep}"><i data-lucide="${isAr ? 'chevron-right' : 'chevron-left'}" class="h-4 w-4" aria-hidden="true"></i>${shellText('Previous day', 'اليوم السابق')}</button>
+          <button type="button" onclick="todayShiftDay(1)" class="management-button" style="${keep}" ${isToday ? 'disabled' : ''}>${shellText('Next day', 'اليوم التالي')}<i data-lucide="${isAr ? 'chevron-left' : 'chevron-right'}" class="h-4 w-4" aria-hidden="true"></i></button>
+          <button type="button" onclick="todayGoToday()" class="management-button" style="${keep}" ${isToday ? 'disabled' : ''}>${shellText('Today', 'اليوم')}</button>
+        </div>
+        ${canPrint ? `<div class="management-button-row no-print" data-today-actions>
+          <button type="button" onclick="printCurrentPage()" class="management-button"><i data-lucide="printer" class="h-4 w-4" aria-hidden="true"></i>${shellText('Print', 'طباعة')}</button>
+          ${canExport ? `<button type="button" onclick="todayExportCsv()" class="management-button"><i data-lucide="download" class="h-4 w-4" aria-hidden="true"></i>${shellText('Download the money list', 'تنزيل قائمة المبالغ')}</button>` : ''}
+        </div>` : ''}
+      </section>
+      ${empty}
+      ${columns}
+    </div>`;
+}
+
+// The day's money-in receipts as a file: the rows of section 1, one line each.
+function todayExportCsv() {
+  if (!todayAccess().money || !can('receipts', 'export')) {
+    showNotification(shellText('Access Denied', 'تم رفض الوصول'), shellText('Downloading this list needs the receipt export permission.', 'تنزيل هذه القائمة يحتاج صلاحية تصدير الوصولات.'), 'error');
+    return;
+  }
+  const day = todayScreenDay();
+  const money = todayMoneyIn(day);
+  if (!money.rows.length) {
+    showNotification(shellText('Nothing to download', 'لا شيء للتنزيل'), shellText('No money came in on this day.', 'لم يُحصَّل أي مبلغ في هذا اليوم.'), 'warning');
+    return;
+  }
+  const customers = new Map(getCustomersVisibleToCurrentUser().map(customer => [String(customer.id), customer]));
+  const csvHeader = [shellText('Day', 'اليوم'), shellText('Receipt number', 'رقم الوصل'), shellText('Customer', 'العميل'), shellText('Amount (LYD)', 'المبلغ (د.ل)'), shellText('Amount ($)', 'المبلغ ($)'), shellText('Paid by', 'طريقة الدفع'), shellText('Note', 'ملاحظة')];
+  const csvLines = money.rows.map(receipt => {
+    // An amount the receipt does not have is an empty cell in the csv, never 0. The LYD is in cents, as
+    // the row shows it (shellLyd): USD x rate can land on half a cent (1.70 x 7.25 = 12.325 is 12.33 on
+    // the page), which toFixed alone would write as 12.32. The statement's file rounds the same way.
+    const known = todayHasNumber(receipt.amountLocal) || todayHasNumber(receipt.amountUSD);
+    const csvLyd = known ? (Math.round(shellReceiptLyd(receipt) * 100) / 100).toFixed(2) : '';
+    const csvUsd = todayHasNumber(receipt.amountUSD) ? Number(receipt.amountUSD).toFixed(2) : '';
+    const csvNote = getReceiptPaymentState(receipt) !== 'paid' ? shellText('part paid, collected by the driver', 'مدفوع جزئياً، حصّله السائق') : '';
+    return [day, shellReceiptNumber(receipt), todayCustomerName(receipt, customers), csvLyd, csvUsd, todayReceiptMethods(receipt).map(method => trMethod(method)).join(' + '), csvNote].map(csvCell).join(',');
+  });
+  const csv = `${csvHeader.map(csvCell).join(',')}\n${csvLines.join('\n')}\n`;
+  // BOM: Excel reads the Arabic names. downloadFile says false where a download cannot start.
+  if (!downloadFile('\ufeff' + csv, `daily-money-in-${day}.csv`, 'text/csv;charset=utf-8')) return;
+  showNotification(shellText('Export Complete', 'اكتمل التصدير'), shellText("The day's money list was downloaded.", 'تم تنزيل قائمة مبالغ اليوم.'), 'success');
+}
+// CUSTOMER STATEMENT (view `statement`, lazy, admin-tools.js): one customer's all-time totals, exactly as
+// the customer card gives them, above that customer's receipts and ads in date order. For staff; they
+// print it, download the rows or send a short summary on WhatsApp.
+//
+// The screen only reads. The totals are getCustomerStats + customerBalanceView, the card's own two
+// functions. A row shows that one record's own amounts. Rows are never added up here, so there are no
+// period sums: a sum of rows is not the card's total (money moved to another customer, company funding
+// and canceled receipts all sit between the two) and would be a second, different calculation.
+//
+// There is NO running balance column, on purpose. A balance "after this row" would have to be
+// getCustomerStats over the records up to that row. getCustomerStats needs the index's
+// committedUSDByReceiptId for those records, and only buildCustomerStatsIndex() builds that map, always
+// from all of state.ads. Leaving the map out makes getCustomerStats ask getDeliveryReceiptDueUsage,
+// which reads all of state.ads too: an ad written later would cancel an earlier unpaid receipt's debt
+// before the ad's own charge is counted, so the rows in between would show a wrong balance. Nothing
+// approximate is shown instead.
+
+// search: the picker's box. from / to: the period ("YYYY-MM-DD" or ''). forId: the customer the period
+// was chosen for, so another customer starts with every date.
+let _statement = { search: '', from: '', to: '', forId: '' };
+// The picker's list is drawn again after a pause in typing (the delay the other search boxes use).
+let _statementSearchTimer = null;
+// The period boxes: when a key was last pressed in each, and whether a day typed there waits to be applied.
+let _statementTyping = { from: { keyAt: 0, typed: false }, to: { keyAt: 0, typed: false } };
+const STATEMENT_PICKER_LIMIT = 50;
+const STATEMENT_SEARCH_WAIT_MS = 80;
+
+// Sign-out (trackingReset): the next account starts with no customer, search or period.
+function statementReset() {
+  clearTimeout(_statementSearchTimer);
+  _statementSearchTimer = null;
+  _statement = { search: '', from: '', to: '', forId: '' };
+  _statementTyping = { from: { keyAt: 0, typed: false }, to: { keyAt: 0, typed: false } };
+  _statementCustomerId = '';
+}
+
+// The page shows balances and receipts, so it needs both screens and the balance permission.
+function statementCanOpen() {
+  return shellCanOpen('customers') && shellCanOpen('receipts') && (isCurrentUserAdmin() || can('customers', 'viewBalance'));
+}
+
+// The chosen customer, only while this person may see that customer.
+function statementCustomer() {
+  const id = String(_statementCustomerId || '');
+  if (!id) return null;
+  return getCustomersVisibleToCurrentUser().find(customer => String(customer?.id || '') === id) || null;
+}
+
+// The balance in the customer card's words (shellCustomerRow): Owes / Credit / Settled by
+// customerBalanceView. `text` is the one line the WhatsApp message repeats.
+function statementBalance(stats) {
+  const view = customerBalanceView(stats);
+  const word = view.sign < 0 ? shellText('Owes', 'مدين') : view.sign > 0 ? shellText('Credit', 'رصيد') : shellText('Settled', 'مسدَّد');
+  const lyd = view.sign ? shellLyd(view.lyd) : '';
+  const usd = view.sign ? shellUsd(view.usd) : '';
+  return { sign: view.sign, word, lyd, usd, tone: view.sign < 0 ? 'rose' : view.sign > 0 ? 'blue' : 'slate', text: view.sign ? `${word} ${lyd} · ${usd}` : word };
+}
+
+// Unpaid receipts that are still a debt, as the Office alert counts them for its "Unpaid receipts of
+// this customer" (its button opens this page). A delivery the driver canceled keeps Not Paid but owes
+// nothing (getReceiptDebtType, which also leaves out a transferred-in receipt), and neither does a
+// receipt the company covered in full, which keeps Not Paid too (the dashboard's and the month close's
+// rule: only a receipt with coverage fields can be settled that way). Counting them put "Unpaid
+// receipts: 1" beside "Settled" on the page and in the WhatsApp text. An old receipt with no amount
+// stays counted: an unknown amount is not zero.
+// The receipts the customer still owes on: Collect's own rule (shellReceiptOwed), so the two never disagree.
+function statementUnpaidCount(receipts) {
+  return (Array.isArray(receipts) ? receipts : []).filter(receipt => receipt && shellReceiptOwed(receipt)).length;
+}
+
+function statementUnpaidLine(count) {
+  return shellText(`Unpaid receipts: ${count}`, `وصولات غير مدفوعة: ${count}`);
+}
+
+// A stored amount that is really there: an old row without the field is unknown, not zero.
+function statementKnownNumber(value) {
+  return value !== null && value !== undefined && value !== '' && typeof value !== 'boolean' && Number.isFinite(Number(value));
+}
+
+const STATEMENT_AD_STATUS_TONES = { Pending: 'amber', Paused: 'slate', Completed: 'emerald', Canceled: 'rose', Lost: 'rose', Stopped: 'blue', Active: 'emerald' };
+
+// One receipt as a row: its own amountUSD and shellReceiptLyd, its stored status and its payment state.
+// The LYD is kept in cents, as shellLyd shows it: USD x rate (a Sadad or LTT receipt stores no LYD) can
+// land on half a cent, which toFixed in the CSV would round the other way (12.325 is 12.33 on the page).
+function statementReceiptRow(receipt, usageIndex) {
+  const when = receipt.createdAt || receipt.startDate || '';
+  const paymentState = getReceiptPaymentState(receipt);
+  const payment = { paid: 'Paid', not_paid: 'Not Paid', canceled: 'Canceled', lost: 'Lost' }[paymentState] || 'Unknown';
+  const usdKnown = statementKnownNumber(receipt.amountUSD);
+  const tags = [];
+  if (isTransferInReceipt(receipt)) tags.push({ en: 'Transferred in', ar: 'رصيد محوَّل', tone: 'blue' });
+  if (String(receipt.receiptType || '') === 'CARRIED_BALANCE') tags.push({ en: 'Existing balance', ar: 'رصيد سابق', tone: 'amber' });
+  // The driver brought part of the money: the card counts that cash as paid although the status says Not Paid.
+  if (receipt.deliveredAt && String(receipt.paymentResult || '') === 'UNDERPAID') tags.push({ en: 'Underpaid delivery', ar: 'توصيل بدفع ناقص', tone: 'amber' });
+  // Money moved on to another customer, by the receipt card's own reader.
+  const transferredUsd = Array.isArray(receipt.transfers) && receipt.transfers.length
+    ? Number(getReceiptUsageStats(receipt, usageIndex).transferredUSD) || 0 : 0;
+  return {
+    kind: 'receipt', id: String(receipt.id || ''), when, time: trackingTime(when), day: trackingDayKey(when),
+    reference: shellReceiptNumber(receipt),
+    status: String(receipt.status || '').trim() || payment, statusTone: { paid: 'emerald', not_paid: 'amber', lost: 'rose' }[paymentState] || 'slate',
+    payment, paymentTone: 'slate', tags, transferredUsd,
+    usd: usdKnown ? Number(receipt.amountUSD) : null,
+    lyd: usdKnown || Number(receipt.amountLocal) > 0 ? Math.round(shellReceiptLyd(receipt) * 100) / 100 : null
+  };
+}
+
+// One ad as a row: the charge the card counts for it (getAdSpendUSD / getAdSpendLYD).
+function statementAdRow(ad, pageNames) {
+  const when = ad.startDate || ad.createdAt || '';
+  const paymentState = getAdPaymentState(ad);
+  const name = String(ad.metaAdName || '').trim();
+  const page = String(pageNames.get(String(ad.pageId || ad.page || '')) || ad.metaPageName || '').trim();
+  const serial = String(ad.serialNumber || '').trim();
+  const status = String(ad.status || '').trim() || 'Active';  // an empty status is an active ad everywhere in the app
+  return {
+    kind: 'ad', id: String(ad.id || ''), when, time: trackingTime(when), day: trackingDayKey(when),
+    reference: [name, page && page !== name ? page : ''].filter(Boolean).join(' · ') || serial,
+    status, statusTone: STATEMENT_AD_STATUS_TONES[status] || 'slate',
+    payment: { paid: 'Paid', not_paid: 'Not Paid', wont_pay: "Won't Pay" }[paymentState] || 'Unknown',
+    paymentTone: paymentState === 'paid' ? 'emerald' : paymentState === 'not_paid' ? 'rose' : 'slate',
+    tags: isMetaAdSetupPending(ad) ? [{ en: 'Needs setup', ar: 'يحتاج إكمال', tone: 'amber' }] : [],
+    transferredUsd: 0, usd: getAdSpendUSD(ad), lyd: getAdSpendLYD(ad)
+  };
+}
+
+// The customer's receipts and ads the card's index holds, oldest first. A record this person may not
+// open on its own screen is counted in `hidden`, not listed (the totals include it, as the card's do).
+function statementRows(customerId, statsIndex) {
+  const id = String(customerId || '');
+  const receipts = statsIndex.receiptsByCustomer.get(id) || [];
+  const ads = statsIndex.adsByCustomer.get(id) || [];
+  const mayReceipts = new Set(getReceiptsVisibleToCurrentUser());
+  const mayAds = shellCanOpen('ads') ? new Set(getAdsVisibleToCurrentUser()) : new Set();
+  const pageNames = new Map(getPagesVisibleToCurrentUser().map(page => [String(page.id || ''), String(page.name || '')]));
+  const rows = [];
+  receipts.forEach(receipt => { if (mayReceipts.has(receipt)) rows.push(statementReceiptRow(receipt, statsIndex.usageByReceipt)); });
+  ads.forEach(ad => { if (mayAds.has(ad)) rows.push(statementAdRow(ad, pageNames)); });
+  rows.forEach((row, index) => { row.order = index; });
+  rows.sort((a, b) => (a.time - b.time) || (a.order - b.order));
+  return { rows, hidden: receipts.length + ads.length - rows.length };
+}
+
+// The rows of the chosen period. A row whose date cannot be read belongs to no period.
+function statementPeriod(rows) {
+  const from = trackingDayKey(_statement.from);
+  const to = trackingDayKey(_statement.to);
+  if (!from && !to) return { rows, from, to, filtered: false, backwards: false, undated: 0 };
+  const backwards = !!(from && to && from > to);
+  let undated = 0;
+  const kept = rows.filter(row => {
+    if (!row.day) { undated += 1; return false; }
+    return !backwards && (!from || row.day >= from) && (!to || row.day <= to);
+  });
+  return { rows: kept, from, to, filtered: true, backwards, undated };
+}
+
+// Where "Send on WhatsApp" opens: the customer's own chat only for a person who may see contacts and
+// only with a usable number (the reminder's rule, remindDebtor); '' means WhatsApp asks who to send to.
+function statementWhatsAppBase(customer) {
+  if (!can('customers', 'viewContacts')) return '';
+  const phone = getCustomerPhoneEntries(customer).map(entry => entry.value).find(value => buildWhatsAppLink(value)) || '';  // the first number WhatsApp can open
+  if (!phone) return '';
+  const digits = String(normalizeCustomerPhoneKey(phone) || '');
+  return (digits && !digits.startsWith('0') && digits.length >= 8) ? `https://wa.me/${digits}` : buildWhatsAppLink(phone);
+}
+
+// The short text: name, date, the balance line as the page shows it, and the unpaid receipts.
+function statementMessage(customer, stats, receipts) {
+  const name = _whatsAppShareField(customer?.name || '', 160);
+  const day = fmtDay(getTodayDateString());
+  const balance = statementBalance(stats).text;
+  return [
+    shellText('Albayan: account statement', 'البيان: كشف حساب'),
+    shellText(`Customer: ${name}`, `العميل: ${name}`),
+    shellText(`Date: ${day}`, `التاريخ: ${day}`),
+    shellText(`Balance: ${balance}`, `الحساب: ${balance}`),
+    statementUnpaidLine(statementUnpaidCount(receipts))
+  ].join('\n');
+}
+
+// ---------- actions ----------
+
+// Typing redraws only the list, after a pause, as the other search boxes do (swapViewParts): the box
+// stays in the page, so its caret, the phone keyboard and the word being typed are not replaced at
+// each letter.
+function statementSearch(value) {
+  _statement.search = String(value || '').slice(0, 200);
+  clearTimeout(_statementSearchTimer);
+  _statementSearchTimer = setTimeout(() => {
+    _statementSearchTimer = null;
+    swapViewParts('statement', renderStatementView, ['statement-picker-results']);
+  }, STATEMENT_SEARCH_WAIT_MS);
+}
+
+// Picking a customer, or going back to the picker, is another page of this view: it opens at its top,
+// as a screen reached through navigation does, not at the scroll position of the page it replaced.
+function statementPick(customerId) {
+  const id = String(customerId || '');
+  if (!statementCanOpen() || !getCustomersVisibleToCurrentUser().some(customer => String(customer?.id || '') === id)) return;
+  clearTimeout(_statementSearchTimer);
+  _statementSearchTimer = null;
+  _statementCustomerId = id;
+  _statement.search = '';
+  requestViewScrollReset();
+  render();
+}
+
+function statementChange() {
+  _statementCustomerId = '';
+  requestViewScrollReset();
+  render();
+}
+
+// Desktop Chrome and Edge send a change for every digit typed into a date box ("0002", "0020", "0202" on
+// the way to "2026"), and a draw replaces the box under the typing: the period landed on the year 202, a
+// retyped year dropped it, and the second digit of a day went into another part of the box. As in the
+// Daily summary (src/12f-today.js), a day typed in a period box is applied on Enter or when the box is
+// left; one picked from the calendar (no key just before) at once.
+const STATEMENT_KEY_MS = 1000;
+
+function statementSetPeriodDay(which, value, done = false) {
+  const typing = _statementTyping[which];
+  const box = document.getElementById(`statement-${which}`);
+  if (!done && box && document.activeElement === box && Date.now() - typing.keyAt < STATEMENT_KEY_MS) {
+    typing.typed = true;
+    return;
+  }
+  typing.typed = false;
+  const raw = String(value === null || value === undefined ? '' : value).trim();
+  // An emptied box is no limit. A year before 1900 is a year still being typed, not a day: like any value
+  // that is no day, it leaves the period as it was.
+  const key = /^\d{4}-\d{2}-\d{2}$/.test(raw) && raw >= '1900' ? trackingDayKey(raw) : '';
+  if (key || !raw) _statement[which] = key;
+  render();
+  // render() leaves typed text alone where the drawn value did not change: put the period's day back.
+  const drawn = document.getElementById(`statement-${which}`);
+  if (drawn && drawn.value !== _statement[which]) drawn.value = _statement[which];
+}
+
+function statementSetFrom(value) {
+  statementSetPeriodDay('from', value);
+}
+
+function statementSetTo(value) {
+  statementSetPeriodDay('to', value);
+}
+
+// A period box's keys: Enter applies what was typed; any other key marks the change it causes as typing.
+function statementPeriodKey(which, key, value) {
+  if (which !== 'from' && which !== 'to') return;
+  if (key === 'Enter') statementSetPeriodDay(which, value, true);
+  else _statementTyping[which].keyAt = Date.now();
+}
+
+// Leaving a period box applies what was typed in it. Checked a moment later: the window losing focus, or a
+// redraw replacing the box, blurs it too, and then the box (or its new copy) still has the focus.
+function statementPeriodLeave(which) {
+  if ((which !== 'from' && which !== 'to') || !_statementTyping[which].typed) return;
+  setTimeout(() => {
+    const box = document.getElementById(`statement-${which}`);
+    if (!_statementTyping[which].typed || (box && document.activeElement === box)) return;
+    if (box) statementSetPeriodDay(which, box.value, true);
+    else _statementTyping[which].typed = false;
+  }, 0);
+}
+
+function statementClearPeriod() {
+  _statement.from = '';
+  _statement.to = '';
+  render();
+}
+
+// Opens one ad in the Ads list the way the search palette does: the list searched for that ad, every
+// other filter dropped. Only an ad this person may see there.
+function statementOpenAd(adId) {
+  const id = String(adId || '');
+  const ad = id && shellCanOpen('ads') ? getAdsVisibleToCurrentUser().find(item => String(item?.id || '') === id) : null;
+  if (!ad) {
+    showNotification(shellText('Cannot open this ad', 'تعذر فتح الإعلان'), shellText('You do not have permission to view this ad.', 'لا تملك صلاحية عرض هذا الإعلان.'), 'error');
+    return false;
+  }
+  state.adSearch = id;
+  state.adFilters = { status: 'all', payment: 'all', page: 'all' };
+  state.adReceiptFilter = '';
+  navigateTo('ads');
+  return true;
+}
+
+// The rows on the screen as a file. Like the app's other exports: English headings, stored words,
+// plain numbers, the day as YYYY-MM-DD.
+function statementDownloadCsv() {
+  const customer = statementCanOpen() ? statementCustomer() : null;
+  if (!customer || !can('receipts', 'export')) {
+    showNotification(shellText('Access Denied', 'تم رفض الوصول'), shellText('Downloading a statement needs the receipt export permission.', 'تنزيل كشف الحساب يحتاج صلاحية تصدير الوصولات.'), 'error');
+    return;
+  }
+  const period = statementPeriod(statementRows(customer.id, buildCustomerStatsIndex()).rows);
+  const csvAmount = value => (value === null ? '' : (Number(value) || 0).toFixed(2));
+  let csv = 'Customer,Date,Kind,Reference,Status,Payment,Amount USD,Amount LYD,Transferred out USD,Note\n';
+  period.rows.forEach(row => {
+    csv += [
+      csvCell(customer.name || ''), csvCell(row.day), row.kind === 'receipt' ? 'Receipt' : 'Ad', csvCell(row.reference), csvCell(row.status), csvCell(row.payment),
+      csvAmount(row.usd), csvAmount(row.lyd), row.transferredUsd > 0 ? csvAmount(row.transferredUsd) : '', csvCell(row.tags.map(tag => tag.en).join('; '))
+    ].join(',') + '\n';
+  });
+  // The BOM lets Excel read Arabic names; downloadFile says false where a download cannot start.
+  if (!downloadFile('﻿' + csv, `statement-${getTodayDateString()}.csv`, 'text/csv;charset=utf-8')) return;
+  showNotification(shellText('Export Complete', 'اكتمل التصدير'), shellText('Statement downloaded', 'تم تنزيل كشف الحساب'), 'success');
+}
+
+// The reminder's flow (remindDebtor): open WhatsApp with the text ready; the person presses send.
+function statementSendWhatsApp() {
+  const customer = statementCanOpen() ? statementCustomer() : null;
+  if (!customer) return;
+  const statsIndex = buildCustomerStatsIndex();
+  const message = statementMessage(customer, getCustomerStats(customer.id, statsIndex), statsIndex.receiptsByCustomer.get(String(customer.id)) || []);
+  const base = statementWhatsAppBase(customer);
+  const url = base ? `${base}${base.includes('?') ? '&' : '?'}text=${encodeURIComponent(message)}` : buildWhatsAppShareLink(message);
+  if (!url) return;
+  // No 'noopener' (it makes open() null); the packaged app hands _blank to the system.
+  const opened = window.open(url, '_blank');
+  if (opened) { try { opened.opener = null; } catch (_) {} } else if (!isPackagedMobileApp()) { try { window.location.href = url; } catch (_) {} }
+  showNotification(shellText('WhatsApp opened', 'تم فتح واتساب'),
+    base ? shellText('The statement text is ready to send to the customer.', 'نص الكشف جاهز للإرسال إلى العميل.') : shellText('Choose who to send the statement text to.', 'اختر من تُرسل إليه نص الكشف.'), 'success');
+}
+
+// ---------- drawing ----------
+
+function statementNoAccess() {
+  return `<div class="hub-shell"><div class="hub-card p-8 text-center"><i data-lucide="lock" class="w-10 h-10 mx-auto text-slate-300 mb-3"></i><p class="font-bold text-slate-800 dark:text-white">${shellText('No access', 'لا توجد صلاحية')}</p><p class="text-sm text-slate-500 mt-1">${shellText('A customer statement needs the customers, receipts and customer-balance permissions.', 'كشف حساب العميل يحتاج صلاحيات العملاء والوصولات وأرصدة العملاء.')}</p></div></div>`;
+}
+
+// Which customer? A search box and the matching customers. The number is the one the Customers screen
+// gives each customer in its usual order (newest first, nothing filtered). That order reads only each
+// customer's own dates, so no stats index is built (getFilteredCustomers builds none for it either):
+// the list is drawn again after each pause in typing. Only #statement-picker-results is swapped then.
+function statementRenderPicker() {
+  const isAr = state.language === 'ar';
+  const canContacts = can('customers', 'viewContacts');
+  const ordered = getCustomersVisibleToCurrentUser()
+    .map(customer => ({ customer, value: getCustomerSortValue(customer, 'newest') }))
+    .sort((a, b) => b.value - a.value)
+    .map(item => item.customer);
+  const numberOf = new Map(ordered.map((customer, index) => [customer, ordered.length - index]));
+  const term = foldSearchText(_statement.search).trim();
+  const matches = !term ? ordered : ordered.filter(customer =>
+    foldSearchText(customer.name).includes(term)
+    || (canContacts && getCustomerPhoneEntries(customer).some(entry => foldSearchText(entry.value).includes(term) || customerPhoneMatchesSearch(term, entry.value))));
+  const listed = matches.slice(0, STATEMENT_PICKER_LIMIT);
+  const row = customer => {
+    const phone = canContacts ? (getCustomerPhoneEntries(customer).map(entry => entry.value).find(Boolean) || '') : '';
+    return `
+        <button type="button" data-record-id="${shellEsc(customer.id)}" onclick="statementPick(this.dataset.recordId)" class="hub-card hub-row w-full flex items-center gap-3 p-3.5 text-start touch-target">
+          <span class="w-11 h-11 rounded-full bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 flex items-center justify-center font-bold flex-shrink-0">${shellEsc(shellInitial(customer.name))}</span>
+          <span class="flex-1 min-w-0"><span class="block truncate text-sm font-bold text-slate-900 dark:text-white">${shellEsc(customer.name || '')}</span><span class="block truncate text-[11px] text-slate-500"><bdi>#${numberOf.get(customer)}</bdi>${phone ? ` · <bdi dir="ltr">${shellEsc(phone)}</bdi>` : ''}</span></span>
+          <i data-lucide="${isAr ? 'chevron-left' : 'chevron-right'}" class="w-4 h-4 text-slate-400"></i>
+        </button>`;
+  };
+  const empty = ordered.length
+    ? shellText('No customer matches this search.', 'لا يوجد عميل يطابق هذا البحث.')
+    : shellText('No customers yet.', 'لا يوجد عملاء بعد.');
+  return `
+    <div class="hub-shell" dir="${isAr ? 'rtl' : 'ltr'}" data-statement="picker">
+      ${hubPageHeader(shellText('Statement', 'كشف حساب'), { backTo: 'customers' })}
+      <div class="hub-card p-4 mb-4">
+        <label for="statement-search" class="block text-sm font-bold text-slate-900 dark:text-white mb-2">${shellText('Which customer?', 'أي عميل؟')}</label>
+        <input type="search" id="statement-search" value="${shellEsc(_statement.search)}" oninput="statementSearch(this.value)" autocomplete="off" class="glass-input w-full px-3 py-2.5 rounded-xl" placeholder="${canContacts ? shellText('Search by name or phone...', 'ابحث بالاسم أو الهاتف...') : shellText('Search by name...', 'ابحث بالاسم...')}" />
+      </div>
+      <div id="statement-picker-results">
+      ${listed.length ? `<div class="space-y-2">${listed.map(row).join('')}</div>` : `<div class="hub-card p-8 text-center"><i data-lucide="users" class="w-10 h-10 mx-auto text-slate-300 mb-3"></i><p class="font-bold text-slate-800 dark:text-white">${empty}</p></div>`}
+      ${matches.length > listed.length ? `<p class="text-xs text-slate-500 text-center mt-3">${shellText(`Showing the first ${listed.length} of ${matches.length}. Type a name to narrow the list.`, `تُعرض أول ${listed.length} من ${matches.length}. اكتب اسماً لتضييق القائمة.`)}</p>` : ''}
+      </div>
+    </div>`;
+}
+
+// The day drawn is row.day, the calendar day the period filter and the CSV use. fmtDay of the stored
+// value would read a plain day saved as midnight UTC (the ad form's start day) as the evening before on
+// a device west of UTC. A row with no readable day is "No date", as the period filter treats it.
+function statementRenderRow(row, canOpenAds) {
+  const receipt = row.kind === 'receipt';
+  const day = (row.day ? fmtDay(row.day) : '') || shellText('No date', 'بدون تاريخ');
+  const kind = receipt ? shellText('Receipt', 'وصل') : shellText('Ad', 'إعلان');
+  const reference = receipt
+    ? (row.reference ? `<bdi>#${shellEsc(row.reference)}</bdi>` : `<span class="font-normal text-slate-500">${shellText('no number', 'بدون رقم')}</span>`)
+    : (row.reference ? `<bdi>${shellEsc(row.reference)}</bdi>` : '');
+  const pills = shellPill(shellEsc(trStatus(row.status)), row.statusTone)
+    + (row.payment !== row.status ? shellPill(shellEsc(trStatus(row.payment)), row.paymentTone) : '')
+    + row.tags.map(tag => shellPill(shellText(tag.en, tag.ar), tag.tone)).join('');
+  const unknown = `<span class="font-normal text-slate-500">${shellText('not recorded', 'غير مسجَّل')}</span>`;
+  const open = receipt
+    ? `<button type="button" class="management-button" data-record-id="${shellEsc(row.id)}" onclick="openReceiptRecord(this.dataset.recordId)">${shellText('Open', 'فتح')}</button>`
+    : (canOpenAds ? `<button type="button" class="management-button" data-record-id="${shellEsc(row.id)}" onclick="statementOpenAd(this.dataset.recordId)">${shellText('Open', 'فتح')}</button>` : '');
+  return `
+            <tr class="border-t border-slate-100 dark:border-slate-800" data-statement-row="${row.kind}" data-record-id="${shellEsc(row.id)}">
+              <td class="p-2" style="vertical-align:top">
+                <div class="text-[11px] text-slate-500" data-statement-day><bdi>${shellEsc(day)}</bdi></div>
+                <div class="font-bold text-slate-900 dark:text-white">${kind} ${reference}</div>
+                <div class="mt-1 flex flex-wrap gap-1">${pills}</div>
+                ${row.transferredUsd > 0 ? `<div class="mt-1 text-[11px] text-slate-500">${shellText('Transferred', 'المُحوَّل')}: <bdi>${shellEsc(shellUsd(row.transferredUsd))}</bdi></div>` : ''}
+              </td>
+              <td class="p-2 text-end whitespace-nowrap" style="vertical-align:top">
+                <div class="text-[11px] text-slate-500">${receipt ? shellText('Receipt value', 'قيمة الوصل') : shellText('Ad charge', 'تكلفة الإعلان')}</div>
+                <div class="font-bold text-slate-900 dark:text-white" data-statement-lyd>${row.lyd === null ? unknown : `<bdi>${shellEsc(shellLyd(row.lyd))}</bdi>`}</div>
+                <div class="text-[11px] text-slate-500" data-statement-usd>${row.usd === null ? unknown : `<bdi>${shellEsc(shellUsd(row.usd))}</bdi>`}</div>
+                ${open ? `<div class="mt-2">${open}</div>` : ''}
+              </td>
+            </tr>`;
+}
+
+function renderStatementView() {
+  if (!statementCanOpen()) return statementNoAccess();
+  const customer = statementCustomer();
+  if (!customer) return statementRenderPicker();
+  const isAr = state.language === 'ar';
+  const id = String(customer.id);
+  if (_statement.forId !== id) { _statement.forId = id; _statement.from = ''; _statement.to = ''; }
+
+  // The card's own two calls: these figures are the customer card's figures.
+  const statsIndex = buildCustomerStatsIndex();
+  const stats = getCustomerStats(id, statsIndex);
+  const balance = statementBalance(stats);
+  const unpaid = statementUnpaidCount(statsIndex.receiptsByCustomer.get(id) || []);
+  const all = statementRows(id, statsIndex);
+  const period = statementPeriod(all.rows);
+  const canOpenAds = shellCanOpen('ads');
+  const canFile = !cannotPrintOrDownload();
+  const directChat = !!statementWhatsAppBase(customer);
+  const today = fmtDay(getTodayDateString());
+
+  const figure = (key, label, main, second) => `<div class="management-figure" data-statement-figure="${key}"><span>${label}</span><strong><bdi>${shellEsc(main)}</bdi></strong>${second ? `<small><bdi>${shellEsc(second)}</bdi></small>` : ''}</div>`;
+  const figures = `<div class="management-figure" data-statement-figure="balance"><span>${shellText('Balance', 'الرصيد')}</span><strong>${shellPill(balance.word, balance.tone)}${balance.sign ? ` <bdi>${shellEsc(balance.lyd)}</bdi>` : ''}</strong>${balance.sign ? `<small><bdi>${shellEsc(balance.usd)}</bdi></small>` : ''}</div>`
+    + figure('paid', shellText('Total paid', 'إجمالي المدفوع'), shellLyd(stats.totalPaidLYD || 0), shellUsd(stats.totalPaidUSD || 0))
+    + figure('charges', shellText('Ad charges', 'تكلفة الإعلانات'), shellLyd(stats.totalSpentLYD || 0), shellUsd(stats.totalSpentUSD || 0))
+    + figure('receipt-debt', shellText('Unpaid receipt debt', 'دين وصولات غير مدفوعة'), shellLyd(stats.receiptDebtLYD || 0), shellUsd(stats.receiptDebtUSD || 0))
+    // The card shows the company's share in dollars only, and only when there is one.
+    + (stats.companyFundedUSD > 0.005 ? figure('company', shellText('Company covered', 'غطته الشركة'), shellUsd(stats.companyFundedUSD), '') : '');
+
+  const count = period.rows.length;
+  const total = all.rows.length;
+  const periodDays = period.from && period.to ? shellText(`${fmtDay(period.from)} to ${fmtDay(period.to)}`, `من ${fmtDay(period.from)} إلى ${fmtDay(period.to)}`)
+    : period.from ? shellText(`from ${fmtDay(period.from)}`, `من ${fmtDay(period.from)}`)
+    : shellText(`up to ${fmtDay(period.to)}`, `حتى ${fmtDay(period.to)}`);
+  const countLine = period.filtered
+    ? shellText(`${count} of ${total} ${total === 1 ? 'row' : 'rows'}, ${periodDays}`, `${count} من ${total} سجل، ${periodDays}`)
+    : shellText(`${total} ${total === 1 ? 'row' : 'rows'}, every date`, `${total} سجل، كل التواريخ`);
+  const notes = [
+    period.backwards ? shellText('The first day is after the last day, so no row fits.', 'اليوم الأول بعد اليوم الأخير، فلا يوجد سجل مطابق.') : '',
+    period.undated ? shellText(`${period.undated} ${period.undated === 1 ? 'row has' : 'rows have'} no readable date and cannot be placed in a period.`, `عدد السجلات بدون تاريخ مقروء: ${period.undated}. لا يمكن وضعها في فترة.`) : '',
+    all.hidden ? shellText(`${all.hidden} ${all.hidden === 1 ? 'record is' : 'records are'} not listed because you may not open ${all.hidden === 1 ? 'it' : 'them'}. The totals above include ${all.hidden === 1 ? 'it' : 'them'}.`, `سجلات غير معروضة لأنك لا تملك صلاحية فتحها: ${all.hidden}. الإجماليات أعلاه تشملها.`) : ''
+  ].filter(Boolean).map(text => `<p class="management-note">${text}</p>`).join('');
+
+  const table = count ? `
+        <table class="w-full text-sm" data-statement-table>
+          <caption class="sr-only">${shellText('Receipts and ads of this customer, oldest first', 'وصولات وإعلانات هذا العميل، الأقدم أولاً')}</caption>
+          <thead>
+            <tr class="text-xs text-slate-500">
+              <th scope="col" class="p-2 text-start font-semibold">${shellText('Day and record', 'اليوم والسجل')}</th>
+              <th scope="col" class="p-2 text-end font-semibold">${shellText('Amount', 'المبلغ')}</th>
+            </tr>
+          </thead>
+          <tbody>${period.rows.map(row => statementRenderRow(row, canOpenAds)).join('')}
+          </tbody>
+        </table>`
+    : `<div class="management-empty"><i data-lucide="scroll-text" class="h-9 w-9"></i><h3>${total ? shellText('Nothing in this period.', 'لا شيء في هذه الفترة.') : shellText('No receipts or ads to list for this customer.', 'لا توجد وصولات أو إعلانات لعرضها لهذا العميل.')}</h3></div>`;
+
+  return `
+    <div class="management-workspace hub-shell hub-shell-wide" dir="${isAr ? 'rtl' : 'ltr'}" data-statement="customer">
+      ${hubPageHeader(shellText('Statement', 'كشف حساب'), { backTo: 'customers', trailing: `<button type="button" onclick="statementChange()" class="management-button"><i data-lucide="users" class="h-4 w-4" aria-hidden="true"></i>${shellText('Change customer', 'تغيير العميل')}</button>` })}
+
+      <section class="management-card" aria-labelledby="statement-customer-name" data-record-id="${shellEsc(id)}">
+        <div class="management-section-heading"><div><h2 id="statement-customer-name">${shellEsc(customer.name || '')}</h2><p>${shellText(`All-time totals, the same as on the customer card, as of ${today}.`, `إجماليات كل الفترات، كما في بطاقة العميل، بتاريخ ${today}.`)}</p></div></div>
+        <div class="management-figures">${figures}</div>
+        <p class="management-note" data-statement-unpaid>${statementUnpaidLine(unpaid)}</p>
+        <div class="no-print mt-4 flex flex-wrap gap-2">
+          ${canFile ? `<button type="button" onclick="printCurrentPage()" class="management-button"><i data-lucide="printer" class="h-4 w-4" aria-hidden="true"></i>${shellText('Print', 'طباعة')}</button>` : ''}
+          ${canFile && can('receipts', 'export') ? `<button type="button" onclick="statementDownloadCsv()" class="management-button"><i data-lucide="download" class="h-4 w-4" aria-hidden="true"></i>${shellText('Download the rows (CSV)', 'تنزيل السجلات (CSV)')}</button>` : ''}
+          <button type="button" onclick="statementSendWhatsApp()" class="management-button is-primary"><i data-lucide="message-circle" class="h-4 w-4" aria-hidden="true"></i>${shellText('Send on WhatsApp', 'إرسال عبر واتساب')}</button>
+        </div>
+        <p class="management-note no-print">${directChat
+          ? shellText('WhatsApp opens the chat with this customer, with a short text: name, date, balance and unpaid receipts.', 'يفتح واتساب محادثة هذا العميل بنص قصير: الاسم والتاريخ والرصيد والوصولات غير المدفوعة.')
+          : shellText('WhatsApp opens with a short text (name, date, balance, unpaid receipts) and asks who to send it to.', 'يفتح واتساب بنص قصير (الاسم والتاريخ والرصيد والوصولات غير المدفوعة) ويسألك لمن ترسله.')}</p>
+      </section>
+
+      <section class="management-card" aria-labelledby="statement-rows-title">
+        <div class="management-section-heading"><div><h2 id="statement-rows-title">${shellText('Receipts and ads', 'الوصولات والإعلانات')}</h2><p data-statement-count>${countLine}</p></div><span class="management-count">${count}</span></div>
+        <div class="no-print mb-4 flex flex-wrap items-end gap-3">
+          <div><label class="management-field-label" for="statement-from">${shellText('From day', 'من يوم')}</label><input type="date" id="statement-from" value="${shellEsc(period.from)}" onchange="statementSetFrom(this.value)" onkeydown="statementPeriodKey('from', event.key, this.value)" onblur="statementPeriodLeave('from')" class="glass-input px-3 py-2 rounded-lg text-sm" /></div>
+          <div><label class="management-field-label" for="statement-to">${shellText('To day', 'إلى يوم')}</label><input type="date" id="statement-to" value="${shellEsc(period.to)}" onchange="statementSetTo(this.value)" onkeydown="statementPeriodKey('to', event.key, this.value)" onblur="statementPeriodLeave('to')" class="glass-input px-3 py-2 rounded-lg text-sm" /></div>
+          ${period.filtered ? `<button type="button" onclick="statementClearPeriod()" class="management-button">${shellText('Every date', 'كل التواريخ')}</button>` : ''}
+        </div>
+        ${notes}
+        ${table}
+      </section>
+    </div>`;
+}
+// OFFICE ALERTS (lazy, admin-tools.js): the "alerts" view.
+// The server checks the office's records on a schedule and keeps one alert for each thing that needs a
+// person (server/office_alerts.py). This screen lists the alerts this account may see, lets a person
+// acknowledge one, and gives the Admin the limits, the channel switch and "Check now".
+// It never writes a receipt, an ad or a customer. A name is shown only for a record this device holds
+// and this account may see; anything else is shown by its reference alone.
+
+// The list on screen. A new object is made at sign-out, for another account and for the other filter:
+// an answer that belongs to an object no longer here is dropped (see `mine` in each request). An
+// acknowledge belongs to the sign-in, not to a filter: its answer lands on the list shown when it arrives.
+function officeAlertsNewList(filter = 'open') {
+  return {
+    userId: String(state.currentUser?.id || ''),
+    filter,             // 'open' | 'all'
+    rows: [],           // newest first, in the server's order
+    nextBefore: '',     // what "Show older" sends; '' when nothing is older
+    older: false,       // older pages were added under the first one
+    loaded: false,
+    loadedAt: 0,
+    reading: '',        // '' | 'first' | 'older': one read at a time
+    error: '',
+    errorOlder: false,
+    failedAt: 0,
+    stale: false,       // the open count moved (officeAlertsOnPulse) or a row changed during a read
+    changes: 0,         // answers to "Acknowledge" so far: a list read that started before one is not shown
+    acking: new Set(),  // ids being acknowledged; Open/All keeps the same set (officeAlertsSetFilter)
+    openCount: null,
+    lastCheckAt: null,
+    enabled: null,
+    channelConfigured: null
+  };
+}
+
+// The Admin's settings card. `typed`, `flags` and `kinds` hold only what the Admin changed and has not saved.
+function officeAlertsNewSettings() {
+  return {
+    userId: String(state.currentUser?.id || ''),
+    loaded: false,
+    reading: false,
+    error: '',
+    failedAt: 0,
+    server: null,       // the settings as the server last gave them
+    version: null,
+    channelConfigured: null,
+    typed: {},          // number box -> its text
+    flags: {},          // 'enabled' | 'sendToChannel' -> chosen
+    kinds: {},          // kind -> chosen
+    problems: {},       // number box -> true after a Save that found it out of range
+    saving: false,
+    checking: false,
+    check: null,        // the last "Check now": { raised, resolved, openCount, busy }
+    checkProblem: ''
+  };
+}
+
+let _officeAlertsList = officeAlertsNewList();
+let _officeAlertsSettings = officeAlertsNewSettings();
+
+// Number boxes of the settings card: name, lowest, highest. The server's own ranges; it checks them again.
+const _officeAlertsFields = [
+  ['deliveryStuckHours', 1, 720],
+  ['adEndingDays', 0, 14],
+  ['receiptOverdueDays', 1, 365],
+  ['refundLargeUSD', 1, 100000],
+  ['adBudgetLowPercent', 1, 50],
+  ['checkEveryMinutes', 5, 1440]
+];
+const _officeAlertsKindOrder = ['delivery_stuck', 'ad_ending', 'ad_budget_low', 'receipt_overdue', 'ad_refund_large', 'receipt_unsettled'];
+const _officeAlertsPageSize = 20;
+
+// Sign-out (trackingReset): nothing one account read is shown to the next, and no answer still on its
+// way is accepted.
+function officeAlertsReset() {
+  _officeAlertsList = officeAlertsNewList();
+  _officeAlertsSettings = officeAlertsNewSettings();
+}
+
+// Another account on this device starts clean, even when no sign-out was seen in between.
+function officeAlertsKeepSession() {
+  const userId = String(state.currentUser?.id || '');
+  if (_officeAlertsList.userId !== userId || _officeAlertsSettings.userId !== userId) officeAlertsReset();
+}
+
+function officeAlertsRedraw() {
+  if (state.currentView === 'alerts') render();
+}
+
+// The startup pulse saw the open count change: the next draw of the screen reads the list again.
+// No timer starts here. A list that counted the same number itself is already as new as the count.
+function officeAlertsOnPulse(open) {
+  const list = _officeAlertsList;
+  if (list.loaded && !list.reading && !list.error && list.openCount === open) return;
+  list.stale = true;
+}
+
+// ---- small readers ----
+
+// A problem as the person reads it. English: the server's own sentence. Arabic: the shared
+// translation of a known refusal, else the Arabic fallback (never a raw English sentence).
+function officeAlertsProblem(error, fallbackEn, fallbackAr) {
+  if (!error || !error.status) return shellText('Could not reach the server. Check the connection and try again.', 'تعذّر الوصول إلى الخادم. تحقّق من الاتصال ثم حاول مرة أخرى.');
+  const detail = error.payload && error.payload.detail;
+  const raw = String((typeof detail === 'string' && detail) || error.message || '').trim();
+  if (state.language !== 'ar') return raw || fallbackEn;
+  const known = raw && typeof _serverRefusalText === 'function' ? _serverRefusalText(raw) : raw;
+  if (known && /[\u0600-\u06FF]/.test(known)) return known;
+  if (raw) console.warn('[office-alerts]', raw);
+  return fallbackAr;
+}
+
+// One alert as this screen keeps it. Anything that is not an object is left out; a missing field is
+// unknown (never a guessed value).
+function officeAlertsClean(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const text = (value, max) => (typeof value === 'string' || typeof value === 'number' ? String(value).trim().slice(0, max) : '');
+  return {
+    id: text(raw.id, 120),
+    kind: text(raw.kind, 60),
+    relatedType: text(raw.relatedType, 30),
+    relatedId: text(raw.relatedId, 120),
+    details: raw.details && typeof raw.details === 'object' && !Array.isArray(raw.details) ? raw.details : {},
+    firstAt: raw.firstAt ?? null,
+    lastAt: raw.lastAt ?? null,
+    resolvedAt: raw.resolvedAt || null,
+    acknowledgedAt: raw.acknowledgedAt || null,
+    acknowledgedBy: text(raw.acknowledgedBy, 120),
+    version: raw.version
+  };
+}
+
+// Whether the server lists any kind of alert to this account (visible_kinds in server/office_alerts.py):
+// an Admin every kind, the Delivery role none, anyone else delivery_stuck with deliveries.assign,
+// ad_ending with ads.view, receipt_overdue with receipts.view and customers.viewBalance.
+function officeAlertsSeesAKind() {
+  const role = state.currentUser?.role;
+  if (isAdminRole(role)) return true;
+  if (isDeliveryRole(role)) return false;
+  return currentUserHasPermission('deliveries', 'assign') || currentUserHasPermission('ads', 'view')
+    || (currentUserHasPermission('receipts', 'view') && currentUserHasPermission('customers', 'viewBalance'));
+}
+
+// "Open" is the server's meaning: not acknowledged and not resolved.
+function officeAlertsIsOpen(alert) {
+  return !alert.acknowledgedAt && !alert.resolvedAt;
+}
+
+// A whole number of hours, days or receipts from `details`, or null when the server sent none.
+function officeAlertsWhole(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+}
+
+// A moment the server stamped, as day and time. The server stamps milliseconds; a count of seconds
+// (ten digits) and a written date are read too. '' when it cannot be read.
+function officeAlertsWhen(value) {
+  let at = value;
+  if (typeof at === 'string' && /^\d{9,16}$/.test(at.trim())) at = Number(at);
+  if (typeof at === 'number') {
+    if (!Number.isFinite(at) || at <= 0) return '';
+    if (at < 1e11) at *= 1000;
+  } else if (typeof at !== 'string' || !at.trim()) return '';
+  try { return fmtDay(at, true) || ''; } catch (_) { return ''; }
+}
+
+// Whole calendar days from today (this device's day, as the other screens count days) to a stored day;
+// below zero once that day has passed, null when it cannot be read.
+function officeAlertsDaysFromToday(value) {
+  const parts = key => (/^\d{4}-\d{2}-\d{2}$/.test(key) ? key.split('-').map(Number) : null);
+  const day = parts(trackingDayKey(value));
+  const today = parts(getTodayDateString());
+  if (!day || !today) return null;
+  return Math.round((Date.UTC(day[0], day[1] - 1, day[2]) - Date.UTC(today[0], today[1] - 1, today[2])) / 86400000);
+}
+
+function officeAlertsHoursText(n) {
+  if (n === 1) return shellText('1 hour', 'ساعة واحدة');
+  if (n === 2) return shellText('2 hours', 'ساعتين');
+  if (n % 100 >= 3 && n % 100 <= 10) return shellText(`${n} hours`, `${n} ساعات`);
+  return shellText(`${n} hours`, `${n} ساعة`);
+}
+
+function officeAlertsDaysText(n) {
+  if (n === 1) return shellText('1 day', 'يوم واحد');
+  if (n === 2) return shellText('2 days', 'يومين');
+  if (n % 100 >= 3 && n % 100 <= 10) return shellText(`${n} days`, `${n} أيام`);
+  return shellText(`${n} days`, `${n} يوماً`);
+}
+
+// How long to wait after a 429, in words.
+function officeAlertsWaitText(seconds) {
+  const n = Math.ceil(Number(seconds));
+  if (!Number.isFinite(n) || n <= 0 || n >= 60) return shellText('Try again in a minute.', 'حاول مجدداً بعد دقيقة.');
+  if (n === 1) return shellText('Try again in 1 second.', 'حاول مجدداً بعد ثانية واحدة.');
+  if (n === 2) return shellText('Try again in 2 seconds.', 'حاول مجدداً بعد ثانيتين.');
+  if (n <= 10) return shellText(`Try again in ${n} seconds.`, `حاول مجدداً بعد ${n} ثوانٍ.`);
+  return shellText(`Try again in ${n} seconds.`, `حاول مجدداً بعد ${n} ثانية.`);
+}
+
+// ---- reading the list ----
+
+// Whether the next draw has to ask the server, and for what.
+function officeAlertsEnsure() {
+  const list = _officeAlertsList;
+  if (list.reading) return;
+  const now = Date.now();
+  if (list.error) {
+    // After a failure the screen offers "Try again"; a draw asks by itself only half a minute later
+    // (every draw asking again looped while offline). Older pages are asked for by their button only,
+    // but a failed older page does not hold the first one back: it is read again when it is stale or
+    // five minutes old, as below.
+    if (list.errorOlder ? list.stale || (!list.older && now - list.loadedAt > 300000) : now - list.failedAt > 30000) officeAlertsRead(false);
+    return;
+  }
+  if (!list.loaded || list.stale) { officeAlertsRead(false); return; }
+  // A list left on the screen is read again after five minutes, unless older pages are open under it.
+  if (!list.older && now - list.loadedAt > 300000) officeAlertsRead(false);
+}
+
+async function officeAlertsRead(older = false) {
+  const list = _officeAlertsList;
+  if (list.reading || !isServerModeEnabled() || !state.currentUser || !shellCanOpen('alerts')) return;
+  if (older && !list.nextBefore) return;
+  const userId = String(state.currentUser.id || '');
+  const mine = () => _officeAlertsList === list && !!state.currentUser && String(state.currentUser.id || '') === userId;
+  const changes = list.changes;
+  list.reading = older ? 'older' : 'first';
+  // A first page that could not be read again keeps its warning and its retry through an older read:
+  // only a read of the first page can bring the list up to date.
+  if (!older || list.errorOlder) list.error = '';
+  if (!older) list.stale = false;
+  let again = false;
+  try {
+    const path = `/api/office-alerts?status=${list.filter === 'all' ? 'all' : 'open'}&limit=${_officeAlertsPageSize}${older ? `&before=${encodeURIComponent(list.nextBefore)}` : ''}`;
+    // navigationAbort: leaving the screen must not turn into "could not read" on the way back.
+    const answer = await apiJson(path, { method: 'GET', navigationAbort: false }, { timeoutMs: 20000 });
+    if (!mine()) return;
+    if (!answer || typeof answer !== 'object' || !Array.isArray(answer.alerts)) {
+      // An answer without a list is not "no alerts".
+      throw Object.assign(new Error('The server answer could not be read.'), { status: 200, unreadable: true });
+    }
+    // An alert was acknowledged while this read was on its way: the answer may show it as it was before.
+    if (!older && list.changes !== changes) { again = true; return; }
+    const rows = answer.alerts.map(officeAlertsClean).filter(Boolean);
+    const open = officeAlertsWhole(answer.openCount);
+    if (older) {
+      const held = new Set(list.rows.map(row => row.id).filter(Boolean));
+      list.rows = list.rows.concat(rows.filter(row => !row.id || !held.has(row.id)));
+      list.older = true;
+      // This count came with an older page, not with the first one, so it never passes for the list's own:
+      // one that moved since the first page was read leaves that page out of date, and it is read again.
+      if (open !== null && list.openCount !== null && open !== list.openCount) list.stale = true;
+    } else {
+      list.rows = rows;
+      list.older = false;
+      list.loaded = true;
+      list.loadedAt = Date.now();
+      if (open !== null) list.openCount = open;
+    }
+    list.nextBefore = typeof answer.nextBefore === 'string' || typeof answer.nextBefore === 'number' ? String(answer.nextBefore) : '';
+    list.lastCheckAt = answer.lastCheckAt ?? null;
+    if (typeof answer.enabled === 'boolean') list.enabled = answer.enabled;
+    if (typeof answer.channelConfigured === 'boolean') list.channelConfigured = answer.channelConfigured;
+    if (!list.error) list.failedAt = 0;
+    const counted = typeof _officeAlerts === 'object' && _officeAlerts ? _officeAlerts.open : null;
+    // Only a first page is as new as the startup count: an older one leaves the stale mark as it is.
+    if (open !== null && open === counted) { if (!older) list.stale = false; }
+    // The menus show the startup count: bring it in step with what the list just counted.
+    else if (open !== null && counted !== null && typeof officeAlertsPulse === 'function') officeAlertsPulse();
+  } catch (error) {
+    if (!mine()) return;
+    // A failed older page leaves the warning of a first page that could not be read again as it is: that
+    // page is what needs reading (its Try again reads it), and its half-minute retry keeps counting.
+    if (!older || !list.error) {
+      list.error = error && error.unreadable
+        ? shellText('The server answer could not be read.', 'تعذّرت قراءة رد الخادم.')
+        : officeAlertsProblem(error, 'Could not read the alerts.', 'تعذّرت قراءة التنبيهات.');
+      list.errorOlder = older;
+      list.failedAt = Date.now();
+    }
+  } finally {
+    if (mine()) {
+      list.reading = '';
+      if (again) officeAlertsRead(false);
+      officeAlertsRedraw();
+    }
+  }
+}
+
+// A row changed on the server (an acknowledge, a check, new settings): what is on screen is read again.
+function officeAlertsReadAgain() {
+  const list = _officeAlertsList;
+  list.changes += 1;
+  list.stale = true;
+  if (!list.reading) officeAlertsRead(false);
+}
+
+function officeAlertsRefresh() {
+  if (_officeAlertsList.reading) return;
+  officeAlertsRead(false);
+  officeAlertsRedraw();
+}
+
+function officeAlertsRetry() {
+  const list = _officeAlertsList;
+  if (list.reading) return;
+  officeAlertsRead(list.errorOlder && !!list.nextBefore);
+  officeAlertsRedraw();
+}
+
+function officeAlertsOlder() {
+  const list = _officeAlertsList;
+  if (list.reading || !list.nextBefore) return;
+  officeAlertsRead(true);
+  officeAlertsRedraw();
+}
+
+// "Open" or "All". The other list is never shown under this one's name: the screen starts empty and reads.
+function officeAlertsSetFilter(mode) {
+  const filter = mode === 'all' ? 'all' : 'open';
+  officeAlertsKeepSession();
+  const before = _officeAlertsList;
+  if (before.filter === filter) return;
+  const list = officeAlertsNewList(filter);
+  // What the server said about itself does not depend on the filter.
+  Object.assign(list, { openCount: before.openCount, lastCheckAt: before.lastCheckAt, enabled: before.enabled, channelConfigured: before.channelConfigured });
+  // Nor does an acknowledge on its way: its row waits on either list, and its answer lands on the one shown.
+  list.acking = before.acking;
+  _officeAlertsList = list;
+  officeAlertsRead(false);
+  officeAlertsRedraw();
+}
+
+// ---- acknowledge ----
+
+async function officeAlertsAck(alertId) {
+  const list = _officeAlertsList;
+  const id = String(alertId || '');
+  const row = list.rows.find(item => item.id === id);
+  if (!row || !id || list.acking.has(id) || !isServerModeEnabled() || !state.currentUser) return;
+  const userId = String(state.currentUser.id || '');
+  // The acknowledge belongs to this sign-in, not to one filter: Open/All keeps `acking`, while a sign-out
+  // or another account replaces it. Its answer lands on the list shown when it arrives.
+  const acking = list.acking;
+  const mine = () => _officeAlertsList.acking === acking && !!state.currentUser && String(state.currentUser.id || '') === userId;
+  acking.add(id);
+  officeAlertsRedraw();
+  try {
+    const body = Number.isSafeInteger(row.version) ? { expectedVersion: row.version } : {};
+    const answer = await apiJson(`/api/office-alerts/${encodeURIComponent(id)}/ack`, { method: 'POST', body }, { timeoutMs: 20000 });
+    if (!mine()) return;
+    const shown = _officeAlertsList;
+    shown.changes += 1;
+    const fresh = officeAlertsClean(answer && answer.alert);
+    if (!fresh || fresh.id !== id) {
+      // The server took it but did not hand the alert back: read the list rather than guess the row.
+      shown.stale = true;
+      if (!shown.reading) officeAlertsRead(false);
+    } else {
+      const at = shown.rows.findIndex(item => item.id === id);
+      const wasOpen = at >= 0 && officeAlertsIsOpen(shown.rows[at]);
+      if (at >= 0) {
+        if (shown.filter === 'open' && !officeAlertsIsOpen(fresh)) shown.rows.splice(at, 1);
+        else shown.rows[at] = fresh;
+      }
+      // Every row of the Open list is in the server's count. All also lists the kinds that are switched
+      // off, which the count leaves out, so there the count follows the pulse below.
+      if (shown.filter === 'open' && wasOpen && !officeAlertsIsOpen(fresh) && shown.openCount !== null) shown.openCount = Math.max(0, shown.openCount - 1);
+      // The last row of this page left while older or uncounted ones remain: ask, never say "none".
+      if (!shown.rows.length && (shown.nextBefore || shown.openCount)) officeAlertsReadAgain();
+    }
+    showNotification(shellText('Alert acknowledged', 'تم تأكيد الاطلاع على التنبيه'), shellText('It is no longer counted as open.', 'لم يعد محسوباً ضمن المفتوحة.'), 'success');
+    // The count in the menus and on the Home follows.
+    if (typeof officeAlertsPulse === 'function') officeAlertsPulse();
+  } catch (error) {
+    if (!mine()) return;
+    if (error && error.status === 409) {
+      showNotification(shellText('This alert changed', 'تغيّر هذا التنبيه'), shellText('It was changed in the meantime, so nothing was done. The list was read again.', 'تغيّر في هذه الأثناء، فلم يُنفَّذ شيء. تمت قراءة القائمة من جديد.'), 'warning');
+      officeAlertsReadAgain();
+    } else if (error && error.status === 404) {
+      showNotification(shellText('Alert not found', 'التنبيه غير موجود'), shellText('It is no longer in the list. The list was read again.', 'لم يعد ضمن القائمة. تمت قراءة القائمة من جديد.'), 'warning');
+      officeAlertsReadAgain();
+    } else if (!error || !error.status) {
+      // No answer: the acknowledge may have arrived. The list says which.
+      showNotification(shellText('Not confirmed', 'لم يتأكد'), shellText('The server did not answer, so it is not known whether the alert was acknowledged. The list was read again.', 'لم يرد الخادم، فلا يُعرف هل تم تأكيد الاطلاع على التنبيه. تمت قراءة القائمة من جديد.'), 'error');
+      officeAlertsReadAgain();
+    } else {
+      showNotification(shellText('Could not acknowledge the alert', 'تعذّر تأكيد الاطلاع على التنبيه'), officeAlertsProblem(error, 'Please try again.', 'حاول مرة أخرى.'), 'error');
+    }
+  } finally {
+    if (mine()) {
+      acking.delete(id);
+      officeAlertsRedraw();
+    }
+  }
+}
+
+// ---- opening the record behind an alert ----
+
+// Deliveries, on the job itself when this device holds the receipt (found by its number), else on the
+// jobs that are out with a driver, where a stuck one is.
+function officeAlertsOpenDelivery(receiptId) {
+  const id = String(receiptId || '');
+  const receipt = id ? getReceiptsVisibleToCurrentUser().find(row => row && !row._deleted && String(row.id) === id) : null;
+  const number = receipt ? shellReceiptNumber(receipt) : '';
+  state.deliveryFilter = number ? { status: 'all', search: Security.sanitizeInput(number, { maxLength: 160 }) } : { status: 'In Progress' };
+  navigateTo('deliveries');
+}
+
+// The Ads screen showing this ad: its own search, by the ad's id, with every other filter cleared.
+function officeAlertsOpenAd(adId) {
+  const id = String(adId || '');
+  if (!id || !getAdsVisibleToCurrentUser().some(ad => ad && !ad._deleted && String(ad.id) === id)) {
+    showNotification(shellText('Cannot open the ad', 'تعذر فتح الإعلان'), shellText('This ad is not on this device, or this account may not see it.', 'هذا الإعلان غير موجود على هذا الجهاز، أو لا يحق لهذا الحساب رؤيته.'), 'error');
+    return;
+  }
+  state.adSearch = id;
+  state.adReceiptFilter = '';
+  state.adFilters = { status: 'all', payment: 'all', page: 'all' };
+  navigateTo('ads');
+}
+
+// ---- one alert in words ----
+
+// The records this account may see, by id, built once for a draw.
+function officeAlertsLookups() {
+  const byId = rows => new Map((Array.isArray(rows) ? rows : []).filter(row => row && !row._deleted).map(row => [String(row.id), row]));
+  return {
+    receipts: byId(getReceiptsVisibleToCurrentUser()),
+    ads: byId(getAdsVisibleToCurrentUser()),
+    customers: byId(getCustomersVisibleToCurrentUser()),
+    users: byId(getVisibleRecords(state.users || [])),
+    pages: byId(getVisibleRecords(state.pages || [])),
+    canDeliveries: shellCanOpen('deliveries'),
+    canAds: shellCanOpen('ads'),
+    canReceipts: shellCanOpen('receipts'),
+    // The Statement screen's own gate (src/12g-statement.js).
+    canStatement: shellCanOpen('customers') && shellCanOpen('receipts') && (isCurrentUserAdmin() || can('customers', 'viewBalance'))
+  };
+}
+
+function officeAlertsQuoted(name) {
+  return state.language === 'ar' ? `«${name}»` : `"${name}"`;
+}
+
+function officeAlertsPersonName(user) {
+  return user ? String(user.name || user.username || '').trim() : '';
+}
+
+// The number an alert may show for its receipt: the receipt's own when this account may see it, else
+// the number the server sent with it (a short reference, never a name or a phone), else ''.
+function officeAlertsReceiptNumber(receipt, details) {
+  const own = receipt ? shellReceiptNumber(receipt) : '';
+  if (own) return own;
+  const sent = typeof details.receiptNo === 'string' ? details.receiptNo.trim() : '';
+  return /^[A-Za-z0-9][A-Za-z0-9._\/#-]{0,23}$/.test(sent) && !/^\+?\d{9,}$/.test(sent) ? sent : '';
+}
+
+// "Receipt #S120", or "A receipt" when no number is known.
+function officeAlertsReceiptSubject(number) {
+  if (!number) return shellText('A receipt', 'وصل');
+  const code = codePiece(`#${number}`);
+  return shellText(`Receipt ${code}`, `الوصل ${code}`);
+}
+
+// "The ad "Ramadan offer"", "The ad on page "Shop"" when this account may see the ad, else "An ad".
+function officeAlertsAdSubject(ad, look) {
+  if (!ad) return shellText('An ad', 'إعلان');
+  const name = ['title', 'metaAdName'].map(key => (typeof ad[key] === 'string' ? ad[key].trim() : '')).find(Boolean);
+  if (name) return shellText(`The ad ${officeAlertsQuoted(name.slice(0, 120))}`, `الإعلان ${officeAlertsQuoted(name.slice(0, 120))}`);
+  const page = String(look.pages.get(String(ad.pageId || ''))?.name || ad.metaPageName || '').trim();
+  if (page) return shellText(`The ad on page ${officeAlertsQuoted(page.slice(0, 120))}`, `إعلان صفحة ${officeAlertsQuoted(page.slice(0, 120))}`);
+  return shellText('An ad', 'إعلان');
+}
+
+// What an alert is, in plain words: { icon, title, meta: [lines], target: { handler, id, label } | null }.
+// `details` carries ids and numbers only. A kind this version does not know still gets a line.
+function officeAlertsDescribe(alert, look) {
+  const d = alert.details;
+  const open = officeAlertsIsOpen(alert);
+  const meta = [];
+  const idOf = (value, fallbackType) => {
+    if (typeof value === 'string' || typeof value === 'number') return String(value).trim().slice(0, 120);
+    return fallbackType && alert.relatedType === fallbackType ? alert.relatedId : '';
+  };
+  const customerLine = customerId => {
+    const customer = customerId ? look.customers.get(customerId) : null;
+    const name = customer ? String(customer.name || '').trim() : '';
+    if (name) meta.push(shellText(`Customer: ${name}`, `العميل: ${name}`));
+    return customer;
+  };
+  const reference = (id, known) => { if (id && !known) meta.push(shellText(`Reference: ${codePiece(id)}`, `المرجع: ${codePiece(id)}`)); };
+  const adTarget = (ad, adId) => (ad && look.canAds ? { handler: 'officeAlertsOpenAd(this.dataset.recordId)', id: adId, label: shellText('Open the ad', 'فتح الإعلان') } : null);
+  const receiptTarget = (receipt, receiptId) => (receipt && look.canReceipts ? { handler: 'openReceiptRecord(this.dataset.recordId)', id: receiptId, label: shellText('Open the receipt', 'فتح الوصل') } : null);
+
+  if (alert.kind === 'delivery_stuck') {
+    const receiptId = idOf(d.receiptId, 'receipts');
+    const receipt = receiptId ? look.receipts.get(receiptId) : null;
+    const number = officeAlertsReceiptNumber(receipt, d);
+    const subject = officeAlertsReceiptSubject(number);
+    const hours = officeAlertsWhole(d.hours);
+    const title = hours === null
+      ? shellText(`${subject} has been out for delivery for too long.`, `${subject} قيد التوصيل منذ مدة طويلة.`)
+      : shellText(`${subject} has been out for delivery for ${officeAlertsHoursText(hours)}.`, `${subject} قيد التوصيل منذ ${officeAlertsHoursText(hours)}.`);
+    const driver = officeAlertsPersonName(look.users.get(idOf(d.driverId)));
+    if (driver) meta.push(shellText(`Driver: ${driver}`, `السائق: ${driver}`));
+    if (receipt) customerLine(String(receipt.customerId || ''));
+    reference(receiptId, number);
+    return { icon: 'truck', title, meta, target: look.canDeliveries ? { handler: 'officeAlertsOpenDelivery(this.dataset.recordId)', id: receiptId, label: shellText('Open deliveries', 'فتح التوصيل') } : null };
+  }
+
+  if (alert.kind === 'ad_ending' || alert.kind === 'ad_budget_low' || alert.kind === 'ad_refund_large') {
+    const adId = idOf(d.adId, 'ads');
+    const ad = adId ? look.ads.get(adId) : null;
+    const subject = officeAlertsAdSubject(ad, look);
+    let title = '';
+    let icon = 'calendar-clock';
+    if (alert.kind === 'ad_ending') {
+      const day = typeof d.endDate === 'string' && d.endDate ? (fmtDay(d.endDate) || '') : '';
+      // The days left are counted from today, not taken from the check that raised the alert: the next
+      // check can be hours away (or the checks switched off), so the daysLeft it stored can be a day old.
+      // Only without a readable end date is the server's figure used.
+      const fromToday = typeof d.endDate === 'string' && d.endDate ? officeAlertsDaysFromToday(d.endDate) : null;
+      const left = fromToday !== null ? fromToday : officeAlertsWhole(d.daysLeft);
+      // An alert no longer open, or one whose end day has passed, keeps only its date.
+      if (open && left === 0) title = shellText(`${subject} ends today.`, `${subject} ينتهي اليوم.`);
+      else if (open && left === 1) title = shellText(`${subject} ends tomorrow.`, `${subject} ينتهي غداً.`);
+      else if (open && left !== null && left > 1) title = shellText(`${subject} ends in ${officeAlertsDaysText(left)}.`, `${subject} ينتهي بعد ${officeAlertsDaysText(left)}.`);
+      else if (open && left === null) title = shellText(`${subject} is about to end.`, `${subject} يوشك على الانتهاء.`);
+      else title = shellText(`${subject} was about to end.`, `${subject} كان يوشك على الانتهاء.`);
+      if (day) meta.push(shellText(`End date: ${day}`, `تاريخ الانتهاء: ${day}`));
+    } else if (alert.kind === 'ad_budget_low') {
+      icon = 'gauge';
+      title = shellText(`${subject} is nearly out of budget.`, `${subject} يوشك رصيده على النفاد.`);
+      const percent = officeAlertsWhole(d.remainingPercent);
+      if (percent !== null && percent <= 100) meta.push(shellText(`Budget left: ${percent}%`, `المتبقي من الميزانية: ${percent}%`));
+    } else {
+      icon = 'undo-2';
+      const amount = typeof d.refundAmountUSD === 'number' && Number.isFinite(d.refundAmountUSD) && d.refundAmountUSD > 0 ? shellUsd(d.refundAmountUSD) : '';
+      const type = String(d.refundType || '').trim().toLowerCase();
+      if (!amount) title = shellText(`${subject} has a large refund.`, `${subject} عليه استرداد كبير.`);
+      else if (type === 'full') title = shellText(`${subject} has a full refund of ${amount}.`, `${subject} عليه استرداد كامل بقيمة ${amount}.`);
+      else if (type === 'partial') title = shellText(`${subject} has a partial refund of ${amount}.`, `${subject} عليه استرداد جزئي بقيمة ${amount}.`);
+      else title = shellText(`${subject} has a refund of ${amount}.`, `${subject} عليه استرداد بقيمة ${amount}.`);
+    }
+    if (ad) customerLine(String(ad.customerId || ''));
+    reference(adId, ad);
+    return { icon, title, meta, target: adTarget(ad, adId) };
+  }
+
+  if (alert.kind === 'receipt_overdue') {
+    const customerId = idOf(d.customerId, 'customers');
+    const receiptId = idOf(d.receiptId, 'receipts');
+    const receipt = receiptId ? look.receipts.get(receiptId) : null;
+    const number = officeAlertsReceiptNumber(receipt, d);
+    const subject = officeAlertsReceiptSubject(number);
+    const days = officeAlertsWhole(d.days);
+    const title = days === null
+      ? shellText(`${subject} has been unpaid for a long time.`, `${subject} غير مدفوع منذ مدة طويلة.`)
+      : shellText(`${subject} has been unpaid for ${officeAlertsDaysText(days)}.`, `${subject} غير مدفوع منذ ${officeAlertsDaysText(days)}.`);
+    const customer = customerLine(customerId);
+    if (customerId && !customer) meta.push(shellText(`Customer reference: ${codePiece(customerId)}`, `مرجع العميل: ${codePiece(customerId)}`));
+    if (receiptId && !number) meta.push(shellText(`Receipt reference: ${codePiece(receiptId)}`, `مرجع الوصل: ${codePiece(receiptId)}`));
+    const unpaid = officeAlertsWhole(d.unpaidCount);
+    if (unpaid !== null && unpaid > 1) meta.push(shellText(`Unpaid receipts of this customer: ${unpaid}`, `وصولات هذا العميل غير المدفوعة: ${unpaid}`));
+    const target = customer && look.canStatement
+      ? { handler: 'openCustomerStatement(this.dataset.recordId)', id: customerId, label: shellText('Open the statement', 'فتح كشف الحساب') }
+      : receiptTarget(receipt, receiptId);
+    return { icon: 'hand-coins', title, meta, target };
+  }
+
+  if (alert.kind === 'receipt_unsettled') {
+    const receiptId = idOf(d.receiptId, 'receipts');
+    const receipt = receiptId ? look.receipts.get(receiptId) : null;
+    const number = officeAlertsReceiptNumber(receipt, d);
+    const subject = officeAlertsReceiptSubject(number);
+    const title = shellText(`${subject} was changed from Paid back to Not Paid.`, `${subject} أُعيد من مدفوع إلى غير مدفوع.`);
+    const by = officeAlertsPersonName(look.users.get(idOf(d.byUserId)));
+    if (by) meta.push(shellText(`Changed by: ${by}`, `غيّره: ${by}`));
+    if (receipt) customerLine(String(receipt.customerId || ''));
+    reference(receiptId, number);
+    return { icon: 'rotate-ccw', title, meta, target: receiptTarget(receipt, receiptId) };
+  }
+
+  // A kind from a newer server.
+  meta.push(shellText('This version of the app does not know this kind of alert yet.', 'هذه النسخة من التطبيق لا تعرف هذا النوع من التنبيهات بعد.'));
+  if (alert.kind) meta.push(shellText(`Kind: ${codePiece(alert.kind)}`, `النوع: ${codePiece(alert.kind)}`));
+  reference(alert.relatedId, false);
+  return { icon: 'bell', title: shellText('Alert', 'تنبيه'), meta, target: null };
+}
+
+// ---- drawing ----
+
+function officeAlertsRow(alert, look) {
+  const list = _officeAlertsList;
+  const view = officeAlertsDescribe(alert, look);
+  const open = officeAlertsIsOpen(alert);
+  const lines = view.meta.slice();
+  const first = officeAlertsWhen(alert.firstAt) || officeAlertsWhen(alert.lastAt);
+  if (first) lines.push(shellText(`First seen: ${first}`, `أول رصد: ${first}`));
+  const resolved = officeAlertsWhen(alert.resolvedAt);
+  if (resolved) lines.push(shellText(`Resolved: ${resolved}`, `تم الحل: ${resolved}`));
+  const acknowledged = officeAlertsWhen(alert.acknowledgedAt);
+  const by = alert.acknowledgedAt ? officeAlertsPersonName(look.users.get(alert.acknowledgedBy)) : '';
+  if (acknowledged && by) lines.push(shellText(`Acknowledged: ${acknowledged}, by ${by}`, `تم الاطلاع: ${acknowledged}، بواسطة ${by}`));
+  else if (acknowledged) lines.push(shellText(`Acknowledged: ${acknowledged}`, `تم الاطلاع: ${acknowledged}`));
+  const pills = [];
+  if (open) pills.push(shellPill(shellText('Open', 'مفتوح'), 'amber'));
+  if (alert.resolvedAt) pills.push(shellPill(shellText('Resolved', 'تم الحل'), 'emerald'));
+  if (alert.acknowledgedAt) pills.push(shellPill(shellText('Acknowledged', 'تم الاطلاع'), 'blue'));
+  const busy = list.acking.has(alert.id);
+  // The ids stay data: a handler reads them from the button, never from its own text.
+  const openButton = view.target && view.target.id
+    ? `<button type="button" class="management-button" data-alert-open data-record-id="${shellEsc(view.target.id)}" onclick="${view.target.handler}" aria-label="${shellEsc(view.target.label)}">${shellText('Open', 'فتح')}</button>` : '';
+  const ackButton = open && Security.isValidRecordId(alert.id)
+    ? `<button type="button" class="management-button is-primary" data-alert-ack data-record-id="${shellEsc(alert.id)}" onclick="officeAlertsAck(this.dataset.recordId)"${busy ? ' disabled aria-busy="true"' : ''}>${busy ? shellText('Acknowledging…', 'جارٍ التأكيد…') : shellText('Acknowledge', 'تأكيد الاطلاع')}</button>` : '';
+  const tone = open ? 'is-warning' : alert.resolvedAt ? 'is-ok' : 'is-info';
+  return `
+          <li data-alert-id="${shellEsc(alert.id)}" data-alert-kind="${shellEsc(alert.kind)}" data-alert-state="${open ? 'open' : alert.resolvedAt ? 'resolved' : 'acknowledged'}">
+            <span class="management-attention-count ${tone}"><i data-lucide="${view.icon}" class="h-4 w-4" aria-hidden="true"></i></span>
+            <div class="min-w-0">
+              <div class="management-attention-text"><strong>${shellEsc(view.title)}</strong>${lines.map(line => `<span>${shellEsc(line)}</span>`).join('')}</div>
+              <div class="mt-2 flex flex-wrap items-center gap-2">${pills.join('')}</div>
+            </div>
+            <div class="flex flex-col gap-2">${openButton}${ackButton}</div>
+          </li>`;
+}
+
+function officeAlertsListCard(admin) {
+  const list = _officeAlertsList;
+  const all = list.filter === 'all';
+  const tab = (id, label) => `<button type="button" onclick="officeAlertsSetFilter('${id}')" class="management-tab${list.filter === id ? ' is-active' : ''}" aria-pressed="${list.filter === id ? 'true' : 'false'}">${label}</button>`;
+  const openLabel = list.openCount === null ? shellText('Open', 'المفتوحة') : `${shellText('Open', 'المفتوحة')} <bdi data-office-alerts-count>(${list.openCount})</bdi>`;
+  const facts = [];
+  const checked = officeAlertsWhen(list.lastCheckAt);
+  if (list.enabled === false) facts.push(shellText('The checks are switched off, so no new alert is raised.', 'الفحص متوقف، فلا يُرفع أي تنبيه جديد.') + (admin ? ` ${shellText('Switch them on in the settings below.', 'فعّله من الإعدادات أدناه.')}` : ''));
+  if (checked) facts.push(shellText(`Last check: ${checked}`, `آخر فحص: ${checked}`));
+  // The server sends no check time to an account that may see no kind of alert: that is not "no check yet".
+  else if (list.loaded && !officeAlertsSeesAKind()) facts.push(shellText('This account may not see any kind of alert.', 'لا يحق لهذا الحساب رؤية أي نوع من التنبيهات.'));
+  else if (list.loaded && list.enabled !== false) facts.push(shellText('No check has run yet.', 'لم يُجرَ أي فحص بعد.'));
+  if (list.loaded) facts.push(shellText(`List read: ${officeAlertsWhen(list.loadedAt)}`, `قراءة القائمة: ${officeAlertsWhen(list.loadedAt)}`));
+
+  let problem = '';
+  if (list.error && !list.reading) {
+    const headline = list.errorOlder
+      ? shellText('Could not read the older alerts.', 'تعذّرت قراءة التنبيهات الأقدم.')
+      : list.loaded
+        ? shellText('Could not read the alerts again. This list may be out of date.', 'تعذّرت قراءة التنبيهات من جديد. قد تكون هذه القائمة غير محدّثة.')
+        : shellText('Could not read the alerts.', 'تعذّرت قراءة التنبيهات.');
+    problem = `<div class="management-alert" role="alert" data-office-alerts-problem="${list.errorOlder ? 'older' : list.loaded ? 'again' : 'first'}"><strong>${headline}</strong><p>${shellEsc(list.error)}</p><button type="button" onclick="officeAlertsRetry()" class="management-button mt-2">${shellText('Try again', 'حاول مرة أخرى')}</button></div>`;
+  }
+
+  const olderButton = list.nextBefore ? `<button type="button" onclick="officeAlertsOlder()" class="management-button management-full-button mt-4" data-office-alerts-older${list.reading ? ' disabled' : ''}>${list.reading === 'older' ? shellText('Reading…', 'جارٍ القراءة…') : shellText('Show older', 'عرض الأقدم')}</button>` : '';
+  let body = '';
+  if (list.rows.length) {
+    const look = officeAlertsLookups();
+    body = `
+        ${list.reading === 'first' ? `<p class="management-note" role="status" data-office-alerts-state="reading-again">${shellText('Reading the alerts again…', 'جارٍ قراءة التنبيهات من جديد…')}</p>` : ''}
+        <ul class="management-attention-list" data-office-alerts-list="${list.filter}">${list.rows.map(alert => officeAlertsRow(alert, look)).join('')}</ul>
+        ${olderButton}`;
+  } else if (list.reading || (!list.loaded && !list.error)) {
+    body = `<p class="management-note" role="status" data-office-alerts-state="reading">${shellText('Reading the alerts…', 'جارٍ قراءة التنبيهات…')}</p>`;
+  } else if (list.nextBefore) {
+    // An empty page with older ones behind it is not "none".
+    body = olderButton;
+  } else if (!list.error) {
+    // Said only for a list the server just gave: after a failed read "nothing" is not known.
+    body = all
+      ? `<div class="management-empty" data-office-alerts-state="empty"><i data-lucide="bell-off" class="h-9 w-9"></i><h3>${shellText('No alerts yet', 'لا تنبيهات بعد')}</h3><p>${shellText('Nothing has been raised so far.', 'لم يُرفع أي تنبيه حتى الآن.')}</p></div>`
+      : `<div class="management-empty" data-office-alerts-state="empty"><i data-lucide="circle-check" class="h-9 w-9"></i><h3>${shellText('No open alerts', 'لا تنبيهات مفتوحة')}</h3><p>${shellText('Nothing needs a person right now.', 'لا شيء يحتاج إلى متابعة الآن.')}</p></div>`;
+  }
+
+  return `
+      <section class="management-card" aria-labelledby="office-alerts-list-title" data-office-alerts-card="list">
+        <div class="management-section-heading"><span class="management-section-icon"><i data-lucide="bell" class="h-5 w-5"></i></span><div><h2 id="office-alerts-list-title">${all ? shellText('All alerts', 'كل التنبيهات') : shellText('Open alerts', 'التنبيهات المفتوحة')}</h2><p>${shellText('What the server found that needs a person.', 'ما وجده الخادم ويحتاج إلى متابعة.')}</p></div></div>
+        <div class="management-tabs" role="group" aria-label="${shellText('Which alerts to show', 'أي التنبيهات تُعرض')}">${tab('open', openLabel)}${tab('all', shellText('All', 'الكل'))}</div>
+        ${facts.length ? `<p class="management-note" data-office-alerts-facts>${facts.map(shellEsc).join(' · ')}</p>` : ''}
+        ${problem}
+        ${body}
+      </section>`;
+}
+
+// ---- the Admin's settings ----
+
+function officeAlertsFieldLabel(field) {
+  if (field === 'deliveryStuckHours') return shellText('A delivery is stuck after (hours)', 'التوصيل متأخر بعد (ساعات)');
+  if (field === 'adEndingDays') return shellText('Warn before an ad ends (days ahead)', 'التنبيه قبل انتهاء الإعلان (بالأيام)');
+  if (field === 'receiptOverdueDays') return shellText('An unpaid receipt is old after (days)', 'الوصل غير المدفوع قديم بعد (أيام)');
+  if (field === 'refundLargeUSD') return shellText('An ad refund is large from ($)', 'استرداد الإعلان كبير ابتداءً من ($)');
+  if (field === 'adBudgetLowPercent') return shellText('An ad budget is low under (%)', 'ميزانية الإعلان منخفضة تحت (%)');
+  return shellText('Check every (minutes)', 'الفحص كل (دقائق)');
+}
+
+function officeAlertsKindLabel(kind) {
+  if (kind === 'delivery_stuck') return shellText('Deliveries out for too long', 'توصيلات طال بقاؤها مع السائق');
+  if (kind === 'ad_ending') return shellText('Ads about to end', 'إعلانات توشك على الانتهاء');
+  if (kind === 'ad_budget_low') return shellText('Ads nearly out of budget', 'إعلانات يوشك رصيدها على النفاد');
+  if (kind === 'receipt_overdue') return shellText('Old unpaid receipts', 'وصولات قديمة غير مدفوعة');
+  if (kind === 'ad_refund_large') return shellText('Large ad refunds (Admins only)', 'استردادات إعلانية كبيرة (للمدير فقط)');
+  if (kind === 'receipt_unsettled') return shellText('Receipts changed back to Not Paid (Admins only)', 'وصولات أُعيدت إلى غير مدفوع (للمدير فقط)');
+  return shellText(`Other alerts: ${kind}`, `تنبيهات أخرى: ${kind}`);
+}
+
+// A typed limit as a whole number inside its range, or null.
+function officeAlertsFieldValue(text, lowest, highest) {
+  const raw = String(text ?? '').trim();
+  if (!/^\d{1,7}$/.test(raw)) return null;
+  const value = Number(raw);
+  return value >= lowest && value <= highest ? value : null;
+}
+
+// What Save would send: the server's settings with the Admin's changes on top. A setting the server
+// sent that this screen does not show goes back untouched.
+function officeAlertsDraft() {
+  const s = _officeAlertsSettings;
+  const server = s.server && typeof s.server === 'object' ? s.server : {};
+  const serverKinds = server.kinds && typeof server.kinds === 'object' && !Array.isArray(server.kinds) ? server.kinds : {};
+  const settings = { ...server, kinds: { ...serverKinds } };
+  const problems = {};
+  let changed = false;
+  for (const flag of ['enabled', 'sendToChannel']) {
+    if (typeof s.flags[flag] === 'boolean' && typeof server[flag] === 'boolean' && s.flags[flag] !== server[flag]) { settings[flag] = s.flags[flag]; changed = true; }
+  }
+  for (const kind of Object.keys(serverKinds)) {
+    if (typeof s.kinds[kind] === 'boolean' && typeof serverKinds[kind] === 'boolean' && s.kinds[kind] !== serverKinds[kind]) { settings.kinds[kind] = s.kinds[kind]; changed = true; }
+  }
+  for (const [field, lowest, highest] of _officeAlertsFields) {
+    if (!Object.prototype.hasOwnProperty.call(s.typed, field) || typeof server[field] !== 'number') continue;
+    const value = officeAlertsFieldValue(s.typed[field], lowest, highest);
+    if (value === null) { problems[field] = true; continue; }
+    if (value !== server[field]) { settings[field] = value; changed = true; }
+  }
+  return { settings, problems, changed };
+}
+
+// After a change in the card: the Save button and the "unsaved" word follow without a redraw (a redraw
+// while typing would move the cursor).
+function officeAlertsSettingsTouched() {
+  const s = _officeAlertsSettings;
+  const draft = officeAlertsDraft();
+  const pending = draft.changed || Object.keys(draft.problems).length > 0;
+  const save = document.getElementById('office-alerts-save');
+  // The drawn button's own rule: while the settings are read again a Save would do nothing.
+  if (save) save.disabled = !pending || s.saving || s.reading;
+  const hint = document.getElementById('office-alerts-unsaved');
+  if (hint) hint.classList.toggle('hidden', !pending);
+}
+
+function officeAlertsSetField(field, value) {
+  const s = _officeAlertsSettings;
+  if (!s.loaded || !_officeAlertsFields.some(([name]) => name === field)) return;
+  s.typed[field] = String(value ?? '').slice(0, 12);
+  if (s.problems[field]) {
+    delete s.problems[field];
+    const line = document.getElementById(`office-alerts-set-${field}-problem`);
+    if (line) line.hidden = true;
+  }
+  officeAlertsSettingsTouched();
+}
+
+function officeAlertsSetFlag(flag, checked) {
+  const s = _officeAlertsSettings;
+  if (!s.loaded || !['enabled', 'sendToChannel'].includes(flag)) return;
+  s.flags[flag] = checked === true;
+  officeAlertsSettingsTouched();
+  // The line under the channel switch depends on the switch.
+  if (flag === 'sendToChannel') officeAlertsRedraw();
+}
+
+function officeAlertsSetKind(kind, checked) {
+  const s = _officeAlertsSettings;
+  const kinds = s.server && s.server.kinds;
+  if (!s.loaded || !kinds || typeof kinds !== 'object' || !Object.prototype.hasOwnProperty.call(kinds, String(kind))) return;
+  s.kinds[String(kind)] = checked === true;
+  officeAlertsSettingsTouched();
+}
+
+// The server's settings answer into the card. False when it cannot be read (the card then says so).
+function officeAlertsTakeSettings(s, answer) {
+  const settings = answer && answer.settings;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings) || !Number.isSafeInteger(answer.version)) return false;
+  s.server = settings;
+  s.version = answer.version;
+  if (typeof answer.channelConfigured === 'boolean') s.channelConfigured = answer.channelConfigured;
+  s.loaded = true;
+  s.error = '';
+  s.failedAt = 0;
+  return true;
+}
+
+// Only an Admin's screen asks for the settings. What the Admin typed and has not saved stays on top of
+// what the server answers.
+async function officeAlertsReadSettings(force = false) {
+  const s = _officeAlertsSettings;
+  if (s.reading || s.saving || !isCurrentUserAdmin() || !isServerModeEnabled() || !state.currentUser) return;
+  if (!force && (s.loaded || (s.failedAt && Date.now() - s.failedAt < 30000))) return;
+  const userId = String(state.currentUser.id || '');
+  const mine = () => _officeAlertsSettings === s && !!state.currentUser && String(state.currentUser.id || '') === userId;
+  s.reading = true;
+  s.error = '';
+  try {
+    const answer = await apiJson('/api/office-alerts/settings', { method: 'GET', navigationAbort: false }, { timeoutMs: 20000 });
+    if (!mine()) return;
+    if (!officeAlertsTakeSettings(s, answer)) {
+      s.error = shellText('The server answer could not be read.', 'تعذّرت قراءة رد الخادم.');
+      s.failedAt = Date.now();
+    }
+  } catch (error) {
+    if (!mine()) return;
+    s.error = officeAlertsProblem(error, 'Could not read the alert settings.', 'تعذّرت قراءة إعدادات التنبيهات.');
+    s.failedAt = Date.now();
+  } finally {
+    if (mine()) {
+      s.reading = false;
+      officeAlertsRedraw();
+    }
+  }
+}
+
+function officeAlertsRetrySettings() {
+  officeAlertsReadSettings(true);
+  officeAlertsRedraw();
+}
+
+async function officeAlertsSaveSettings() {
+  const s = _officeAlertsSettings;
+  if (!isCurrentUserAdmin() || !isServerModeEnabled() || !state.currentUser || !s.loaded || s.saving || s.reading) return;
+  const draft = officeAlertsDraft();
+  if (Object.keys(draft.problems).length) {
+    s.problems = draft.problems;
+    showNotification(shellText('Check the numbers', 'راجع الأرقام'), shellText('A limit is outside its range. Nothing was saved.', 'أحد الحدود خارج المدى المسموح. لم يُحفظ شيء.'), 'warning');
+    officeAlertsRedraw();
+    return;
+  }
+  if (!draft.changed) return;
+  const userId = String(state.currentUser.id || '');
+  const mine = () => _officeAlertsSettings === s && !!state.currentUser && String(state.currentUser.id || '') === userId;
+  const sent = JSON.stringify([s.typed, s.flags, s.kinds]);
+  s.problems = {};
+  s.saving = true;
+  officeAlertsRedraw();
+  let readAgain = false;
+  try {
+    const answer = await apiJson('/api/office-alerts/settings', { method: 'PUT', body: { settings: draft.settings, expectedVersion: s.version } }, { timeoutMs: 20000 });
+    if (!mine()) return;
+    // Changed while the save was on its way: that stays on the card, unsaved, for the next Save.
+    if (JSON.stringify([s.typed, s.flags, s.kinds]) === sent) { s.typed = {}; s.flags = {}; s.kinds = {}; }
+    // An answer without the saved settings and their new version: ask for them.
+    if (!officeAlertsTakeSettings(s, answer)) readAgain = true;
+    showNotification(shellText('Alert settings saved', 'تم حفظ إعدادات التنبيهات'), shellText('The next check uses them.', 'سيعمل بها الفحص القادم.'), 'success');
+    // The list says whether the checks are on.
+    officeAlertsReadAgain();
+  } catch (error) {
+    if (!mine()) return;
+    if (error && error.status === 409) {
+      readAgain = true;
+      showNotification(shellText('Settings changed elsewhere', 'تغيّرت الإعدادات من مكان آخر'), shellText('Someone saved these settings in the meantime, so yours were not saved. The latest ones are shown with your changes on top: check them and save again.', 'حفظ شخص آخر هذه الإعدادات في هذه الأثناء، فلم تُحفظ تغييراتك. تُعرض أحدث الإعدادات وفوقها تغييراتك: راجعها ثم احفظ من جديد.'), 'warning');
+    } else if (!error || !error.status) {
+      readAgain = true;
+      showNotification(shellText('Save not confirmed', 'لم يتأكد الحفظ'), shellText('The server did not answer, so it is not known whether the settings were saved. They are being read again: check them.', 'لم يرد الخادم، فلا يُعرف هل حُفظت الإعدادات. تُقرأ الآن من جديد: راجعها.'), 'error');
+    } else {
+      showNotification(shellText('Could not save the alert settings', 'تعذّر حفظ إعدادات التنبيهات'), officeAlertsProblem(error, 'Nothing was saved. Please try again.', 'لم يُحفظ شيء. حاول مرة أخرى.'), 'error');
+    }
+  } finally {
+    if (mine()) {
+      s.saving = false;
+      if (readAgain) officeAlertsReadSettings(true);
+      officeAlertsRedraw();
+    }
+  }
+}
+
+// "Check now": the server runs a pass at once (it allows one a minute).
+async function officeAlertsCheckNow() {
+  const s = _officeAlertsSettings;
+  if (!isCurrentUserAdmin() || !isServerModeEnabled() || !state.currentUser || s.checking) return;
+  const userId = String(state.currentUser.id || '');
+  const mine = () => _officeAlertsSettings === s && !!state.currentUser && String(state.currentUser.id || '') === userId;
+  s.checking = true;
+  s.check = null;
+  s.checkProblem = '';
+  officeAlertsRedraw();
+  try {
+    const answer = await apiJson('/api/office-alerts/check', { method: 'POST', body: {} }, { timeoutMs: 60000 });
+    if (!mine()) return;
+    s.check = { raised: officeAlertsWhole(answer && answer.raised), resolved: officeAlertsWhole(answer && answer.resolved), openCount: officeAlertsWhole(answer && answer.openCount), busy: !!answer && answer.busy === true };
+    officeAlertsReadAgain();
+    if (typeof officeAlertsPulse === 'function') officeAlertsPulse();
+  } catch (error) {
+    if (!mine()) return;
+    if (error && error.status === 429) s.checkProblem = `${shellText('A check ran less than a minute ago.', 'أُجري فحص قبل أقل من دقيقة.')} ${officeAlertsWaitText(error.retryAfter)}`;
+    else if (!error || !error.status) {
+      // No answer: the pass may have run. The list says what is open now.
+      s.checkProblem = shellText('The server did not answer, so it is not known whether the check ran. The list was read again.', 'لم يرد الخادم، فلا يُعرف هل أُجري الفحص. تمت قراءة القائمة من جديد.');
+      officeAlertsReadAgain();
+    } else s.checkProblem = officeAlertsProblem(error, 'The check did not run. Please try again.', 'لم يُجرَ الفحص. حاول مرة أخرى.');
+  } finally {
+    if (mine()) {
+      s.checking = false;
+      officeAlertsRedraw();
+    }
+  }
+}
+
+function officeAlertsCheckText(check) {
+  // The server did not run a second pass beside the one already running: there are no figures of its own.
+  if (check.busy) return shellText('Another check is running right now. What it finds will show in the list.', 'يوجد فحص آخر يعمل الآن. ما يجده سيظهر في القائمة.');
+  if (check.raised === null || check.resolved === null) return shellText('The check finished.', 'انتهى الفحص.');
+  const open = check.openCount === null ? '' : ` ${shellText(`Open now: ${check.openCount}.`, `المفتوحة الآن: ${check.openCount}.`)}`;
+  return shellText(`The check finished. New alerts: ${check.raised}. Resolved: ${check.resolved}.`, `انتهى الفحص. تنبيهات جديدة: ${check.raised}. تم حلها: ${check.resolved}.`) + open;
+}
+
+function officeAlertsSettingsCard() {
+  const s = _officeAlertsSettings;
+  const heading = `<div class="management-section-heading"><span class="management-section-icon"><i data-lucide="sliders-horizontal" class="h-5 w-5"></i></span><div><h2 id="office-alerts-settings-title">${shellText('Alert settings', 'إعدادات التنبيهات')}</h2><p>${shellText('What the server watches and when it raises an alert. Only an Admin sees this card.', 'ما يراقبه الخادم ومتى يرفع تنبيهاً. هذه البطاقة للمدير فقط.')}</p></div></div>`;
+  const problem = s.error && !s.reading
+    ? `<div class="management-alert" role="alert" data-office-alerts-problem="settings"><strong>${s.loaded ? shellText('Could not read the alert settings again. They may be out of date.', 'تعذّرت قراءة إعدادات التنبيهات من جديد. قد تكون غير محدّثة.') : shellText('Could not read the alert settings.', 'تعذّرت قراءة إعدادات التنبيهات.')}</strong><p>${shellEsc(s.error)}</p><button type="button" onclick="officeAlertsRetrySettings()" class="management-button mt-2">${shellText('Try again', 'حاول مرة أخرى')}</button></div>` : '';
+  if (!s.loaded) {
+    return `
+      <section class="management-card" aria-labelledby="office-alerts-settings-title" data-office-alerts-card="settings">
+        ${heading}
+        ${problem || `<p class="management-note" role="status" data-office-alerts-state="settings-reading">${shellText('Reading the settings…', 'جارٍ قراءة الإعدادات…')}</p>`}
+      </section>`;
+  }
+  const server = s.server;
+  const draft = officeAlertsDraft();
+  const pending = draft.changed || Object.keys(draft.problems).length > 0;
+  // A switch: the name it changes stays data on the box, the handler reads it from there.
+  const box = (id, data, handler, on, label) => `<label for="${id}" class="flex items-center gap-3 py-2 text-sm font-semibold text-slate-700 dark:text-slate-200"><input type="checkbox" id="${id}" ${data} onchange="${handler}"${on ? ' checked' : ''} class="h-5 w-5 flex-shrink-0 accent-blue-600"><span>${label}</span></label>`;
+  const flag = (name, label) => (typeof server[name] === 'boolean'
+    ? box(`office-alerts-set-${name}`, `data-flag="${name}"`, 'officeAlertsSetFlag(this.dataset.flag, this.checked)', typeof s.flags[name] === 'boolean' ? s.flags[name] : server[name], label) : '');
+  const serverKinds = server.kinds && typeof server.kinds === 'object' && !Array.isArray(server.kinds) ? server.kinds : {};
+  // Known kinds first, in one order; a kind from a newer server after them. A key that is not a plain
+  // code is not drawn (it still goes back to the server untouched).
+  const kindKeys = Object.keys(serverKinds).filter(key => /^[a-z][a-z0-9_]{0,59}$/.test(key) && typeof serverKinds[key] === 'boolean')
+    .sort((a, b) => ((_officeAlertsKindOrder.indexOf(a) + 1) || 99) - ((_officeAlertsKindOrder.indexOf(b) + 1) || 99) || (a < b ? -1 : 1));
+  const kinds = kindKeys.map(key => box(`office-alerts-kind-${key}`, `data-kind="${key}"`, 'officeAlertsSetKind(this.dataset.kind, this.checked)', typeof s.kinds[key] === 'boolean' ? s.kinds[key] : serverKinds[key], shellEsc(officeAlertsKindLabel(key)))).join('');
+  const fields = _officeAlertsFields.filter(([field]) => typeof server[field] === 'number' && Number.isFinite(server[field])).map(([field, lowest, highest]) => {
+    const id = `office-alerts-set-${field}`;
+    const text = Object.prototype.hasOwnProperty.call(s.typed, field) ? s.typed[field] : String(server[field]);
+    return `<div>
+            <label for="${id}" class="management-field-label">${officeAlertsFieldLabel(field)}</label>
+            <input id="${id}" type="number" inputmode="numeric" min="${lowest}" max="${highest}" step="1" value="${shellEsc(text)}" data-field="${field}" oninput="officeAlertsSetField(this.dataset.field, this.value)" aria-describedby="${id}-hint" class="management-input">
+            <p id="${id}-hint" class="management-dialog-note">${shellText(`A whole number from ${lowest} to ${highest}.`, `عدد صحيح من ${lowest} إلى ${highest}.`)}</p>
+            ${s.problems[field] ? `<p id="${id}-problem" class="management-dialog-error" role="alert">${shellText(`Type a whole number from ${lowest} to ${highest}.`, `اكتب عدداً صحيحاً من ${lowest} إلى ${highest}.`)}</p>` : ''}
+          </div>`;
+  }).join('');
+  const sending = typeof s.flags.sendToChannel === 'boolean' ? s.flags.sendToChannel : server.sendToChannel === true;
+  const configured = s.channelConfigured !== null ? s.channelConfigured : _officeAlertsList.channelConfigured;
+  const channel = typeof server.sendToChannel !== 'boolean' ? '' : `
+        <h3 class="management-eyebrow mt-4">${shellText('Alert channel', 'قناة التنبيهات')}</h3>
+        ${flag('sendToChannel', shellText('Send to the alert channel', 'الإرسال إلى قناة التنبيهات'))}
+        <p class="management-note">${shellText('One short message after a check that found new alerts: how many of each kind and a few receipt numbers or ad references. Never a name or a phone number.', 'رسالة قصيرة واحدة بعد كل فحص وجد تنبيهات جديدة: عدد كل نوع وبعض أرقام الوصولات أو مراجع الإعلانات. بلا أسماء أو أرقام هواتف.')}</p>
+        ${configured === false ? `<div class="management-setup-task${sending ? ' is-urgent' : ''}" data-office-alerts-channel="missing"><p><strong>${shellText('The alert channel is not set up on the server.', 'قناة التنبيهات غير مهيأة على الخادم.')}</strong> ${shellText('Nothing is sent until it is, even with this switch on. The channel address is a server setting kept by whoever hosts the app.', 'لن يُرسل شيء قبل تهيئتها، حتى مع تفعيل هذا الخيار. عنوان القناة إعداد في الخادم يحتفظ به من يستضيف التطبيق.')}</p><details><summary>${shellText('Technical details', 'تفاصيل تقنية')}</summary><p>${shellText('Set ALBAYAN_ALERT_WEBHOOK_URL in the server environment to the channel address, then restart the server. The address is never shown in the app.', 'اضبط ALBAYAN_ALERT_WEBHOOK_URL في بيئة الخادم على عنوان القناة ثم أعد تشغيل الخادم. لا يُعرض العنوان داخل التطبيق.')}</p></details></div>` : ''}
+        ${configured === true && sending ? `<p class="management-note" data-office-alerts-channel="ready">${shellText('The channel is set up on the server.', 'القناة مهيأة على الخادم.')}</p>` : ''}`;
+  return `
+      <section class="management-card" aria-labelledby="office-alerts-settings-title" data-office-alerts-card="settings">
+        ${heading}
+        ${problem}
+        ${flag('enabled', shellText('Check the records and raise alerts', 'فحص السجلات ورفع التنبيهات'))}
+        ${kinds ? `<h3 class="management-eyebrow mt-4">${shellText('What to watch', 'ما يُراقَب')}</h3>${kinds}` : ''}
+        ${fields ? `<h3 class="management-eyebrow mt-4">${shellText('Limits', 'الحدود')}</h3><div class="mt-2 grid gap-3 sm:grid-cols-2">${fields}</div>` : ''}
+        ${channel}
+        <div class="management-button-row">
+          <button type="button" id="office-alerts-save" onclick="officeAlertsSaveSettings()" class="management-button is-primary"${pending && !s.saving && !s.reading ? '' : ' disabled'}>${s.saving ? shellText('Saving…', 'جارٍ الحفظ…') : shellText('Save settings', 'حفظ الإعدادات')}</button>
+          <button type="button" id="office-alerts-check" onclick="officeAlertsCheckNow()" class="management-button"${s.checking ? ' disabled aria-busy="true"' : ''}>${s.checking ? shellText('Checking…', 'جارٍ الفحص…') : shellText('Check now', 'افحص الآن')}</button>
+        </div>
+        <p id="office-alerts-unsaved" class="management-note${pending ? '' : ' hidden'}">${shellText('Unsaved changes. "Check now" uses the saved settings.', 'تغييرات غير محفوظة. «افحص الآن» يعمل بالإعدادات المحفوظة.')}</p>
+        ${s.check ? `<p class="management-note" role="status" data-office-alerts-check="done">${shellEsc(officeAlertsCheckText(s.check))}</p>` : ''}
+        ${s.checkProblem ? `<p class="management-dialog-error" role="alert" data-office-alerts-check="problem">${shellEsc(s.checkProblem)}</p>` : ''}
+      </section>`;
+}
+
+function renderOfficeAlertsView() {
+  const isAr = state.language === 'ar';
+  const title = shellText('Alerts', 'التنبيهات');
+  const card = (icon, head, text, mark) => `<div class="hub-card p-8 text-center" data-office-alerts-card="${mark}"><i data-lucide="${icon}" class="w-10 h-10 mx-auto text-slate-300 mb-3"></i><p class="font-bold text-slate-800 dark:text-white">${head}</p><p class="text-sm text-slate-500 mt-1">${text}</p></div>`;
+  if (!state.currentUser || !shellCanOpen('alerts')) {
+    return `<div class="hub-shell">${card('lock', shellText('No access', 'لا توجد صلاحية'), shellText('Alerts need the permission to view receipts.', 'التنبيهات تحتاج صلاحية عرض الوصولات.'), 'no-access')}</div>`;
+  }
+  const backTo = shellCanOpen('analytics') ? 'analytics' : 'more';
+  // The server raises the alerts: without it there is nothing to ask and nothing is asked.
+  if (!isServerModeEnabled()) {
+    return `<div class="hub-shell">${hubPageHeader(title, { backTo })}${card('cloud-off', shellText('Alerts need the server', 'التنبيهات تحتاج الخادم'), shellText('The server checks the records and raises the alerts, so they work only when the app is connected to it.', 'الخادم هو الذي يفحص السجلات ويرفع التنبيهات، لذلك تعمل فقط عند اتصال التطبيق به.'), 'local')}</div>`;
+  }
+  officeAlertsKeepSession();
+  officeAlertsEnsure();
+  const admin = isCurrentUserAdmin();
+  if (admin) officeAlertsReadSettings(false);
+  const reading = !!_officeAlertsList.reading;
+  const refresh = `<button type="button" onclick="officeAlertsRefresh()" class="management-button" data-office-alerts-refresh${reading ? ' disabled' : ''}><i data-lucide="refresh-cw" class="h-4 w-4 ${reading ? 'animate-spin' : ''}" aria-hidden="true"></i>${shellText('Refresh', 'تحديث')}</button>`;
+  return `
+    <div class="hub-shell">
+      ${hubPageHeader(title, { backTo, trailing: refresh })}
+      <div class="management-workspace" dir="${isAr ? 'rtl' : 'ltr'}">
+        ${officeAlertsListCard(admin)}
+        ${admin ? officeAlertsSettingsCard() : ''}
+      </div>
+    </div>`;
+}
 // ==========================================
 // MERGE TOOLS — one real page, one real ad
 // ==========================================
@@ -2274,6 +4420,20 @@ async function _mergeOnePageIntoMeta(keepPageId, losePageId, closedPeriods) {
       };
     }
     moved += 1;
+  }
+
+  // The ads were read once, before the first move, and every move waited on the server. An ad saved
+  // on the old page in that time (another person's form still offered it) would be left on a deleted
+  // page: missing from the Meta page's list and counts, and out of reach of any later merge. Look
+  // again right before the delete, and keep the page while it still holds an ad.
+  const savedMeanwhile = getAdsForPage(plan.losePage.id).length;
+  if (savedMeanwhile) {
+    return {
+      ok: false, moved, total: plan.ads.length, name, keepName,
+      reason: isAr
+        ? `«${name}»: تم نقل ${moved} إعلان، لكن حُفظ ${savedMeanwhile} إعلان آخر على الصفحة القديمة أثناء الدمج، فلم تُحذف الصفحة القديمة. أعد الدمج لإكمال النقل.`
+        : `"${name}": ${moved} ad${moved === 1 ? '' : 's'} moved, but ${savedMeanwhile} more ad${savedMeanwhile === 1 ? ' was' : 's were'} saved on the old page during the merge, so the old page was kept. Run the merge again to finish.`
+    };
   }
 
   const removed = await deleteRecord(state.pages, plan.losePage.id);
@@ -2875,6 +5035,26 @@ function _liveMergeAd(adId) {
   return (state.ads || []).find(item => item && String(item.id) === String(adId || '')) || null;
 }
 
+// A Meta link write whose answer never came back (the connection dropped, or the wait ran out) may
+// still have been applied. Both link endpoints replay a repeated operation id instead of applying it
+// twice, so `send` (which reuses one id) goes out once more and its answer says what happened. A
+// refusal (an HTTP status) is final and never repeated. When the second try fails too, the error is
+// marked mergeOutcomeUnknown: the first write may have gone through, and the caller must allow for it.
+async function _sendMergeMetaWrite(send) {
+  try {
+    return await send();
+  } catch (error) {
+    if (!_isConnectionFailure(error)) throw error;
+  }
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  try {
+    return await send();
+  } catch (error) {
+    if (error && typeof error === 'object') error.mergeOutcomeUnknown = true;
+    throw error;
+  }
+}
+
 async function runAdMerge(keepAdId, draftAdId) {
   const isAr = state.language === 'ar';
   if (!isMergeToolsAdmin()) {
@@ -2899,6 +5079,8 @@ async function runAdMerge(keepAdId, draftAdId) {
   const draftId = String(plan.draftAd.id);
   const keepId = String(plan.keepAd.id);
   let released = false;
+  // A write's answer was lost on both tries: which ad holds the Meta link is not known.
+  let outcomeUnknown = false;
   try {
     // 0. While Meta has asked Albayan to wait, the unlink below still succeeds but neither the new
     //    link nor the restore can be made: the Meta ad ended up linked to neither copy and the pair
@@ -2924,37 +5106,80 @@ async function runAdMerge(keepAdId, draftAdId) {
     // 1. Release the link. Meta allows one Albayan ad per Meta ad and the check
     //    ignores deleted rows, so the draft has to let go before the real ad can
     //    take over.
-    const draftBefore = _liveMergeAd(draftId);
+    //    The Meta check above waited on the network, and live sync can bring another person's save in
+    //    that time (a customer or a receipt on the draft). Check the pair again here, in the same step
+    //    that reads the version the server verifies: the unlink then acts on exactly the row that
+    //    passed the check, or the server refuses it as changed.
+    const current = getAdMergePlan(keepId, draftId);
+    if (current.blocked || current.metaAdId !== metaAdId) {
+      showNotification(
+        isAr ? 'تعذّر الدمج' : 'Cannot merge',
+        current.blocked || (isAr ? 'تغيّر الإعلان أثناء الدمج. حدّث البيانات ثم أعد المحاولة.' : 'The ad changed during the merge. Refresh and try again.'),
+        'warning'
+      );
+      return;
+    }
+    const draftBefore = current.draftAd;
     // Without a known version the server cannot detect that someone else edited
     // the ad first, so refuse rather than overwrite blindly.
     if (!Number.isFinite(Number(draftBefore?._lastModified))) {
       throw new Error(isAr ? 'حدّث البيانات ثم أعد المحاولة.' : 'Refresh the data and try again.');
     }
-    const unlinked = await apiUnlinkMetaAd(
-      draftId,
-      Number(draftBefore._lastModified),
-      Security.generateSecureId('merge_unlink')
-    );
+    const unlinkVersion = Number(draftBefore._lastModified);
+    const unlinkOperation = Security.generateSecureId('merge_unlink');
+    let unlinked;
+    try {
+      unlinked = await _sendMergeMetaWrite(() => apiUnlinkMetaAd(draftId, unlinkVersion, unlinkOperation));
+    } catch (error) {
+      // No answer either time: the draft may already have let go, so it is put back below.
+      if (error?.mergeOutcomeUnknown) {
+        released = true;
+        outcomeUnknown = true;
+      }
+      throw error;
+    }
     applyValidatedServerEntityBatch([{ collection: 'ads', entity: unlinked.ad }], 'adMergeUnlink');
     released = true;
 
     // 2. Give the link to the ad that actually holds the money. This also pulls
     //    the Meta photo, budget, spend and schedule onto it.
+    //    The unlink waited on the network too. The kept ad must still be a live, hand-made ad with no
+    //    Meta link of its own, checked in the same step that reads its version, or the link would
+    //    replace a link another admin has just made.
     const keepBefore = _liveMergeAd(keepId);
+    if (!keepBefore || keepBefore._deleted || String(keepBefore.metaAdId || '').trim() || isImportedMetaAd(keepBefore)) {
+      throw new Error(isAr ? 'تغيّر الإعلان أثناء الدمج. حدّث البيانات ثم أعد المحاولة.' : 'The ad changed during the merge. Refresh and try again.');
+    }
     if (!Number.isFinite(Number(keepBefore?._lastModified))) {
       throw new Error(isAr ? 'حدّث البيانات ثم أعد المحاولة.' : 'Refresh the data and try again.');
     }
-    const linked = await apiLinkMetaAd(
-      keepId,
-      metaAdId,
-      Number(keepBefore._lastModified),
-      Security.generateSecureId('merge_link')
-    );
+    const linkVersion = Number(keepBefore._lastModified);
+    const linkOperation = Security.generateSecureId('merge_link');
+    let linked;
+    try {
+      linked = await _sendMergeMetaWrite(() => apiLinkMetaAd(keepId, metaAdId, linkVersion, linkOperation));
+    } catch (error) {
+      if (error?.mergeOutcomeUnknown) outcomeUnknown = true;
+      throw error;
+    }
     applyValidatedServerEntityBatch([{ collection: 'ads', entity: linked.ad }], 'adMergeLink');
     released = false;
 
     // 3. Only now is the empty draft redundant. A draft carries no money, so
-    //    removing it returns nothing and unwinds nothing.
+    //    removing it returns nothing and unwinds nothing. The link waited on Meta, so look at the
+    //    draft again: a customer, an amount or a receipt saved on it meanwhile makes it a real ad,
+    //    and it is kept for a person to review.
+    const draftAfter = _liveMergeAd(draftId);
+    if (draftAfter && !draftAfter._deleted && metaDraftCarriesMoney(draftAfter)) {
+      showNotification(
+        isAr ? 'تم الربط' : 'Linked',
+        isAr
+          ? 'انتقل ربط Meta بنجاح، لكن أُضيف إلى النسخة المستوردة عميل أو مبلغ أو وصل أثناء الدمج، فلم تُحذف. راجعها قبل حذفها.'
+          : 'The Meta link moved successfully, but the imported copy was given a customer, an amount or a receipt during the merge, so it was kept. Review it before deleting it.',
+        'warning'
+      );
+      return;
+    }
     const removed = await deleteRecord(state.ads, draftId);
     if (!removed) {
       showNotification(
@@ -2972,22 +5197,25 @@ async function runAdMerge(keepAdId, draftAdId) {
   } catch (error) {
     // The draft gave up its link and the real ad never took it. Put it back so
     // the pair is exactly as it was and the merge can simply be retried.
+    // When an answer was lost the draft may still hold its link: putting it back then only refreshes it.
     if (released) {
       try {
         const draftNow = _liveMergeAd(draftId);
-        const restored = await apiLinkMetaAd(
-          draftId,
-          metaAdId,
-          Number(draftNow?._lastModified),
-          Security.generateSecureId('merge_restore')
-        );
+        const restoreVersion = Number(draftNow?._lastModified);
+        const restoreOperation = Security.generateSecureId('merge_restore');
+        const restored = await _sendMergeMetaWrite(() => apiLinkMetaAd(draftId, metaAdId, restoreVersion, restoreOperation));
         applyValidatedServerEntityBatch([{ collection: 'ads', entity: restored.ad }], 'adMergeRestore');
-      } catch (_) {
+      } catch (restoreError) {
+        // After a lost answer the link may already sit on either ad: "link it back" alone could be wrong.
         showNotification(
           isAr ? 'يحتاج انتباهك' : 'Needs your attention',
-          isAr
-            ? `لم يكتمل الدمج وبقيت النسخة المستوردة بدون ربط. اربطها يدوياً بإعلان Meta رقم ${metaAdId}.`
-            : `The merge did not finish and the imported copy is left unlinked. Link it back to Meta ad ${metaAdId} by hand.`,
+          outcomeUnknown || restoreError?.mergeOutcomeUnknown
+            ? (isAr
+              ? `انقطع الاتصال أثناء الدمج، فلا يُعرف بأي إعلان يرتبط إعلان Meta رقم ${metaAdId} الآن. حدّث البيانات وتحقق: إذا ظهر على الإعلان الباقي فقد تم الدمج وبقي حذف النسخة الفارغة فقط، وإذا لم يظهر على أي إعلان فاربط النسخة المستوردة به يدوياً.`
+              : `The connection dropped during the merge, so it is not known which ad Meta ad ${metaAdId} is linked to now. Refresh and check: if the kept ad shows it, the merge is done and only the empty copy is left to delete; if no ad shows it, link the imported copy back to it by hand.`)
+            : (isAr
+              ? `لم يكتمل الدمج وبقيت النسخة المستوردة بدون ربط. اربطها يدوياً بإعلان Meta رقم ${metaAdId}.`
+              : `The merge did not finish and the imported copy is left unlinked. Link it back to Meta ad ${metaAdId} by hand.`),
           'error'
         );
       }
@@ -3577,7 +5805,7 @@ async function _oldDebtReleaseUnrecorded(call, quote, why) {
 async function resolveAdOldLydDebtNow(adId, { force = false } = {}) {
   const live = () => (state.ads || []).find(row => row && !row._deleted && String(row.id) === String(adId));
   const ad = live();
-  if (!ad || (!force && !getAdUnpricedLydDebtReceiptId(ad)) || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) return false;
+  if (!ad || (!force && !getAdUnpricedLydDebtReceiptId(ad)) || !canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) return false;
   const version = Number(ad._lastModified);
   if (isServerModeEnabled() && (!Number.isSafeInteger(version) || version < 0)) {
     return _oldDebtFailed(new Error(_oldDebtT('This ad is missing its server version. Refresh and try again.', 'هذا الإعلان بلا رقم نسخة من الخادم. حدّث البيانات ثم أعد المحاولة.')));
@@ -3613,4 +5841,506 @@ async function resolveAdOldLydDebtNow(adId, { force = false } = {}) {
   // The save carries the split the confirm showed: a company share that moved meanwhile is refused (R4), never re-split.
   return _oldDebtCommit(call, priced, { exchangeRate: rate, expectedRecordMinorUSD: priced.recordMinorUSD,
     expectedCompanyMinorUSD: Math.max(Number(priced.companyMinorUSD) || 0, 0), acknowledgeCapped: priced.capped === true });
+}
+// ADMIN BACKUP TOOLS (lazy, admin-tools.js): the data report export, the full server backup and the
+// integrity check. Admin-only and used from Settings, so they left the startup bundle; the stubs with
+// the old names (src/16-actions-io.js) load this bundle and call the *Now functions here.
+
+async function exportDataNow() {
+  const isAr = state.language === 'ar';
+  // Local mode exports its whole workspace. Server mode exports only the loaded records (maybe stale or
+  // permission-scoped); the online restore cannot write users, wallet ledger, subscriptions or audit history.
+  if (!isCurrentUserAdmin()) {
+    showNotification(
+      state.language === 'ar' ? 'تم رفض الوصول' : 'Access Denied',
+      state.language === 'ar' ? 'تصدير النسخة الاحتياطية الكاملة للمدير فقط' : 'Full backup export is Admin only',
+      'error'
+    );
+    return;
+  }
+  const serverPartialSnapshot = isServerModeEnabled();
+  if (serverPartialSnapshot) {
+    const proceed = await appConfirm(
+      state.language === 'ar'
+        ? 'هذا تقرير جزئي من البيانات المحمّلة حالياً، وليس نسخة خادم قابلة للاستعادة. قد يكون قديماً أو ناقصاً، وتم حذف بيانات نظام الملابس للحفاظ على سلامة المخزون. استيراد ملفات الخادم معطّل ويتطلب صيانة خارج التطبيق. هل تريد المتابعة؟'
+        : 'This is a PARTIAL report of data currently loaded on this device, not a restorable full-server backup. It may be stale or incomplete. The clothes domain is omitted to protect inventory integrity. Server-file import is disabled and requires an offline maintenance workflow. Continue?'
+    );
+    if (!proceed) return;
+  }
+  // Create secure export (no plaintext secrets)
+  const exportState = JSON.parse(JSON.stringify(state));
+
+  // Remove sensitive data from export
+  if (exportState.users) {
+    exportState.users = exportState.users.map(u => {
+      const copy = { ...u };
+      // Never export plaintext passwords (hashed credentials are OK for restore)
+      delete copy.password;
+      return copy;
+    });
+  }
+  // Wallet/subscriptions are safe to export (no secrets), but keep the structure explicit
+  if (!Array.isArray(exportState.walletTransactions)) exportState.walletTransactions = [];
+  if (!Array.isArray(exportState.serviceSubscriptions)) exportState.serviceSubscriptions = [];
+  if (exportState.cloudConfig) {
+    exportState.cloudConfig = {
+      ...exportState.cloudConfig,
+      apiKey: undefined // Don't export API keys
+    };
+  }
+
+  // Safety: export VISIBLE records only (do not export deleted/archived items).
+  // This prevents "ghost" records from reappearing after restore.
+  const countVisible = (arr) => (Array.isArray(arr) ? arr.filter(r => r && typeof r === 'object' && !r._deleted).length : 0);
+  const countDeleted = (arr) => (Array.isArray(arr) ? arr.filter(r => r && typeof r === 'object' && !!r._deleted).length : 0);
+  const filterVisible = (arr) => (Array.isArray(arr) ? arr.filter(r => r && typeof r === 'object' && !r._deleted) : []);
+
+  const counts = {
+    ads: { visible: countVisible(exportState.ads), deleted: countDeleted(exportState.ads) },
+    receipts: { visible: countVisible(exportState.receipts), deleted: countDeleted(exportState.receipts) },
+    customers: { visible: countVisible(exportState.customers), deleted: countDeleted(exportState.customers) },
+    pages: { visible: countVisible(exportState.pages), deleted: countDeleted(exportState.pages) },
+    users: { visible: countVisible(exportState.users), deleted: countDeleted(exportState.users) },
+    exchangeRateHistory: { visible: countVisible(exportState.exchangeRateHistory), deleted: countDeleted(exportState.exchangeRateHistory) },
+    logs: { visible: countVisible(exportState.logs), deleted: countDeleted(exportState.logs) },
+    walletTransactions: { visible: countVisible(exportState.walletTransactions), deleted: countDeleted(exportState.walletTransactions) },
+    serviceSubscriptions: { visible: countVisible(exportState.serviceSubscriptions), deleted: countDeleted(exportState.serviceSubscriptions) },
+    clothesProducts: { visible: countVisible(exportState.clothesProducts), deleted: countDeleted(exportState.clothesProducts) },
+    clothesShipments: { visible: countVisible(exportState.clothesShipments), deleted: countDeleted(exportState.clothesShipments) },
+    clothesOrders: { visible: countVisible(exportState.clothesOrders), deleted: countDeleted(exportState.clothesOrders) },
+    clothesSettings: { visible: countVisible(exportState.clothesSettings), deleted: countDeleted(exportState.clothesSettings) },
+    adCampaignRequests: { visible: countVisible(exportState.adCampaignRequests), deleted: countDeleted(exportState.adCampaignRequests) }
+  };
+
+  exportState.ads = filterVisible(exportState.ads);
+  exportState.receipts = filterVisible(exportState.receipts);
+  exportState.customers = filterVisible(exportState.customers);
+  exportState.pages = filterVisible(exportState.pages);
+  exportState.users = filterVisible(exportState.users);
+  exportState.exchangeRateHistory = filterVisible(exportState.exchangeRateHistory);
+  exportState.logs = filterVisible(exportState.logs);
+  if (Array.isArray(exportState.dollarPurchases)) exportState.dollarPurchases = filterVisible(exportState.dollarPurchases);
+  exportState.walletTransactions = filterVisible(exportState.walletTransactions);
+  exportState.serviceSubscriptions = filterVisible(exportState.serviceSubscriptions);
+  exportState.clothesProducts = filterVisible(exportState.clothesProducts);
+  exportState.clothesShipments = filterVisible(exportState.clothesShipments);
+  exportState.clothesOrders = filterVisible(exportState.clothesOrders);
+  exportState.clothesSettings = filterVisible(exportState.clothesSettings);
+  exportState.adCampaignRequests = filterVisible(exportState.adCampaignRequests);
+  if (serverPartialSnapshot) {
+    // Orders, shipments and products are one inventory domain (clothesOrders is server-transaction controlled):
+    // a partial export invites an unsafe restore, so server reports omit it all; local backups are unchanged.
+    delete exportState.clothesProducts;
+    delete exportState.clothesShipments;
+    delete exportState.clothesOrders;
+    delete exportState.clothesSettings;
+    // Campaign review state is also server-controlled. A browser only has the
+    // permission-scoped rows loaded for the signed-in user, so including it in
+    // a server report could be mistaken for a complete, restorable snapshot.
+    delete exportState.adCampaignRequests;
+  }
+  
+  // Add export metadata
+  const checksum = DataIntegrity.calculateChecksum(exportState);
+  exportState._exportMetadata = {
+    exportedAt: new Date().toISOString(),
+    version: '3.0.1',
+    source: isServerModeEnabled() ? 'server' : 'local',
+    backupScope: serverPartialSnapshot ? 'client-cache-partial' : 'full-local',
+    authoritative: !serverPartialSnapshot,
+    restorableCollections: serverPartialSnapshot
+      ? []
+      : ['customers', 'pages', 'ads', 'receipts', 'exchangeRateHistory', 'clothesProducts', 'clothesShipments', 'clothesOrders', 'clothesSettings', 'adCampaignRequests'],
+    nonRestorableCollections: serverPartialSnapshot
+      ? ['customers', 'pages', 'ads', 'receipts', 'exchangeRateHistory', 'users', 'walletTransactions', 'serviceSubscriptions', 'logs', 'clothesProducts', 'clothesShipments', 'clothesOrders', 'clothesSettings', 'adCampaignRequests']
+      : [],
+    visibleOnly: true,
+    counts,
+    checksum
+  };
+  
+  const dataStr = JSON.stringify(exportState);  // compact: photos are inline, a pretty-printed file can outgrow the import cap
+  // Still handed over, never called a backup: the import refuses a file this large.
+  const backupTooLargeToRestore = (typeof Blob === 'function' ? new Blob([dataStr]).size : dataStr.length) > LOCAL_BACKUP_MAX_BYTES;
+  if (backupTooLargeToRestore) {
+    showNotification(isAr ? 'النسخة كبيرة جداً' : 'Backup too large', isAr ? 'الملف أكبر من الحد الذي يقبله الاستيراد. قلّل الصور أو استخدم نسخة الخادم.' : 'This file is bigger than the import limit. Reduce photos or use the server backup.', 'warning');
+  }
+
+  // In-app browsers and the packaged app cannot download blobs AT ALL: warn BEFORE trying, keep the
+  // local auto-backup, offer the clipboard, and never claim success or silence the reminder here.
+  if (cannotPrintOrDownload()) {
+    createAutoBackup(STORAGE_CONFIG.AUTO_BACKUP_INTERVAL);
+    const isAr = state.language === 'ar';
+    const wantsCopy = typeof copyTextToClipboard === 'function' && await appConfirm(
+      `${inAppLimitationText('download')}\n\n${isAr ? 'هل تريد نسخ النسخة الاحتياطية إلى الحافظة بدلاً من ذلك؟' : 'Copy the backup to the clipboard instead?'}`
+    );
+    if (wantsCopy) {
+      copyTextToClipboard(dataStr).then((ok) => {
+        showNotification(
+          ok ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'فشل النسخ' : 'Copy failed'),
+          ok
+            ? (isAr ? 'تم نسخ النسخة الاحتياطية إلى الحافظة — الصقها في ملف واحفظها في مكان آمن.' : 'Backup copied to the clipboard — paste it into a file and keep it somewhere safe.')
+            : (isAr ? 'تعذّر النسخ إلى الحافظة. افتح الصفحة في متصفحك الحقيقي لتنزيل الملف.' : 'Could not copy to the clipboard. Open this page in your real browser to download the file.'),
+          ok ? 'success' : 'error'
+        );
+      });
+    } else {
+      notifyInAppBrowserLimitation('download');
+    }
+    addAuditLog('Export', 'system', 'Backup export not attempted: in-app browser cannot download files (clipboard offered)');
+    return;
+  }
+
+  const dataBlob = new Blob([dataStr], { type: 'application/json' });
+  const url = URL.createObjectURL(dataBlob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${serverPartialSnapshot ? 'albayan-server-partial-snapshot' : 'albayan-backup'}-${getTodayDateString()}.json`;
+  // Append before click: Firefox for Android ignores clicks on detached anchors.
+  document.body.appendChild(link);
+  link.click();
+  // iOS Safari fetches a blob: URL for an <a download> asynchronously, AFTER
+  // the click task returns; revoking in the same tick silently cancels the
+  // download. Keep the click synchronous (user gesture) but defer the cleanup.
+  setTimeout(() => {
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }, 2000);
+  
+  // Refresh the rolling auto-backup only once it is a day old (not a full copy per export)
+  createAutoBackup(STORAGE_CONFIG.AUTO_BACKUP_INTERVAL);
+
+  // Silences the local-mode "export a backup" durability reminder for 5 days
+  // (see maybeShowLocalDataDurabilityReminder in 17-init.js).
+  if (!serverPartialSnapshot && !backupTooLargeToRestore && typeof albayanNoteBackupExported === 'function') {
+    albayanNoteBackupExported();
+  }
+
+  if (backupTooLargeToRestore && !serverPartialSnapshot) {
+    addAuditLog('Export', 'system', 'Local data exported, but the file is above the import limit and cannot be restored');
+    showNotification(
+      state.language === 'ar' ? 'تم التصدير، لكنه ليس نسخة احتياطية' : 'Exported, but not a usable backup',
+      state.language === 'ar' ? 'الملف أكبر من 200 ميغابايت ولن يقبله الاستيراد. قلّل الصور ثم صدّر مرة أخرى.' : 'The file is over 200MB and the import will refuse it. Reduce photos, then export again.',
+      'warning'
+    );
+    return;
+  }
+  addAuditLog('Export', 'system', serverPartialSnapshot ? 'Partial client snapshot exported' : 'Local backup exported successfully');
+  showNotification(
+    state.language === 'ar' ? 'تم التصدير' : 'Exported',
+    serverPartialSnapshot
+      ? (state.language === 'ar' ? 'تم تصدير تقرير جزئي غير قابل للاستعادة. تم حذف بيانات الملابس، واستيراد الخادم يتطلب صيانة خارج التطبيق.' : 'Non-restorable partial report exported. Clothes data is omitted; server restore requires an offline maintenance workflow.')
+      : (state.language === 'ar' ? 'تم تصدير النسخة المحلية بنجاح' : 'Local backup exported successfully'),
+    serverPartialSnapshot ? 'warning' : 'success'
+  );
+}
+
+let _dataIntegrityAuditInFlight = false;
+
+// The owner's own complete copy: every server row, media included, streamed
+// straight to disk. Deliberately a plain navigation, not an apiFetch: the
+// request timeout would abort a several-hundred-MB download.
+async function downloadFullServerBackupNow(button = null) {
+  const isAr = state.language === 'ar';
+  if (!isCurrentUserAdmin()) {
+    showNotification(isAr ? 'غير مسموح' : 'Not Allowed', isAr ? 'النسخة الكاملة للمدير فقط.' : 'Only an administrator can download the full backup.', 'error');
+    return;
+  }
+  if (!isServerModeEnabled()) {
+    showNotification(isAr ? 'يتطلب الخادم' : 'Server required', isAr ? 'النسخة الكاملة تأتي من الخادم.' : 'The full backup comes from the server.', 'error');
+    return;
+  }
+  // Packaged app buffers whole responses in memory, and FB/IG webviews cannot
+  // download at all — both would fail confusingly on a huge file.
+  if (cannotPrintOrDownload()) {
+    if (typeof notifyInAppBrowserLimitation === 'function') notifyInAppBrowserLimitation('download');
+    else showNotification(isAr ? 'افتح في المتصفح' : 'Open in a browser', isAr ? 'نزّل النسخة الكاملة من متصفح على الكمبيوتر.' : 'Download the full backup from a browser on a computer.', 'warning');
+    return;
+  }
+  if (button) { button.disabled = true; button.setAttribute('aria-busy', 'true'); }
+  try {
+    const estimate = await apiFullBackupEstimate();
+    const mb = Math.max(1, Math.round(Number(estimate?.approxDownloadBytes || 0) / (1024 * 1024)));
+    const records = Number(estimate?.records || 0);
+    const ok = await appConfirm(isAr
+      ? `تنزيل نسخة كاملة؟\n\n${records} سجل، بحجم تقريبي ${mb} ميجابايت.\n\nالملف يحتوي أسماء العملاء وأرقامهم وصور الوصولات بدون تشفير — احفظه في مكان آمن ولا ترسله في محادثة.`
+      : `Download the full backup?\n\n${records} records, roughly ${mb} MB.\n\nThe file contains customer names, phone numbers and receipt photos in the clear — keep it somewhere safe and do not send it in a chat.`);
+    if (!ok) return;
+    const link = document.createElement('a');
+    link.href = `${getServerBaseUrl()}/api/admin/backup/full`;
+    // Both attributes matter: an ERROR reply (rate limit, another backup
+    // already running) is JSON with no attachment header, and without these
+    // the browser would navigate the running app away and lose its state.
+    link.download = 'albayan-full-backup.ndjson.gz';
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => { try { link.remove(); } catch (_) {} }, 60000);
+    showNotification(
+      isAr ? 'بدأ التنزيل' : 'Download started',
+      isAr ? `قد يستغرق عدة دقائق (~${mb} ميجابايت). بدء التنزيل لا يعني اكتمال النسخة. احتفظ بالنسخة السابقة حتى يتم التحقق من الملف الجديد؛ إذا انقطع التنزيل فتجاهله وأعد المحاولة.` : `This can take several minutes (~${mb} MB). Starting is not proof of a complete backup. Keep your previous backup until the new file is checked; discard interrupted downloads and retry.`,
+      'info'
+    );
+    addAuditLog('backup', 'full-backup', 'Requested a full server backup download', { resourceType: 'backup' });
+  } catch (error) {
+    const detail = (error?.payload && error.payload.detail) ? error.payload.detail : (error?.message || '');
+    showNotification(isAr ? 'تعذر بدء النسخة' : 'Could not start the backup', String(detail) || (isAr ? 'حاول مرة أخرى.' : 'Please try again.'), 'error');
+  } finally {
+    if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
+  }
+}
+
+async function runDataIntegrityAuditNow() {
+  const isAr = state.language === 'ar';
+  if (!isCurrentUserAdmin()) {
+    showNotification(isAr ? 'غير مسموح' : 'Not Allowed', isAr ? 'هذا الفحص للمدير فقط.' : 'Only an administrator can run this check.', 'error');
+    return;
+  }
+  if (!isServerModeEnabled()) {
+    showNotification(isAr ? 'وضع محلي' : 'Local Mode', isAr ? 'فحص الخادم متاح عند الاتصال بالخادم.' : 'The server audit is available in server mode.', 'info');
+    return;
+  }
+  if (_dataIntegrityAuditInFlight) return;
+  _dataIntegrityAuditInFlight = true;
+  showNotification(isAr ? 'جارٍ الفحص' : 'Checking', isAr ? 'يتم فحص الروابط والتكرار بدون تغيير البيانات.' : 'Checking links and duplicates without changing data.', 'info');
+  try {
+    const response = await apiFetch('/api/admin/data-integrity', {}, { timeoutMs: 120000 });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload?.detail || `Request failed (${response.status})`);
+    state.activeModal = 'data-integrity';
+    state.modalData = { ...payload, id: 'report' };
+    updateUrlParams({ modal: 'data-integrity', id: 'report' });
+    renderModal();
+  } catch (error) {
+    showNotification(isAr ? 'فشل الفحص' : 'Check Failed', error?.message || (isAr ? 'تعذر فحص البيانات.' : 'Could not check the data.'), 'error');
+  } finally {
+    _dataIntegrityAuditInFlight = false;
+  }
+}
+// PASSKEY SETUP (lazy, admin-tools.js): adding a passkey to this account and removing one, in local mode,
+// plus the CBOR decoder only registration uses. Settings is their only caller; the startup stubs with the
+// old names (src/04-permissions.js) load this bundle and call the *Now functions here. Sign-in
+// (passkeySignIn) and the helpers it shares (_sha256, _concatBytes, _ecdsaDerToRaw, _getRpId,
+// _isPasskeySupported) stay in the startup bundle.
+
+// Minimal CBOR decoder for WebAuthn objects (maps/arrays/bytes/ints/strings)
+function _cborDecode(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  let offset = 0;
+
+  function read(n) {
+    const end = offset + n;
+    if (end > bytes.length) throw new Error('CBOR: out of range');
+    const out = bytes.slice(offset, end);
+    offset = end;
+    return out;
+  }
+
+  function readUInt(ai) {
+    if (ai < 24) return ai;
+    if (ai === 24) return read(1)[0];
+    if (ai === 25) {
+      const v = read(2);
+      return (v[0] << 8) | v[1];
+    }
+    if (ai === 26) {
+      const v = read(4);
+      return (v[0] * 2 ** 24) + (v[1] << 16) + (v[2] << 8) + v[3];
+    }
+    throw new Error('CBOR: unsupported int size');
+  }
+
+  function decodeItem() {
+    const first = read(1)[0];
+    const major = first >> 5;
+    const ai = first & 0x1f;
+
+    if (major === 0) return readUInt(ai);
+    if (major === 1) return -1 - readUInt(ai);
+    if (major === 2) {
+      const len = readUInt(ai);
+      return read(len); // Uint8Array
+    }
+    if (major === 3) {
+      const len = readUInt(ai);
+      const s = read(len);
+      return new TextDecoder().decode(s);
+    }
+    if (major === 4) {
+      const len = readUInt(ai);
+      const arr = [];
+      for (let i = 0; i < len; i++) arr.push(decodeItem());
+      return arr;
+    }
+    if (major === 5) {
+      const len = readUInt(ai);
+      const m = new Map();
+      for (let i = 0; i < len; i++) {
+        const k = decodeItem();
+        const v = decodeItem();
+        m.set(k, v);
+      }
+      return m;
+    }
+    if (major === 7) {
+      if (ai === 20) return false;
+      if (ai === 21) return true;
+      if (ai === 22) return null;
+      if (ai === 23) return undefined;
+    }
+    throw new Error('CBOR: unsupported type');
+  }
+
+  const value = decodeItem();
+  return { value, readBytes: offset };
+}
+
+async function passkeyRegisterCurrentUserNow() {
+  try {
+    if (isServerModeEnabled()) {
+      showNotification(
+        state.language === 'ar' ? 'غير متاح' : 'Not Available',
+        state.language === 'ar'
+          ? 'إضافة مفتاح مرور تتطلب دعم WebAuthn على الخادم (قريباً).'
+          : 'Adding a passkey requires server WebAuthn endpoints (coming soon).',
+        'info'
+      );
+      return;
+    }
+    if (!_isPasskeySupported()) {
+      showNotification(state.language === 'ar' ? 'غير مدعوم' : 'Not Supported', state.language === 'ar' ? 'مفاتيح المرور تتطلب HTTPS أو localhost.' : 'Passkeys require HTTPS or localhost.', 'error');
+      return;
+    }
+    if (!state.currentUser?.id) {
+      showNotification(state.language === 'ar' ? 'غير مسجل الدخول' : 'Not Logged In', state.language === 'ar' ? 'الرجاء تسجيل الدخول أولاً لإضافة مفتاح مرور.' : 'Please login first to add a passkey.', 'error');
+      return;
+    }
+
+    const rpId = _getRpId();
+    if (!rpId) {
+      showNotification(state.language === 'ar' ? 'غير مدعوم' : 'Not Supported', state.language === 'ar' ? 'مفاتيح المرور تتطلب أصل ويب (HTTPS/localhost).' : 'Passkeys require a web origin (HTTPS/localhost).', 'error');
+      return;
+    }
+
+    const user = state.users.find(u => u && !u._deleted && u.id === state.currentUser.id) || state.currentUser;
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+
+    const publicKey = {
+      challenge,
+      rp: { name: t('appName') },
+      user: {
+        id: new TextEncoder().encode(String(user.id)),
+        name: String(user.email || user.id),
+        displayName: String(user.name || user.email || user.id)
+      },
+      pubKeyCredParams: [
+        { type: 'public-key', alg: -7 } // ES256
+      ],
+      authenticatorSelection: {
+        residentKey: 'preferred',
+        userVerification: 'preferred'
+      },
+      timeout: TIME_CONSTANTS.WEBAUTHN_TIMEOUT_MS,
+      attestation: 'none'
+    };
+
+    const cred = await navigator.credentials.create({ publicKey });
+    if (!cred) throw new Error('Passkey creation cancelled');
+
+    const rawId = cred.rawId;
+    const credentialId = _bufToB64url(rawId);
+
+    // Parse attestationObject → authData → COSE key
+    const attObj = new Uint8Array(cred.response.attestationObject);
+    const { value: attMap } = _cborDecode(attObj);
+    if (!(attMap instanceof Map)) throw new Error('Invalid attestation');
+    const authData = attMap.get('authData');
+    if (!(authData instanceof Uint8Array)) throw new Error('Invalid authData');
+
+    const view = new DataView(authData.buffer, authData.byteOffset, authData.byteLength);
+    const flags = authData[32];
+    const hasAttestedCredData = (flags & 0x40) !== 0;
+    if (!hasAttestedCredData) throw new Error('Authenticator did not return credential data');
+
+    // authData layout: rpIdHash(32) | flags(1) | signCount(4) | aaguid(16) | credIdLen(2) | credId | coseKey
+    let p = 37; // 32 + 1 + 4
+    p += 16; // aaguid
+    const credIdLen = (authData[p] << 8) | authData[p + 1];
+    p += 2;
+    const credIdBytes = authData.slice(p, p + credIdLen);
+    p += credIdLen;
+    const coseBytes = authData.slice(p);
+    const { value: coseKey } = _cborDecode(coseBytes);
+    if (!(coseKey instanceof Map)) throw new Error('Invalid COSE key');
+
+    const kty = coseKey.get(1);
+    const alg = coseKey.get(3);
+    const crv = coseKey.get(-1);
+    const x = coseKey.get(-2);
+    const y = coseKey.get(-3);
+    if (kty !== 2 || alg !== -7 || crv !== 1 || !(x instanceof Uint8Array) || !(y instanceof Uint8Array)) {
+      throw new Error('Unsupported passkey algorithm (only ES256/P-256 supported)');
+    }
+
+    const jwk = {
+      kty: 'EC',
+      crv: 'P-256',
+      x: _bufToB64url(x),
+      y: _bufToB64url(y),
+      ext: true
+    };
+
+    const existingPasskeys = Array.isArray(user.passkeys) ? user.passkeys : [];
+    const exists = existingPasskeys.some(k => k && k.id === credentialId);
+    if (!exists) {
+      const nextPasskeys = [...existingPasskeys, {
+        id: credentialId,
+        publicKeyJwk: jwk,
+        alg: 'ES256',
+        createdAt: Date.now()
+      }];
+      const saved = await updateRecord(state.users, user.id, { passkeys: nextPasskeys });
+      if (!saved) return;
+    }
+
+    showNotification(state.language === 'ar' ? 'نجاح' : 'Success', state.language === 'ar' ? 'تمت إضافة مفتاح المرور بنجاح' : 'Passkey added successfully', 'success');
+    render(); // refresh settings UI
+  } catch (e) {
+    console.error('Passkey register error:', e);
+    showNotification(state.language === 'ar' ? 'خطأ' : 'Error', e.message || (state.language === 'ar' ? 'فشلت إضافة مفتاح المرور' : 'Failed to add passkey'), 'error');
+  }
+}
+
+async function removePasskeyNow(credentialId) {
+  try {
+    if (isServerModeEnabled()) {
+      showNotification(
+        state.language === 'ar' ? 'غير متاح' : 'Not Available',
+        state.language === 'ar'
+          ? 'إدارة مفاتيح المرور تتطلب دعم WebAuthn على الخادم.'
+          : 'Managing passkeys requires server WebAuthn endpoints.',
+        'info'
+      );
+      return;
+    }
+    if (!state.currentUser?.id) {
+      showNotification(state.language === 'ar' ? 'خطأ' : 'Error', state.language === 'ar' ? 'غير مسجل الدخول' : 'Not logged in', 'error');
+      return;
+    }
+    const id = String(credentialId || '').trim();
+    if (!id) return;
+    const user = state.users.find(u => u && !u._deleted && u.id === state.currentUser.id);
+    if (!user) return;
+    const keys = Array.isArray(user.passkeys) ? user.passkeys : [];
+    const next = keys.filter(k => k && k.id !== id);
+    const saved = await updateRecord(state.users, user.id, { passkeys: next });
+    if (!saved) return;
+    showNotification(state.language === 'ar' ? 'تم الحذف' : 'Removed', state.language === 'ar' ? 'تم حذف مفتاح المرور' : 'Passkey removed', 'success');
+    render();
+  } catch (e) {
+    console.error('removePasskey error:', e);
+    showNotification(state.language === 'ar' ? 'خطأ' : 'Error', e.message || (state.language === 'ar' ? 'فشل حذف مفتاح المرور' : 'Failed to remove passkey'), 'error');
+  }
 }

@@ -17,7 +17,11 @@ here reads Meta.
   would be refused and the replies parked; the Meta watch rechecks the connection).
 * **Which accounts.** Every linked Instagram account (a ``socialPages`` row with platform ``ig``,
   not unlinked) whose owner has an enabled Instagram rule with a known creation; an owner whose
-  subscription lapsed is not read (their rules cannot answer, social_studio._owner_can_automate).
+  subscription lapsed is not read (their rules cannot answer, social_studio._owner_can_automate;
+  checked before the page's park). Comments written during a lapse are settled, not answered later:
+  each pass that finds the owner lapsed records its time (``inactiveAt``), and after a renewal the
+  reader settles every comment older than that without an answer. The other sources do the same:
+  a webhook delivered during the lapse is dropped, and an admin's check during the lapse settles.
   Each read goes on the PAGE lane of the linked Facebook page (meta_call_lane('page',
   subject=<metaPageId>), PLAN P3-00): a park of that page (a page throttle) holds only that
   account, whose next poll waits for the park to end; the admin lane's pause never holds a poll up.
@@ -34,18 +38,22 @@ here reads Meta.
   in ERROR_RETRY (15 minutes); comments the reader left for the next check (its MAX_FED_PER_CHECK
   cap, a crash) bring the next poll forward to WAITING_RETRY (1 minute).
 * **What is answered.** studio_ig_poll.check_recent_comments(source='poll'): only comments newer
-  than the account's cursor, than the link and than the earliest enabled Instagram rule of the owner
-  (its creation or ``activeSince``; process_comment then lets only rules active since before the
-  comment answer it), written in the last 7 days, by someone else than the account. Each is fed to
-  social_studio.process_comment, which keeps ONE reply-log row per owner, platform and comment
-  whatever the source: a comment answered by a poll is never answered again when the webhook
-  delivers it later, nor the other way round. The manual check and the poll share one cursor
-  (metaHealthState/"studioIgChecks"), so neither reads again what the other settled.
+  than the account's cursor, than the link, than the last pass that found the owner lapsed (passed
+  to the reader as part of the link floor, ``linkedSecond``) and than the earliest enabled Instagram
+  rule of the owner (its creation or ``activeSince``; process_comment then lets only rules active
+  since before the comment answer it), written in the last 7 days, by someone else than the
+  account. Each is fed to social_studio.process_comment, which keeps ONE reply-log row per owner,
+  platform and comment whatever the source: a comment answered by a poll is never answered again
+  when the webhook delivers it later, nor the other way round. The manual check and the poll share
+  one cursor (metaHealthState/"studioIgChecks"), so neither reads again what the other settled.
 * **State.** metaHealthState/"studioIgPoll", a platform record written through meta_ads' door like
   the cursor (version-checked, retried on a write race): per account, keyed by the cursor's account
   hash (never a Meta id), the next poll time, the interval, the last poll's time, outcome, reads and
-  counts, and the last error code; plus the last pass's counts. At most ACCOUNTS_KEPT accounts (the
-  most recently polled) are kept. The jobs heartbeat shows ``lastIgPollAt`` (studio_jobs.py).
+  counts, the last error code, and the last time the owner was found lapsed (``inactiveAt``, kept
+  while a comment that old can still be read: 7 days; a row from before it knows a lapse only when
+  its last pass found one, at ``lastAt``);
+  plus the last pass's counts. At most ACCOUNTS_KEPT accounts (the most recently polled) are kept.
+  The jobs heartbeat shows ``lastIgPollAt`` (studio_jobs.py).
 """
 
 import re
@@ -215,6 +223,20 @@ def interval_of(entry: dict[str, Any] | None) -> int:
     return min(max(value, POLL_EVERY_SECONDS), POLL_MAX_SECONDS)
 
 
+def lapse_floor(entry: dict[str, Any] | None, now: datetime) -> datetime | None:
+    """The last pass that found the account's owner lapsed (``inactiveAt``; on a row written before
+    it, the last pass's ``lastAt`` when that pass found the lapse), or None: none is known (a missing
+    or unreadable time), or it is older than the reader's 7-day window, below which it can hold no
+    comment back. The reader settles every comment written before it without an answer."""
+    entry = entry or {}
+    moment = parse_time(entry.get("inactiveAt"))
+    if moment is None and entry.get("lastOutcome") == "owner_inactive":
+        moment = parse_time(entry.get("lastAt"))  # the old code's lapse pass: the same time, never stamped
+    if moment is None or now - moment >= _reader.MAX_COMMENT_AGE:
+        return None
+    return moment
+
+
 def due_accounts(pages: list[dict[str, Any]], state: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
     """The accounts whose next poll has come (never polled: due now), the longest waiting first."""
     due: list[tuple[datetime, str, dict[str, Any]]] = []
@@ -310,20 +332,30 @@ def run_ig_poll(
             break
         key = account_key(page["igUserId"])
         page_ids[key] = page["id"]
-        every = interval_of(state["accounts"].get(key))
+        previous = state["accounts"].get(key)
+        every = interval_of(previous)
         entry: dict[str, Any] = {"everySeconds": every, "lastAt": at, "lastOutcome": "", "lastReads": 0, "lastNew": 0,
                                  "lastReplied": 0, "lastErrorCode": "", "nextAt": _iso(now + timedelta(seconds=every))}
+        lapsed_at = lapse_floor(previous, now)
+        if lapsed_at is not None:
+            entry["inactiveAt"] = _iso(lapsed_at)  # kept by every outcome until it leaves the 7-day window
         updates[key] = entry
+        if not _owner_active(page["ownerId"]):
+            # No read: the rules cannot answer now. The comments written meanwhile are settled, not
+            # answered on a renewal: the first read after it settles everything older than this pass.
+            # Checked before the park, so a lapse is recorded even while the page is parked.
+            entry.update({"lastOutcome": "owner_inactive", "inactiveAt": at})
+            continue
         pause = _meta.meta_lane_pause_seconds("page", page["metaPageId"])
         if pause:  # a park of the linked page (a page throttle): only this account waits
             entry.update({"lastOutcome": "parked", "nextAt": _iso(now + timedelta(seconds=max(pause, MIN_PARK_WAIT)))})
             report["parked"].append(page["id"])
             continue
-        if not _owner_active(page["ownerId"]):
-            entry["lastOutcome"] = "owner_inactive"  # no read: the rules could not answer anyway
-            continue
+        reading = page
+        if lapsed_at is not None:  # the lapse is one more floor: the reader settles older comments, unanswered
+            reading = {**page, "linkedSecond": max(int(page.get("linkedSecond") or 0), int(lapsed_at.timestamp()))}
         try:
-            result = _reader.check_recent_comments(client, page, source="poll", now=now)
+            result = _reader.check_recent_comments(client, reading, source="poll", now=now)
         except Exception as error:  # a fault of ours on one account never stops the others
             print(f"[albayan] Instagram poll of one account failed ({type(error).__name__}).")
             entry.update({"lastOutcome": "error", "lastErrorCode": "internal", "nextAt": _iso(now + ERROR_RETRY)})

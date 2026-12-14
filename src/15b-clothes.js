@@ -247,7 +247,9 @@ function clothesParsePromptMoney(raw) {
     .replace(/[‎‏‪-‮⁦-⁩]/g, '').trim()
     .replace(/[٬،]/g, ',').replace(/٫/g, '.');
   if (s.includes(',')) {
-    if (/^\d{1,3}(,\d{3})+(\.\d{0,2})?$/.test(s)) s = s.replace(/,/g, '');
+    // Thousands never start with 0 (as in 15g): "0,500" is a comma decimal with three places, refused
+    // as "0.500" is, not five hundred.
+    if (/^[1-9]\d{0,2}(,\d{3})+(\.\d{0,2})?$/.test(s)) s = s.replace(/,/g, '');
     else if (/^\d+,\d{1,2}$/.test(s)) s = s.replace(',', '.');
     else return NaN;
   }
@@ -3574,9 +3576,13 @@ async function saveClothesOrderFromModal(sure) {
           const fresh = await apiGetEntity('clothesOrders', editTarget.id);
           if (fresh?.data) {
             const latest = upsertServerBackedRecord('clothesOrders', fresh);
-            reseedClothesEditState('clothesOrders', latest);
-            state.modalData = latest;
-            renderModal();
+            // Only into this order's own form (updateRecord's rule): after Cancel and another form opened
+            // during the two round trips, that form keeps its lines, version and typing.
+            if (state.activeModal === 'clothes-order' && state.modalData && String(state.modalData.id) === String(editTarget.id)) {
+              reseedClothesEditState('clothesOrders', latest);
+              state.modalData = latest;
+              renderModal();
+            }
           }
         } catch (_) {}
       }

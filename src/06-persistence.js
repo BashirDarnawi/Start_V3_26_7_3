@@ -41,9 +41,11 @@ const idbSync = {
 };
 // Set when a boot without IndexedDB took a marked (newest) snapshot: saveState keeps it marked.
 let _inlineSnapshotAdopted = false;
-// Collections start-up took from the snapshot that no IndexedDB write has saved yet: until a flush
-// writes them the snapshot is their only copy, so saveState keeps the collections in it, marked.
+// Collections the snapshot holds that no IndexedDB write has saved yet: until a flush writes them
+// the snapshot is their only copy, so saveState keeps the collections in it, marked.
 const _inlineUnsavedCollections = new Set();
+// Collections IndexedDB wrote after saveState stored the snapshot: a marked copy of one is older.
+const _idbWrittenSinceSave = new Set();
 
 function resetDirtyCollectionQueueForScopeChange() {
   if (idbSync.timer) clearTimeout(idbSync.timer);
@@ -291,7 +293,7 @@ async function flushDirtyCollections() {
         // The save reports a dead connection as a refusal: hand it to the recovery below.
         if (saved === false && _idbConnectionLost) throw Object.assign(new Error('IndexedDB connection lost'), { name: 'InvalidStateError' });
         if (saved === false) failed.push(name);
-        else written.push(name);
+        else { written.push(name); _idbWrittenSinceSave.add(name); }
       } catch (e) {
         // iOS force-closed the connection (dead but truthy handle): null it so
         // saveState() keeps collections in the snapshot, then reopen below.
@@ -456,6 +458,8 @@ function saveState() {
       // and loadState honors it only under the marker it was saved with.
       const partial = PERSISTED_COLLECTIONS.filter(_collectionChangesUnsaved);
       if (partial.length > 0) toSave._collectionsInlinePartial = { at: stamp, names: partial };
+      // Without IndexedDB none is written: a reopened connection keeps them until a flush does.
+      if (!db) PERSISTED_COLLECTIONS.forEach(key => partial.includes(key) || _inlineUnsavedCollections.add(key));
     }
     // The studio shell must never rewrite the manager's remembered page.
     if (typeof IS_STUDIO_SHELL !== 'undefined' && IS_STUDIO_SHELL) {
@@ -508,6 +512,7 @@ function saveState() {
     }
 
     localStorage.setItem('albayan_complete_state', dataString);
+    _idbWrittenSinceSave.clear();
     // Storage-eviction sentinel: in local mode with real data, leave a cookie
     // behind so a later browser wipe of localStorage+IndexedDB (Safari ITP,
     // Chrome storage pressure) is distinguishable from a genuine first run.
@@ -520,7 +525,7 @@ function saveState() {
       // CRITICAL: without IndexedDB, this localStorage snapshot is the ONLY
       // persisted copy of the business data. Overwriting it with a reduced,
       // collection-less snapshot would destroy that copy — so in no-IDB mode
-      // we keep the last good snapshot untouched and just warn the user.
+      // we keep the last good snapshot and just warn the user.
       if (!db) {
         console.warn('Storage quota exceeded and IndexedDB is unavailable — keeping the previous snapshot to protect data.');
         try {
@@ -532,21 +537,28 @@ function saveState() {
             'error'
           );
         } catch (_) {}
-        return;
       }
       // IndexedDB holds every audit log: retry the same snapshot with fewer, never a short list of keys
       // (it lost the local recovery key, mode override and server markers only this snapshot holds).
       for (const keepLogs of [50, 0]) {
-        if (!sanitizedToSave) break;
+        if (!sanitizedToSave || !db) break;
         try {
           sanitizedToSave.logs = Security.sanitizeObject(state.logs.slice(0, keepLogs));
           localStorage.setItem('albayan_complete_state', JSON.stringify(sanitizedToSave));
+          _idbWrittenSinceSave.clear();
           _maybeSetHadDataSentinel();
           return;
-        } catch (e) {
-          // Still over the quota: the previous snapshot stays (a marked one still wins next start).
-        }
+        } catch (e) {}
       }
+      // Still over the quota: the previous snapshot stays, minus copies IndexedDB has written since.
+      if (_idbWrittenSinceSave.size) try {
+        const prior = JSON.parse(localStorage.getItem('albayan_complete_state'));
+        if (prior?._collectionsInline) {
+          _idbWrittenSinceSave.forEach(k => delete prior[k]);
+          localStorage.setItem('albayan_complete_state', JSON.stringify(prior));
+        }
+        _idbWrittenSinceSave.clear();
+      } catch (_) {}
     } else {
       // Only show error for non-quota issues
     }
@@ -769,6 +781,8 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
   if (hidden) for (const name of PERSISTED_COLLECTIONS) legacy[name] = withHidden(name, legacy[name]);
   // Without IndexedDB nothing can complete what the snapshot calls incomplete: it stays so.
   if (!hadConnection && legacy._collectionsInline && getCollectionStorageScope() === 'local') {
+    // What it left out (IndexedDB wrote it) is unread at an inconclusive boot: incomplete too.
+    if (window.__albayanIdbOpenInconclusive === true) PERSISTED_COLLECTIONS.forEach(name => Array.isArray(legacy[name]) || partial.add(name));
     partial.forEach(name => _inlinePartialCollections.add(name));
   }
   let connectionLost = false;
@@ -777,6 +791,8 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
   // and warns. Another tab holding the writer lock is no refusal: that tab saves.
   const resave = async (name) => {
     _idbConnectionLost = false;
+    // The writer loops to the stored chunk count unchecked: a huge one is protected instead.
+    if ((await idbGet(DATA_STORE_NAME, getCollectionMetaKey(name)).catch(() => null))?.chunkCount > 1e5) { markCollectionCorrupted(name); _notifyCollectionCorruption(name); return false; }
     if (await saveCollectionToIndexedDB(name, state[name]) !== false || isAnotherTabWriter()) return true;
     _inlineUnsavedCollections.add(name);
     if (_idbConnectionLost) {
@@ -801,7 +817,8 @@ async function loadCollectionsFromStorage(legacyCollections = null) {
       continue;
     }
 
-    if (db) {
+    // The newest copy wins anyway: a failed read must not leave it flagged and unwritten.
+    if (db && !newestInline(name)) {
       try {
         loaded = await loadCollectionFromIndexedDB(name);
       } catch (e) {

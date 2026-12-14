@@ -58,8 +58,14 @@
       "12a-analytics-profit.js",
       "12b-control-center.js",
       "12b1-permission-text-ar.js",
+      "12e-tracking-core.js",
+      "12f-today.js",
+      "12g-statement.js",
+      "12h-office-alerts.js",
       "13b-merge-tools.js",
-      "16b-old-lyd-debt.js"
+      "16b-old-lyd-debt.js",
+      "16c-admin-backup.js",
+      "04b-passkey-setup.js"
     ],
     "meta-tools.js": [
       "15d-meta-ads.js"

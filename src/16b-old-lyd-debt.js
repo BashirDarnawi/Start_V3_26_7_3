@@ -564,7 +564,7 @@ async function _oldDebtReleaseUnrecorded(call, quote, why) {
 async function resolveAdOldLydDebtNow(adId, { force = false } = {}) {
   const live = () => (state.ads || []).find(row => row && !row._deleted && String(row.id) === String(adId));
   const ad = live();
-  if (!ad || (!force && !getAdUnpricedLydDebtReceiptId(ad)) || !canActOnRecord('ads', 'edit', ad.creatorId || ad.createdBy)) return false;
+  if (!ad || (!force && !getAdUnpricedLydDebtReceiptId(ad)) || !canActOnRecord('ads', 'edit', ad.createdBy || ad.creatorId)) return false;
   const version = Number(ad._lastModified);
   if (isServerModeEnabled() && (!Number.isSafeInteger(version) || version < 0)) {
     return _oldDebtFailed(new Error(_oldDebtT('This ad is missing its server version. Refresh and try again.', 'هذا الإعلان بلا رقم نسخة من الخادم. حدّث البيانات ثم أعد المحاولة.')));

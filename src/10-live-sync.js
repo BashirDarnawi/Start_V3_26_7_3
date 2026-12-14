@@ -779,6 +779,7 @@ async function serverLiveSyncOnce() {
   const now = Date.now();
   if ((now - (_serverLiveSync.lastUsersSyncAt || 0)) > (SERVER_API.usersSyncIntervalMs || 60000)) {
     _serverLiveSync.lastUsersSyncAt = now;
+    officeAlertsPulse();  // not awaited: the open-alerts count must not hold the sync back
     try {
       const usersBefore = JSON.stringify(state.users || []);
       const usersList = await apiListUsersForUi();
@@ -1673,7 +1674,8 @@ function closeSensitiveAuthenticatedUi() {
     () => _closeCompanyCoverageReceiptPicker(false),
     () => closeMetaInsightsModal(), () => closeMetaAdsConnectionModal(),
     () => closeCommandPalette(), () => closeAnalyticsBreakdown(false), () => closeDollarPurchaseManager(false), () => closeAppAsk(),
-    () => resetAdsStudioSessionState(), () => resetReceiptCustomerRiskWarningState()
+    () => resetAdsStudioSessionState(), () => resetReceiptCustomerRiskWarningState(),
+    () => officeAlertsReset()  // lost access too: alerts read with the old access
   ];
   for (const close of closers) { try { close(); } catch (_) {} }
   for (const id of AUTHENTICATED_DIALOG_IDS) document.getElementById(id)?.remove();
@@ -1762,11 +1764,13 @@ function resetAuthenticatedServerCaches() {
   try { if (typeof _walletPayMethods !== 'undefined') { _walletPayMethods = null; _walletPayRate = null; } } catch (_) {}
   try { if (typeof _chargeWalletIdem !== 'undefined') _chargeWalletIdem = { fingerprint: '', key: '' }; } catch (_) {}
   try { if (typeof _adsStudioChargeIdem !== 'undefined') _adsStudioChargeIdem = { fingerprint: '', key: '' }; } catch (_) {}
+  try { _officeAlerts = { open: 0, read: false, busy: false }; _statementCustomerId = ''; if (typeof trackingReset === 'function') trackingReset(); } catch (_) {}
   try {
     if (typeof _controlCenter === 'object' && _controlCenter) {
       _controlCenter.operations = null; _controlCenter.meta = null; _controlCenter.loadedAt = 0; _controlCenter.error = '';
     }
   } catch (_) {}
+  try { if (typeof resetPlanManagerSession === 'function') resetPlanManagerSession(); } catch (_) {}
 }
 
 function discardPendingServerUserUpdates() {

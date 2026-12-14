@@ -117,6 +117,60 @@ health checks not counted), and only when at least ALBAYAN_ALERT_MIN_REQUESTS
 of them arrived. A value above 1000 counts as 1000 (the log says so once). An
 incident that is over stops alerting within one window, even at night.
 
+### Office alerts
+
+The server also checks the office's own records and lists what needs a person
+on the **Alerts** screen (`server/office_alerts.py`, routes `/api/office-alerts`).
+It only reads receipts, ads and the audit log; it never changes them. No new
+environment variable is needed.
+
+| Alert | When | Who sees it |
+|---|---|---|
+| Delivery stuck | a delivery "In Progress" for more than 48 hours (the same finder as the Deliveries screen's stuck check) | Admin; staff with `deliveries.assign` |
+| Ad ending | an Active ad that ends today or tomorrow (business calendar; an ad Meta still delivers with no end time is not "ending") | Admin; staff with `ads.view` |
+| Old unpaid receipt | per customer, the oldest receipt that is still an unpaid debt (one the company covered in full is not) and older than 30 days | Admin; staff with `receipts.view` and `customers.viewBalance` |
+| Large refund | a Full or Partial ad refund of $100 or more, made after the feature's first check | Admin only |
+| Receipt turned back to unpaid | every "unsettle" in the audit log after the feature's first check | Admin only |
+
+The Delivery role sees none of them. The numbers above are the defaults; an
+Admin changes them, switches a kind off, or switches the whole check off on the
+Alerts screen. The settings live in the database (record type
+`officeAlertState`), not in the environment.
+
+How it runs:
+
+- The operations worker calls the check every 5 minutes; a check really runs
+  every `checkEveryMinutes` (15 by default, 5 at the least). With two server
+  processes only one runs it: the check is claimed in the database first. A
+  failure prints `[albayan] Office alerts check failed: <Type>` (or names the
+  one kind that failed) and the next turn tries again; the backups and the
+  server alerts above do not depend on it.
+- The first check on an existing database lists what is true NOW (stuck
+  deliveries, ads ending, customers with an old unpaid receipt). It does not
+  list history: refunds and unsettles from before the first check never alert.
+- The first check of a server process reads every receipt and ad once (without
+  their photos, in pages) and again once a day; the checks in between read only
+  the rows that changed.
+- An alert leaves the open list when someone acknowledges it, or by itself when
+  it is over (the delivery finished, the ad ended or was extended, the receipt
+  was paid or the company covered it in full). Alert rows hold record ids and
+  numbers only, never a name, a phone number or an e-mail.
+
+The alert channel: by default NOTHING is sent outside the app. When an Admin
+switches "Send to the alert channel" on and `ALBAYAN_ALERT_WEBHOOK_URL` is set,
+each check that found new alerts sends ONE short message: how many of each
+kind, and up to five references (receipt numbers or record ids). It never holds
+a name, a phone number or an e-mail. An alert is marked as sent only when the
+webhook accepted the message; a refused message is sent again at the next
+check, and an alert older than a day is never sent late.
+
+There is no "ad nearly out of budget" alert. The only budget figure the server
+stores for a Meta ad (`metaTotalRemainingBudgetMinor`) is the ad set's or
+campaign's budget minus THIS ad's spend: it is exact only when the ad is the
+one ad under that budget, an estimate for daily budgets, and for a lifetime
+budget Meta spends it up to the end date, where "Ad ending" already alerts.
+An alert built on it would stay silent for shared budgets, so it was left out.
+
 ## 6. Monthly financial close
 
 At the start of each month, open **Daily Control Center**, select the previous

@@ -239,6 +239,7 @@ class FakeMeta:
             "dailyBudgetMinor": found.get("daily", 0), "lifetimeBudgetMinor": found.get("lifetime", 0),
             "adSetDailyBudgetMinor": found.get("adset_daily", 0), "adSetLifetimeBudgetMinor": found.get("adset_lifetime", 0),
             "currency": found["currency"],
+            **({"nameExact": found["nameExact"]} if "nameExact" in found else {}),  # the real client's flag, when a test sets it
         }
         if self.after_read is not None:
             self.after_read()
@@ -993,6 +994,25 @@ def test_unlink_in_a_closed_month_is_refused_as_a_whole(staff, meta):
     assert _unlink(staff, campaign_id).status_code == 200 and _ad_deleted(copy_id) is False
 
 
+def test_the_unlink_never_writes_a_cleaned_name_back_as_the_original(staff, meta):
+    """Round 5 #125: storing a Meta name drops angle brackets and NUL and cuts it to length; the link marks
+    such a name as not exact, and the unlink then leaves Meta's name alone (the amber 'not changed back'
+    note) instead of renaming the campaign to the cleaned copy. A link stored without the flag (older
+    rows, fakes) keeps today's rename-back, which test_unlink_restores_copies_renames_back... covers."""
+    _grant(["ads_read", "ads_management"])
+    campaign_id = _approved(staff, "Cleaned name")
+    meta_id = meta.add(_meta_id(), "Agency b promo", nameExact=False)  # Meta's own name was "Agency <b> promo"
+    linked = _link(staff, campaign_id, meta_id)
+    assert linked.status_code == 200 and linked.json()["renamed"] is True, linked.text
+    assert _data(campaign_id)["metaLinkResult"]["previousMetaNameExact"] is False
+    unlinked = _unlink(staff, campaign_id)
+    assert unlinked.status_code == 200, unlinked.text
+    body = unlinked.json()
+    assert body["renamedBack"] is False and body["renameBack"] == "name_not_exact"
+    assert meta.posts == []  # nothing was written to Meta
+    assert _data(campaign_id)["metaUnlinkResult"]["renameBack"] == "name_not_exact"
+
+
 @pytest.mark.parametrize("case", ["no_permission", "name_changed", "meta_refused", "not_renamed"])
 def test_the_rename_back_is_best_effort(staff, meta, case):
     if case == "not_renamed":
@@ -1105,6 +1125,7 @@ def test_real_client_reads_and_renames_a_campaign(monkeypatch):
         "id": "120900000000001", "name": "Draft b", "accountId": ACCOUNT, "effectiveStatus": "PAUSED",
         "dailyBudgetMinor": 0, "lifetimeBudgetMinor": 2500, "adSetDailyBudgetMinor": 300,
         "adSetLifetimeBudgetMinor": 700, "currency": "USD",
+        "nameExact": False,  # "Draft <b>" is stored as "Draft b": the unlink must not write that back
     }
     assert "adsets.limit(50){daily_budget,lifetime_budget}" in seen[0].url.params["fields"]
     assert seen[0].url.params["appsecret_proof"] == proof

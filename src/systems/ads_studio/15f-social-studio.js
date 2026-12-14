@@ -168,6 +168,7 @@ async function socialStudioEnsureLoaded(force = false) {
   if (_social.loading) { if (force) _social.reloadAfter = true; return; }
   if (!force && _social.loadedAt && Date.now() - _social.loadedAt < SOCIAL_REFRESH_MS) return;
   const context = captureSocialStudioContext();
+  const signal = typeof studioReadSignal === 'function' ? studioReadSignal() : null;
   _social.loading = true;
   try {
     const [settings, rules, pages, posts, stats] = await Promise.allSettled([
@@ -179,7 +180,12 @@ async function socialStudioEnsureLoaded(force = false) {
     if (pages.status === 'fulfilled') _social.pages = Array.isArray(pages.value?.pages) ? pages.value.pages : (Array.isArray(pages.value) ? pages.value : []);
     if (posts.status === 'fulfilled') _social.posts = Array.isArray(posts.value?.posts) ? posts.value.posts : (Array.isArray(posts.value) ? posts.value : []);
     if (stats.status === 'fulfilled') _social.stats = stats.value || null;
-    const failed = [settings, rules, pages, posts, stats].find(r => r.status === 'rejected');
+    const reads = [settings, rules, pages, posts, stats];
+    // A read the app cancelled by moving on (another screen, a manual sync: 15g studioReadCancelled; a timeout
+    // is still a failure) was never answered: loadedAt and the error stay as they were, as after a dropped
+    // load, so the next draw reads again instead of showing empty lists and "Auto-reply is on" for 30 s.
+    if (typeof studioReadCancelled === 'function' && reads.some(r => r.status === 'rejected' && studioReadCancelled(r.reason, signal))) return;
+    const failed = reads.find(r => r.status === 'rejected');
     _social.error = failed ? socialErrorDetail(failed.reason, 'Some studio data did not load.', 'لم يتم تحميل بعض بيانات الاستوديو.') : '';
     _social.loadedAt = Date.now();
   } finally {
@@ -831,7 +837,12 @@ async function socialComposerSave(action) {
     }
     // The post is saved (and published when asked): show the result even if a
     // keystroke landed meanwhile — hiding a publish that happened is worse.
-    if (!sameDraft()) return;
+    if (!sameDraft()) {
+      // Back (or a new post) while it was publishing: said as the post card's Publish now says it ("Publishing
+      // failed" and why, or "Post published"), and the list reads again, so the answer is never silent.
+      if (action === 'now' && socialStudioContextIsCurrent(context)) { socialPublishNotice(saved); socialRefreshNow(); }
+      return;
+    }
     _social.lastDone = { action, post: saved || {}, pageNames: draft.pageIds.map(id => socialPageById(id)?.name || '').filter(Boolean), mediaCount: draft.media.length, ruleName: draft.autoReply ? (_social.rules.find(r => String(r.id) === String(draft.autoReplyRuleId))?.name || '') : '' };
     _social.composer = null;
     _social.screen = 'post-done';
@@ -939,6 +950,13 @@ function renderSocialPostDone() {
     </section>`;
 }
 
+// A publish answer, said one way (the post card's Publish now, and the composer's after Back): "Publishing
+// failed" in the words of its errorClass, else "Post published".
+function socialPublishNotice(res) {
+  const failed = String(res?.status) === 'failed';
+  showNotification(failed ? socialText('Publishing failed', 'فشل النشر') : socialText('Post published', 'تم نشر المنشور'), failed ? socialPostErrorText(res.errorClass) : '', failed ? 'error' : 'success');
+}
+
 async function socialPublishPost(postId) {
   if (_social.busy) return;
   const context = captureSocialStudioContext();
@@ -949,8 +967,7 @@ async function socialPublishPost(postId) {
   try {
     const res = socialUnwrap(await socialApi(`/posts/${encodeURIComponent(postId)}/publish`, { method: 'POST', body: {} }, { timeoutMs: 120000 /* a multi-page publish under Meta pacing takes longer than 20 s */ }), 'post') || {};
     if (!socialStudioContextIsCurrent(context)) return;
-    const failed = String(res.status) === 'failed';
-    showNotification(failed ? socialText('Publishing failed', 'فشل النشر') : socialText('Post published', 'تم نشر المنشور'), failed ? socialPostErrorText(res.errorClass) : '', failed ? 'error' : 'success');
+    socialPublishNotice(res);
     socialRefreshNow();
   } catch (e) {
     if (!socialStudioContextIsCurrent(context)) return;
@@ -1222,13 +1239,19 @@ async function socialRuleDelete() {
   _social.busy = true;
   try {
     await socialApi(`/rules/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
-    if (!isCurrent()) return;
+    // After Back (or another rule opened) too, as the v2 editor does: said, and the list reads again (the
+    // deleted rule is not left listed); only this rule's editor closes, whichever draft of it is open (Back,
+    // then the same rule again: the rule is gone).
+    if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Rule deleted', 'تم حذف القاعدة'), '', 'success');
-    _social.ruleDraft = null;
-    _social.screen = '';
+    if (String(_social.ruleDraft?.id || '') === String(r.id)) {
+      _social.ruleDraft = null;
+      if (_social.screen === 'rule') _social.screen = '';
+    }
     socialRefreshNow();
   } catch (e) {
-    if (!isCurrent()) return;
+    // After Back too, as the rule save (review loop r4 #32): a refused delete leaves the rule answering comments.
+    if (!socialStudioContextIsCurrent(context)) return;
     showNotification(socialText('Could not delete the rule', 'تعذر حذف القاعدة'), socialErrorDetail(e, 'Please try again.', 'حاول مرة أخرى.'), 'error');
   } finally {
     if (socialStudioGenerationIsCurrent(context)) { _social.busy = false; render(); }
